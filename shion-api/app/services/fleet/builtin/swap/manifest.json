@@ -1,0 +1,61 @@
+{
+  "id": "swap",
+  "name": "Swap 虚拟内存",
+  "category": "system",
+  "category_label": "系统维护",
+  "description": "查看系统内存与 Swap 状态，按需创建或调整由 Shion 独立管理的 /swapfile.shion，不影响系统原有 Swap 分区。",
+  "mode": "stateful",
+  "risk": "normal",
+  "exclusive": true,
+  "timeout_seconds": 90,
+  "os": ["linux"],
+  "order": 20,
+  "inspect": {
+    "script": "inspect.sh",
+    "interpreter": "sh"
+  },
+  "actions": [
+    {
+      "id": "create",
+      "label": "创建 / 调整 Swap",
+      "script": "apply.sh",
+      "interpreter": "sh",
+      "variant": "primary",
+      "params": [
+        {
+          "key": "size_mb",
+          "label": "Swap 容量",
+          "type": "enum",
+          "default": "1024",
+          "options": [
+            { "value": "512", "label": "512 MiB" },
+            { "value": "1024", "label": "1 GiB" },
+            { "value": "2048", "label": "2 GiB" },
+            { "value": "4096", "label": "4 GiB" }
+          ]
+        },
+        {
+          "key": "swappiness",
+          "label": "Swappiness 倾向",
+          "type": "enum",
+          "default": "10",
+          "description": "较低的值（如 10）表示优先使用物理内存，仅在紧张时使用 Swap。",
+          "options": [
+            { "value": "10", "label": "10（推荐）" },
+            { "value": "30", "label": "30（均衡）" },
+            { "value": "60", "label": "60（默认）" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "remove",
+      "label": "移除 Shion Swap",
+      "script": "apply.sh",
+      "interpreter": "sh",
+      "variant": "outline",
+      "confirm": "将停用并删除 /swapfile.shion 及对应的 /etc/fstab 条目（不会改动系统原有 Swap），确认继续？",
+      "params": []
+    }
+  ]
+}

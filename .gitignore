@@ -1,0 +1,46 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+!*.env.example
+config.yml
+config.yaml
+
+# Runtime data and logs (deployment root only; source folders named data/ stay tracked)
+/data/
+/logs/
+*.log
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# JavaScript
+node_modules/
+dist/
+dist-ssr/
+
+# Editor and OS files
+.DS_Store
+.idea/
+*.swp
+*.swo
+
+# Never vendor nested Git metadata
+**/.git
+
+# Root deployment and release artifacts
+/pg-data/
+/dist/
+/.shion-setup.*/
+/dev_test/
+*.shionbak

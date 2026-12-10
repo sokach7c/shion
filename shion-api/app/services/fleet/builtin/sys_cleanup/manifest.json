@@ -1,0 +1,47 @@
+{
+  "id": "sys_cleanup",
+  "name": "系统日志与缓存清理",
+  "category": "system",
+  "category_label": "系统维护",
+  "description": "检查根分区磁盘余量、systemd 日志体积与包管理器缓存，按保留天数安全清理旧日志与安装包缓存。",
+  "mode": "stateful",
+  "risk": "normal",
+  "exclusive": false,
+  "timeout_seconds": 90,
+  "os": ["linux"],
+  "order": 40,
+  "inspect": {
+    "script": "inspect.sh",
+    "interpreter": "sh"
+  },
+  "actions": [
+    {
+      "id": "clean",
+      "label": "执行日志与缓存清理",
+      "script": "apply.sh",
+      "interpreter": "sh",
+      "variant": "primary",
+      "confirm": "将按所选保留天数裁剪 systemd 日志并清理包管理器缓存（不影响业务数据与服务运行），确认执行？",
+      "params": [
+        {
+          "key": "journal_days",
+          "label": "日志保留天数",
+          "type": "enum",
+          "default": "7",
+          "options": [
+            { "value": "3", "label": "保留 3 天" },
+            { "value": "7", "label": "保留 7 天（推荐）" },
+            { "value": "14", "label": "保留 14 天" },
+            { "value": "30", "label": "保留 30 天" }
+          ]
+        },
+        {
+          "key": "clean_pkg_cache",
+          "label": "同时清理包管理器缓存（apt / dnf / yum / apk）",
+          "type": "bool",
+          "default": true
+        }
+      ]
+    }
+  ]
+}

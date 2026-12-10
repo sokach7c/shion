@@ -1,0 +1,33 @@
+# Deny by default; allow only image build inputs.
+**
+!Dockerfile
+!shion-api/
+!shion-api/pyproject.toml
+!shion-api/uv.lock
+!shion-api/alembic.ini
+!shion-api/run.py
+!shion-api/app/
+!shion-api/app/**
+!shion-api/migrations/
+!shion-api/migrations/**
+!shion-ui/
+!shion-ui/package.json
+!shion-ui/pnpm-lock.yaml
+!shion-ui/index.html
+!shion-ui/vite.config.ts
+!shion-ui/tsconfig*.json
+!shion-ui/src/
+!shion-ui/src/**
+!shion-ui/public/
+!shion-ui/public/**
+!deploy/
+!deploy/healthcheck.py
+!deploy/entrypoint.sh
+# Excluded even inside allowlisted directories.
+**/__pycache__/**
+**/*.pyc
+**/.DS_Store
+**/.env*
+**/*.pem
+**/*.key
+**/*.crt

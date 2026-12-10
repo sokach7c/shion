@@ -1,0 +1,53 @@
+# Merged after compose.yaml (COMPOSE_FILE=compose.yaml:compose.postgres.yaml) for the bundled PostgreSQL 18.
+services:
+  shion:
+    depends_on:
+      postgres:
+        condition: service_healthy
+        restart: true
+    environment:
+      SHION_DATABASE_TYPE: postgresql
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-shion}
+      POSTGRES_USER: ${POSTGRES_USER:-shion}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run setup.sh to generate .env}
+      POSTGRES_SSLMODE: ${POSTGRES_SSLMODE:-disable}
+
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    stop_grace_period: 60s
+    shm_size: 128mb
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      PGTZ: ${TZ:-Asia/Shanghai}
+      POSTGRES_DB: ${POSTGRES_DB:-shion}
+      POSTGRES_USER: ${POSTGRES_USER:-shion}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run setup.sh to generate .env}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+    command:
+      - postgres
+      - -p
+      - "${POSTGRES_PORT:-5432}"
+      - -c
+      - "timezone=${TZ:-Asia/Shanghai}"
+      - -c
+      - "log_timezone=${TZ:-Asia/Shanghai}"
+    volumes:
+      - ./pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p \"$$POSTGRES_PORT\" -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - shion-network

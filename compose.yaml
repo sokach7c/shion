@@ -1,0 +1,37 @@
+name: shion
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  shion:
+    image: ${SHION_IMAGE:-sokacho/shion:latest}
+    restart: unless-stopped
+    stop_grace_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      SHION_DATABASE_TYPE: ${SHION_DATABASE_TYPE:-sqlite}
+      SHION_SQLITE_PATH: ${SHION_SQLITE_PATH:-shion.db}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "${SHION_PORT:-29880}:29880"
+    volumes:
+      - type: bind
+        source: ./config.yml
+        target: /app/shion-api/config.yml
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./data:/app/shion-api/data
+      - ./logs:/app/shion-api/logs
+    networks:
+      - shion-network
+
+networks:
+  shion-network:
+    name: shion-network

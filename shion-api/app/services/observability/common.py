@@ -1,0 +1,113 @@
+"""Business time ranges and exact numeric representation."""
+
+import time
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from app.common.errors import Invalid
+from app.models.storage_types import parse_utc, utc_timestamp
+
+DAY = 86400000
+HOUR = 3600000
+MAX_RANGE_MS = 7 * DAY
+STORAGE_STEPS = (60000, 300000, HOUR, DAY)
+RANGES = {
+    "1h": (HOUR, 60000),
+    "6h": (6 * HOUR, 300000),
+    "24h": (DAY, 900000),
+    "3d": (3 * DAY, HOUR),
+    "7d": (7 * DAY, 2 * HOUR),
+}
+
+
+def storage_resolution(step: int) -> int:
+    """Largest materialized rollup step that divides the requested chart window."""
+    return max(candidate for candidate in STORAGE_STEPS if candidate <= step and step % candidate == 0)
+
+
+def choose_step(span_ms: int) -> int:
+    """Pick an adaptive chart bucket window so 1h–7d ranges stay around 48–96 points."""
+    if span_ms <= 90 * 60000:
+        return 60000
+    if span_ms <= 8 * HOUR:
+        return 300000
+    if span_ms <= 28 * HOUR:
+        return 900000
+    if span_ms <= 48 * HOUR:
+        return 1800000
+    if span_ms <= 4 * DAY:
+        return HOUR
+    return 2 * HOUR
+
+
+def ms(value):
+    if isinstance(value, str):
+        value = parse_utc(value)
+    return int(value.timestamp() * 1000)
+
+
+def stamp(value):
+    return utc_timestamp(datetime.fromtimestamp(value / 1000, UTC))
+
+
+def resolve_window(range_name, start=None, end=None, *, now_ms=None, storage=None):
+    """Resolve preset or custom [start, end) window capped at 7 days.
+
+    Returns `(start_ms, end_ms, step_ms, range_label)`.
+    """
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    if (start is None) != (end is None):
+        raise Invalid("自定义时间范围需要同时提供开始和结束时间")
+    if start is not None and end is not None:
+        start_ms, end_ms = ms(start), ms(end)
+        if start_ms >= end_ms:
+            raise Invalid("开始时间必须早于结束时间")
+        if end_ms > now + 30000:
+            raise Invalid("查询结束时间不能位于未来")
+        span = end_ms - start_ms
+        if span > MAX_RANGE_MS:
+            raise Invalid("时间范围最多 7 天")
+        step = choose_step(span)
+        if storage is not None:
+            age = now - start_ms
+            if storage_resolution(step) == 60000 and age > storage.minute_retention_minutes * 60000:
+                step = 300000
+            if storage_resolution(step) == 300000 and age > storage.five_minute_retention_minutes * 60000:
+                step = HOUR
+        return start_ms // step * step, end_ms, step, "custom"
+    span, step = RANGES[range_name]
+    return now // step * step - span + step, now, step, range_name
+
+
+def numeric(value):
+    return format(value, "f") if isinstance(value, Decimal) else str(value) if value is not None else None
+
+
+def split_interval(start, end, step, up, down, offset=0):
+    """Exact integer conservation, even across bucket/day boundaries."""
+    duration = end - start
+    remaining_up, remaining_down = up, down
+    cursor = start
+    while cursor < end:
+        bucket = (cursor + offset) // step * step - offset
+        stop = min(end, bucket + step)
+        span = stop - cursor
+        u = remaining_up if stop == end else up * span // duration
+        d = remaining_down if stop == end else down * span // duration
+        remaining_up -= u
+        remaining_down -= d
+        yield bucket, span, u, d
+        cursor = stop
+
+
+def sample_seconds(settings, group, multiplier=1):
+    if group == "probe":
+        return settings["probe_interval_seconds"]
+    if group == "system" or (group == "network" and multiplier == 2):
+        period = settings["system_interval_seconds"]
+        return max(60, period) if multiplier == 4 else period
+    return settings["speed_interval_seconds"]
+
+
+def observation_seconds(settings, group, multiplier=1):
+    return max(settings["report_interval_seconds"], sample_seconds(settings, group, multiplier))

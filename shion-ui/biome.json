@@ -1,0 +1,126 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  },
+  "files": {
+    "ignoreUnknown": true,
+    "includes": [
+      "**/*",
+      "!**/dist",
+      "!**/public",
+      "!**/node_modules",
+      "!biome.json",
+      "!tailwind.css",
+      "!src/apis/schema.d.ts"
+    ]
+  },
+  "formatter": {
+    "enabled": false
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "suspicious": {
+        "noExplicitAny": "off",
+        "noUnknownAtRules": "off"
+      },
+      "correctness": {
+        "useUniqueElementIds": "off",
+        "useExhaustiveDependencies": "error"
+      },
+      "a11y": {
+        "noStaticElementInteractions": "off",
+        "useValidAnchor": "off",
+        "useKeyWithClickEvents": "off"
+      }
+    }
+  },
+  "javascript": {
+    "jsxRuntime": "transparent"
+  },
+  "overrides": [
+    {
+      "includes": [
+        "src/apis/**",
+        "src/constants/**",
+        "src/services/**",
+        "src/hooks/**",
+        "src/layout/**",
+        "src/lib/**",
+        "src/stores/**",
+        "src/utils/**",
+        "src/types/**",
+        "src/features/**"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["@/pages/**"],
+                    "message": "基础层不得依赖页面模块；跨页面共享的代码请提升到 services/ 或 components/。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/components/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["@/pages/**"],
+                    "message": "基础层不得依赖页面模块；跨页面共享的代码请提升到 services/ 或 components/。"
+                  },
+                  {
+                    "group": ["@/features/**"],
+                    "message": "components/ 只放不认识业务的通用组件；带业务依赖的共享界面放 features/，并由页面组合。"
+                  },
+                  {
+                    "group": ["@/apis/**", "@/services/**"],
+                    "message": "components/ 只放不认识业务的通用组件；调用接口或依赖业务层的共享界面放 features/。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/services/**/model.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["react", "@tanstack/*", "@/components/**", "@/stores/**", "@/lib/query-client"],
+                    "message": "services/*/model.ts 只放纯类型与纯函数；查询、缓存与提示放到同目录 queries.ts。"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

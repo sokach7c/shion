@@ -1,0 +1,468 @@
+"""Website catalog and explicit, receipt-confirmed Agent deployments."""
+
+import asyncio
+import hashlib
+import hmac
+import time
+from functools import partial
+
+from sqlalchemy import delete as sql_delete
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.common.errors import AgentResponseError, Conflict, Invalid, NotFound, Unauthorized
+from app.core.vault import derive_key
+from app.models import (
+    CertificateExecution,
+    CertificateTarget,
+    Client,
+    ClientFakeSite,
+    Log,
+    Task,
+    XrayPublication,
+    XrayVersion,
+)
+from app.models.base import new_id, utc_now
+from app.services.certificates import websites
+from app.services.fleet import fake_site_repo as repository
+from app.services.fleet import fake_site_storage as storage
+from app.services.fleet.maintenance import client_task, maintenance_busy
+from app.services.system.access import public_url
+from app.services.system.tasks import TaskFailure
+from app.services.xray import service as xray_service
+
+ACCESS_FIELDS = (
+    "address",
+    "port",
+    "https",
+    "domain",
+    "https_address",
+    "https_port",
+    "certificate_id",
+    "auto_update",
+    "version_id",
+    "fingerprint",
+    "certificate_name",
+    "expires_at",
+    "untrusted",
+    "execution_id",
+)
+REPORT_FIELDS = (
+    "status",
+    "address",
+    "port",
+    "enabled",
+    "running",
+    "digest",
+    "error_code",
+    "removed",
+    "https_running",
+    "certificate_status",
+    "tls_status",
+)
+
+
+class FakeSiteState:
+    def __init__(self, db, clients, tasks, xray, certificates, *, base_path: str = ""):
+        self.db, self.clients, self.tasks, self.xray, self.certificates = db, clients, tasks, xray, certificates
+        self.base_path = base_path
+        self.repo_lock = asyncio.Lock()
+        tasks.register(
+            "fake_sites.sync",
+            partial(repository.run, self),
+            label="同步伪装站点仓库",
+            timeout=300,
+            settle=repository.settle,
+        )
+        self.secret = derive_key("fake-site-download")
+        tasks.register(
+            "fake_sites.operation",
+            partial(run, self),
+            label="网站操作",
+            timeout=240,
+            **client_task(settle=settle_operation),
+        )
+        clients.removal_guards.append(protect_client_removal)
+        clients.delete_in_session.append(delete_client_records)
+
+
+def active_binding():
+    return ClientFakeSite.status.in_(["confirmed", "pending", "running"])
+
+
+async def delete_client_records(db: AsyncSession, cid):
+    await db.execute(sql_delete(ClientFakeSite).where(ClientFakeSite.client_id == cid, ~active_binding()))
+
+
+async def protect_client_removal(db: AsyncSession, cid):
+    if await db.scalar(select(ClientFakeSite.id).where(ClientFakeSite.client_id == cid, active_binding())):
+        raise Conflict("请先移除客户端伪装站并确认结果")
+
+
+def public_report(result):
+    report = {key: result[key] for key in REPORT_FIELDS if key in result}
+    report["access"] = {key: result.get("access", {})[key] for key in ACCESS_FIELDS if key in result.get("access", {})}
+    return report
+
+
+async def binding(db: AsyncSession, cid):
+    return await db.scalar(select(ClientFakeSite).where(ClientFakeSite.client_id == cid))
+
+
+async def client_state(state: FakeSiteState, cid):
+    async with state.db.session() as session:
+        if not await session.get(Client, cid):
+            raise NotFound("客户端不存在")
+        row = await binding(session, cid)
+        if not row:
+            return {"site": None}
+        item = {
+            key: getattr(row, key)
+            for key in (
+                "id",
+                "site_id",
+                "pending_site_id",
+                "address",
+                "port",
+                "operation_id",
+                "status",
+                "result",
+                "updated_at",
+                "desired_access",
+                "applied_access",
+            )
+        }
+        eid = row.desired_access.get("execution_id")
+        execution = await session.get(CertificateExecution, eid) if eid else None
+        item["certificate_installation"] = (
+            {key: getattr(execution, key) for key in ("status", "file_status", "error_code")} if execution else None
+        )
+        item["syncing"] = await maintenance_busy(session, cid)
+    item["live"] = {"status": "unknown"}
+    guard = xray_service.lock(state.xray, cid)
+    if not guard.locked():
+        try:
+            async with guard:
+                item["live"] = public_report(await rpc(state, cid, {"action": "status", "instance_id": row.id}, 10))
+        except (ConnectionError, TimeoutError, Conflict):
+            pass
+    return {"site": item}
+
+
+def sign(secret, value):
+    return hmac.new(secret, ("shion/fake-site/v1/" + value).encode(), hashlib.sha256).hexdigest()
+
+
+async def enqueue(state: FakeSiteState, cid, data, actor=None, log=None):
+
+    configured = await public_url(state.db)
+    origin = configured.rstrip("/") + getattr(state, "base_path", "") if configured else ""
+    async with xray_service.lock(state.xray, cid), state.repo_lock:
+        # Resolve immutable archive inputs under the repo lock, without holding a writer.
+        async with state.db.session() as session:
+            client = await session.get(Client, cid)
+            if not client or not client.enabled:
+                raise Conflict("客户端不存在或已停用")
+            current = await binding(session, cid)
+            if current and (current.status in {"pending", "running"} or current.updated_at != data.expected_updated_at):
+                raise Conflict("网站配置已变化或已有操作未完成，请刷新后重试")
+            if current is None and data.action != "deploy":
+                raise Invalid("请先部署网站")
+            site_id = data.site_id or (current.site_id if current else None)
+            deploying = data.action == "deploy" or (
+                data.action == "configure" and current is not None and site_id != current.site_id
+            )
+            site = await repository.get(state, session, site_id) if deploying else None
+            previous_updated_at = current.updated_at if current else None
+        archive = {}
+        if site is not None:
+            work = asyncio.create_task(asyncio.to_thread(storage.build, state.db, site))
+            try:
+                archive = await asyncio.shield(work)
+            except asyncio.CancelledError:
+                await work
+                raise
+        async with state.db.session(write=True, lock_key=("resources", f"client:{cid}")) as session:
+            client = await session.get(Client, cid)
+            if not client or not client.enabled:
+                raise Conflict("客户端不存在或已停用")
+            row = await binding(session, cid)
+            if (row.updated_at if row else None) != previous_updated_at:
+                raise Conflict("网站配置已变化，请刷新后重试")
+            if row:
+                if row.status in {"pending", "running"}:
+                    raise Conflict("已有网站操作未完成，请先核对结果")
+                if row.updated_at != data.expected_updated_at:
+                    raise Conflict("网站配置已变化，请刷新后重试")
+            else:
+                if data.action != "deploy":
+                    raise Invalid("请先部署网站")
+                row = ClientFakeSite(client_id=cid, result={})
+                session.add(row)
+                await session.flush()
+            action, access = data.action, {}
+            if action in {"deploy", "configure"}:
+                site_id = data.site_id or row.site_id
+                if action == "configure" and site_id != row.site_id:
+                    action = "deploy"
+                if action == "deploy":
+                    assert site is not None
+                    row.pending_site_id = site.id
+                access = data.model_dump(include=set(ACCESS_FIELDS))
+                if not data.https:
+                    access.update(domain="", certificate_id=None, auto_update=False)
+                address, port = (data.https_address, data.https_port) if data.https else (data.address, data.port)
+                access.update(address=address, port=port)
+                publication = await session.scalar(
+                    select(XrayPublication)
+                    .where(XrayPublication.client_id == cid)
+                    .order_by(XrayPublication.id.desc())
+                    .limit(1)
+                )
+                version = (
+                    await session.scalar(
+                        select(XrayVersion).where(
+                            XrayVersion.client_id == cid, XrayVersion.version == publication.version
+                        )
+                    )
+                    if publication
+                    else None
+                )
+                if version:
+                    for inbound in version.editor.get("inbounds", []):
+                        listen = inbound.get("listen") or "0.0.0.0"
+                        if (
+                            inbound.get("enable")
+                            and inbound["port"] == port
+                            and (listen == address or listen in {"0.0.0.0", "::"} or address in {"0.0.0.0", "::"})
+                        ):
+                            raise Conflict("网站监听端口与入站冲突")
+                if data.https:
+                    access = await websites.prepare(session, state.certificates, row, access)
+                row.desired_access = access
+            if action == "deploy" and not origin:
+                raise Conflict("请先在系统设置中配置公共访问地址", code="public_url_required")
+            oid = new_id()
+            operation = {
+                "id": oid,
+                "instance_id": row.id,
+                "action": action,
+                "address": access.get("address", row.address),
+                "port": access.get("port", row.port),
+                "access": access,
+            }
+            if action == "deploy":
+                operation.update(archive)
+            row.operation_id, row.status = oid, "pending"
+            row.result = {
+                "requested_action": action,
+                "applied_digest": row.result.get("applied_digest", ""),
+                "site_name": row.result.get("site_name"),
+            }
+            return await state.tasks.enqueue_in_session(
+                session,
+                "fake_sites.operation",
+                "request" if actor else "system",
+                actor=actor,
+                log=log,
+                payload={
+                    "client_id": cid,
+                    "operation": operation,
+                    "origin": origin,
+                    "site_name": site.name if site else row.result.get("site_name"),
+                },
+            )
+
+
+async def rpc(state: FakeSiteState, cid, payload, timeout=180):
+    return await xray_service.send_managed(state.xray, cid, {"kind": "fake_site", "payload": payload}, timeout=timeout)
+
+
+async def accept(state: FakeSiteState, cid, oid, result):
+    status = result.get("status") if result.get("status") in {"confirmed", "failed"} else "unknown"
+    safe = public_report(result)
+    async with state.db.session(write=True, lock_key=("resources", f"client:{cid}")) as session:
+        row = await binding(session, cid)
+        if not row or row.operation_id != oid:
+            raise Conflict("网站操作身份已变化")
+        task = await session.scalar(
+            select(Task).where(Task.lock_key == f"fake_sites.operation:{cid}").order_by(Task.id.desc()).limit(1)
+        )
+        operation = task.payload["operation"] if task else {}
+        if operation.get("id") != oid:
+            raise Conflict("网站任务身份与回执不匹配")
+        action = operation["action"]
+        if status in {"confirmed", "failed"} and result.get("instance_id") != row.id:
+            raise Conflict("Agent 未确认对应网站实例")
+        if status == "confirmed":
+            expected = row.desired_access if action in {"deploy", "configure"} else row.applied_access
+            if action == "deploy" and result.get("digest") != operation.get("digest"):
+                raise Conflict("网站内容回执与发布目标不匹配")
+            if action in {"deploy", "configure"} and (result.get("address"), result.get("port")) != (
+                expected.get("address"),
+                expected.get("port"),
+            ):
+                raise Conflict("网站监听回执与配置不匹配")
+            confirmed = safe["access"]
+            if action != "remove" and bool(confirmed.get("https")) != bool(expected.get("https")):
+                raise Conflict("网站 HTTPS 状态与配置不匹配")
+            if (
+                expected.get("https")
+                and action != "remove"
+                and any(
+                    confirmed.get(k) != expected.get(k)
+                    for k in (
+                        "domain",
+                        "https_address",
+                        "https_port",
+                        "certificate_id",
+                        "version_id",
+                        "fingerprint",
+                        "execution_id",
+                    )
+                )
+            ):
+                raise Conflict("网站 HTTPS 回执与配置不匹配")
+            if action == "remove" and result.get("removed") is not True:
+                raise Conflict("Agent 尚未确认网站移除")
+            if result.get("removed"):
+                if action != "remove":
+                    raise Conflict("网站移除回执与操作不匹配")
+                await session.execute(sql_delete(CertificateTarget).where(CertificateTarget.managed_site_id == row.id))
+                await session.delete(row)
+            else:
+                row.applied_access = confirmed
+                row.address, row.port = result["address"], result["port"]
+                row.site_id = row.pending_site_id or row.site_id
+        safe.update(
+            site_name=task.payload.get("site_name")
+            if status == "confirmed" and action == "deploy"
+            else row.result.get("site_name"),
+            requested_action=action,
+            applied_digest=result.get("digest", "") if status == "confirmed" else row.result.get("applied_digest", ""),
+        )
+        row.status, row.result = status, safe
+        if status in {"confirmed", "failed"}:
+            row.pending_site_id = None
+            if task and task.status not in {"pending", "running"}:
+                task.status = "succeeded" if status == "confirmed" else "failed"
+                task.result, task.finished_at = safe, utc_now()
+                task.error_code = (
+                    None if status == "confirmed" else safe.get("error_code") or "fake_site_operation_failed"
+                )
+                task.error_message = None if status == "confirmed" else "网站操作失败，请修正配置后重新应用"
+                audit = await session.get(Log, task.log_id) if task.log_id else None
+                if audit:
+                    audit.status = task.status
+    return safe
+
+
+async def mark_failed(state: FakeSiteState, cid, oid, code):
+    async with state.db.session(write=True, lock_key=f"client:{cid}") as session:
+        row = await binding(session, cid)
+        if row and row.operation_id == oid and row.status != "failed":
+            row.status = "failed"
+            row.result = {**row.result, "status": "failed", "error_code": code}
+
+
+async def run(state: FakeSiteState, payload):
+    cid, operation = payload["client_id"], dict(payload["operation"])
+    async with xray_service.lock(state.xray, cid):
+        async with state.db.session(write=True, lock_key=f"client:{cid}") as session:
+            row = await binding(session, cid)
+            if not row or row.operation_id != operation["id"] or row.status != "pending":
+                raise Conflict("网站操作已发送或状态变化；请核对回执")
+            row.status = "running"
+        try:
+            access = operation.get("access", {})
+            if access.get("https"):
+                installed = await websites.installation(state.certificates, access)
+                if installed.get("status") != "success":
+                    raise TaskFailure("certificate_install_unconfirmed", "证书安装未成功，请核对回执")
+            if operation["action"] == "deploy":
+                token = f"{cid}.{operation['id']}.{operation['digest']}.{int(time.time()) + 300}"
+                operation["url"] = f"{payload['origin']}/api/v1/fake-site-download/{token}.{sign(state.secret, token)}"
+            result = await rpc(state, cid, operation)
+            safe = await accept(state, cid, operation["id"], result)
+            if safe["status"] != "confirmed":
+                raise TaskFailure(
+                    safe.get("error_code") or "fake_site_unconfirmed", "网站操作失败或未确认，可刷新状态或重新部署"
+                )
+            return safe
+        except (Exception, asyncio.CancelledError) as exc:
+            code = (exc.code if isinstance(exc, TaskFailure) else "") or "fake_site_operation_failed"
+            await mark_failed(state, cid, operation["id"], code)
+            raise
+
+
+async def reconcile(state: FakeSiteState, cid):
+    async with xray_service.lock(state.xray, cid):
+        async with state.db.session() as session:
+            if await maintenance_busy(session, cid):
+                raise Conflict("网站任务正在执行")
+            row = await binding(session, cid)
+            if not row or not row.operation_id:
+                raise NotFound("没有待核对操作")
+        request = {"id": row.operation_id, "instance_id": row.id, "action": "receipt"}
+        try:
+            result = await rpc(state, cid, request, 30)
+        except AgentResponseError as exc:
+            if exc.status not in {400, 404, 405, 422, 501}:
+                raise
+            result = {"status": "unknown"}
+        if result.get("status") == "unknown":
+            result = await rpc(state, cid, {**request, "action": "status"}, 30)
+        if result.get("status") not in {"confirmed", "failed"}:
+            await mark_failed(state, cid, row.operation_id, "fake_site_unconfirmed")
+            return {**public_report(result), "status": "failed"}
+        return await accept(state, cid, row.operation_id, result)
+
+
+async def download(state: FakeSiteState, token):
+    parts = token.split(".")
+    if len(token) > 256 or len(parts) != 5:
+        raise Unauthorized("下载凭据无效")
+    cid, oid, digest, expiry, signature = parts
+    if (
+        not expiry.isdecimal()
+        or int(expiry) < time.time()
+        or not hmac.compare_digest(sign(state.secret, ".".join(parts[:4])), signature)
+    ):
+        raise Unauthorized("下载凭据无效或已过期")
+    async with state.db.session() as session:
+        client = await session.get(Client, cid)
+        row = await binding(session, cid)
+        if (
+            not client
+            or not client.enabled
+            or not row
+            or row.operation_id != oid
+            or row.status not in {"pending", "running"}
+        ):
+            raise Unauthorized("下载凭据已失效")
+    path = storage.build_path(state.db, digest)
+    if not path.is_file() or path.is_symlink():
+        raise NotFound("网站文件不存在")
+    return path
+
+
+async def settle_operation(db, task, status, explicit):
+    row = await binding(db, task.payload["client_id"])
+    if (
+        row
+        and row.operation_id == task.payload["operation"]["id"]
+        and row.status in {"pending", "running"}
+        and status != "succeeded"
+    ):
+        row.status = "failed"
+        row.result = {**row.result, "status": "failed", "error_code": "execution_interrupted"}
+    return False
+
+
+async def recover(state: FakeSiteState):
+    async with state.db.session(write=True, lock_key="resources") as session:
+        for row in await session.scalars(
+            select(ClientFakeSite).where(ClientFakeSite.status.in_(["pending", "running"]))
+        ):
+            row.status = "failed"
+            row.result = {**row.result, "status": "failed", "error_code": "execution_interrupted"}

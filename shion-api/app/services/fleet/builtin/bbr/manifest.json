@@ -1,0 +1,48 @@
+{
+  "id": "bbr",
+  "name": "BBR 网络调优",
+  "category": "network",
+  "category_label": "网络调优",
+  "description": "检测 Linux 内核 BBR 支持情况并管理 Shion 独立 sysctl 调优配置，仅修改 /etc/sysctl.d/99-shion-bbr.conf，不升级系统内核。",
+  "mode": "stateful",
+  "risk": "normal",
+  "exclusive": true,
+  "timeout_seconds": 30,
+  "os": ["linux"],
+  "order": 10,
+  "inspect": {
+    "script": "inspect.sh",
+    "interpreter": "sh"
+  },
+  "actions": [
+    {
+      "id": "enable",
+      "label": "应用 BBR 配置",
+      "script": "apply.sh",
+      "interpreter": "sh",
+      "variant": "primary",
+      "params": [
+        {
+          "key": "profile",
+          "label": "调优档位",
+          "type": "enum",
+          "default": "bbr_tuned",
+          "description": "推荐档位在开启 BBR + fq 队列的基础上附加常见 TCP 缓冲与连接队列调优。",
+          "options": [
+            { "value": "bbr_tuned", "label": "BBR + TCP 调优（推荐）" },
+            { "value": "bbr_only", "label": "仅开启 BBR" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "disable",
+      "label": "停用 BBR",
+      "script": "apply.sh",
+      "interpreter": "sh",
+      "variant": "outline",
+      "confirm": "将移除 /etc/sysctl.d/99-shion-bbr.conf 并恢复启用前的拥塞控制算法与受管参数；原本已启用 BBR 时将切换为可用非 BBR 算法。确认停用？",
+      "params": []
+    }
+  ]
+}

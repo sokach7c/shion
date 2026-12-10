@@ -1,0 +1,71 @@
+[project]
+name = "shion-api"
+version = "0.1.0"
+description = "Shion API"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "acme>=5.9,<6",
+  "josepy>=2,<3",
+  "regex>=2024.11,<2027",
+  "filelock>=3.16,<4",
+  "jinja2>=3.1.6,<4",
+  "httpx>=0.28,<1",
+  "cryptography>=44",
+  "sqlalchemy[asyncio]>=2.0.36,<3",
+  "aiosqlite>=0.20,<1",
+  "psycopg[binary]>=3.2,<4",
+  "alembic>=1.14,<2",
+  "fastapi==0.140.3",
+  "loguru>=0.7.3,<1",
+  "pyyaml==6.0.3",
+  "uvicorn==0.51.0",
+  "pillow>=11,<13",
+  "maxminddb>=2.6,<4",
+  "websockets>=14,<17",
+]
+
+[dependency-groups]
+# 开发工具：格式化 / 静态检查（`uv sync` 安装；不参与运行时）
+dev = [
+  "ruff>=0.12",
+  "basedpyright>=1.29",
+  "pytest>=8,<10",
+]
+
+[project.scripts]
+shion-api = "run:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+ignore-vcs = true
+exclude = ["**/__pycache__", "**/*.pyc", "**/.DS_Store"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/app", "/migrations", "/README.md", "/pyproject.toml", "/uv.lock", "/alembic.ini", "/config.example.yml", "/run.py"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app", "migrations"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"run.py" = "run.py"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+# 语法错误、未定义名称、未使用导入等 pyflakes 规则与导入排序
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "migrations"]
+
+[tool.basedpyright]
+typeCheckingMode = "basic"
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"

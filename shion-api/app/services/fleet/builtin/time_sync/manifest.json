@@ -1,0 +1,42 @@
+{
+  "id": "time_sync",
+  "name": "NTP 时钟同步",
+  "category": "system",
+  "category_label": "系统维护",
+  "description": "检测节点系统时间、时区与 NTP 同步状态（chrony / systemd-timesyncd），支持一键校准时钟偏差以避免 TLS 握手与协议鉴权异常。",
+  "mode": "stateful",
+  "risk": "normal",
+  "exclusive": true,
+  "timeout_seconds": 30,
+  "os": ["linux"],
+  "order": 50,
+  "inspect": {
+    "script": "inspect.sh",
+    "interpreter": "sh"
+  },
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即校准时钟",
+      "script": "apply.sh",
+      "interpreter": "sh",
+      "variant": "primary",
+      "params": [
+        {
+          "key": "timezone",
+          "label": "系统时区",
+          "type": "enum",
+          "default": "keep",
+          "options": [
+            { "value": "keep", "label": "保持当前时区不变" },
+            { "value": "UTC", "label": "UTC" },
+            { "value": "Asia/Shanghai", "label": "Asia/Shanghai (UTC+8)" },
+            { "value": "Asia/Tokyo", "label": "Asia/Tokyo (UTC+9)" },
+            { "value": "America/Los_Angeles", "label": "America/Los_Angeles" },
+            { "value": "Europe/London", "label": "Europe/London" }
+          ]
+        }
+      ]
+    }
+  ]
+}

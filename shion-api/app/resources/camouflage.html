@@ -1,0 +1,1586 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="Aura API：OpenAI 兼容的大模型接口服务，一个 Key 调用多家模型，按量计费。"
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23ff6a2b'/%3E%3Ccircle cx='16' cy='16' r='6.5' fill='none' stroke='%231a0b03' stroke-width='2.6'/%3E%3Ccircle cx='16' cy='16' r='2' fill='%231a0b03'/%3E%3C/svg%3E"
+    />
+    <title>Aura API · 大模型接口服务</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f3f3f4;
+        --panel: #ffffff;
+        --inset: #f5f5f6;
+        --line: #10101217;
+        --line-strong: #10101224;
+        --fg: #101012;
+        --fg-2: #5e5e66;
+        --fg-3: #74747c;
+        --accent: #ff6a2b;
+        --accent-hover: #ff7a40;
+        --accent-fg: #1a0b03;
+        --accent-soft: #ff6a2b1f;
+        --accent-text: #c4470f;
+        --danger: #e03a6a;
+        --code-bg: #18181b;
+        --code-fg: #ededef;
+        --code-dim: #8a8a93;
+        --code-key: #ff8a52;
+        --code-str: #ffc9a3;
+        --shadow: 0 0 0 1px #10101211, 0 12px 28px -6px #00000024;
+        --radius: 12px;
+        --control: 8px;
+        --mono:
+          ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0a0a0b;
+          --panel: #17171a;
+          --inset: #0e0e10;
+          --line: #ffffff16;
+          --line-strong: #ffffff21;
+          --fg: #ededef;
+          --fg-2: #a1a1aa;
+          --fg-3: #7e7e87;
+          --accent-hover: #ff7c45;
+          --accent-soft: #ff6a2b24;
+          --accent-text: #ff7a40;
+          --danger: #ff5c8a;
+          --code-bg: #0e0e10;
+          --shadow: 0 0 0 1px #ffffff14, 0 12px 28px -6px #0000008c;
+        }
+      }
+      ::selection {
+        background: #ff6a2b40;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        scroll-behavior: smooth;
+        scroll-padding-top: 76px;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          15px/1.6 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          "PingFang SC",
+          "Hiragino Sans GB",
+          "Microsoft YaHei",
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      a {
+        color: inherit;
+      }
+      code,
+      pre,
+      kbd {
+        font-family: var(--mono);
+      }
+      button,
+      input {
+        font: inherit;
+        color: inherit;
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .wrap {
+        width: 100%;
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 0 20px;
+      }
+
+      /* 顶栏 */
+      .top {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        background: color-mix(in oklab, var(--bg) 86%, transparent);
+        backdrop-filter: saturate(1.4) blur(12px);
+        -webkit-backdrop-filter: saturate(1.4) blur(12px);
+        border-bottom: 1px solid var(--line);
+      }
+      .top .wrap {
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        height: 60px;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+        text-decoration: none;
+      }
+      .brand small {
+        font-weight: 500;
+        color: var(--fg-3);
+        font-size: 13px;
+      }
+      .nav {
+        display: flex;
+        gap: 4px;
+        margin-right: auto;
+      }
+      .nav a {
+        padding: 6px 10px;
+        border-radius: 8px;
+        color: var(--fg-2);
+        text-decoration: none;
+        font-size: 14px;
+      }
+      .nav a:hover {
+        background: var(--inset);
+        color: var(--fg);
+      }
+      @media (max-width: 720px) {
+        .nav {
+          display: none;
+        }
+        .top .wrap {
+          justify-content: space-between;
+        }
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 38px;
+        padding: 0 16px;
+        border-radius: var(--control);
+        border: 1px solid var(--line-strong);
+        background: var(--panel);
+        font-size: 14px;
+        font-weight: 550;
+        text-decoration: none;
+        cursor: pointer;
+        white-space: nowrap;
+        transition:
+          background 0.15s,
+          border-color 0.15s,
+          opacity 0.15s;
+      }
+      .btn:hover {
+        background: var(--inset);
+      }
+      .btn.primary {
+        background: var(--accent);
+        border-color: transparent;
+        color: var(--accent-fg);
+      }
+      .btn.primary:hover {
+        background: var(--accent-hover);
+      }
+      .btn.sm {
+        height: 32px;
+        padding: 0 12px;
+        font-size: 13px;
+      }
+      .btn[disabled] {
+        opacity: 0.6;
+        cursor: progress;
+      }
+      .btn svg {
+        width: 15px;
+        height: 15px;
+      }
+
+      /* 公告 */
+      .notice {
+        border-bottom: 1px solid var(--line);
+        background: var(--panel);
+        color: var(--fg-2);
+        font-size: 13px;
+      }
+      .notice .wrap {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+      }
+      .notice b {
+        flex-shrink: 0;
+        color: var(--accent-text);
+        font-weight: 600;
+      }
+
+      /* 首屏 */
+      .hero {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+        gap: 48px;
+        align-items: center;
+        padding-top: 72px;
+        padding-bottom: 64px;
+      }
+      @media (max-width: 920px) {
+        .hero {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 36px;
+          padding-top: 48px;
+          padding-bottom: 48px;
+        }
+      }
+      .eyebrow {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 4px 10px 4px 8px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent-text);
+        font-size: 12.5px;
+        font-weight: 600;
+      }
+      .eyebrow i {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--accent);
+      }
+      h1 {
+        margin: 18px 0 14px;
+        font-size: clamp(32px, 5vw, 48px);
+        line-height: 1.15;
+        letter-spacing: -0.03em;
+        font-weight: 700;
+      }
+      h1 em {
+        font-style: normal;
+        color: var(--accent-text);
+      }
+      .lead {
+        margin: 0;
+        max-width: 32em;
+        color: var(--fg-2);
+        font-size: 16.5px;
+      }
+      .cta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-top: 28px;
+      }
+      .facts {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 22px;
+        margin: 28px 0 0;
+        padding: 0;
+        list-style: none;
+        color: var(--fg-3);
+        font-size: 13px;
+      }
+      .facts b {
+        color: var(--fg);
+        font-weight: 600;
+        margin-right: 4px;
+      }
+
+      /* 代码卡片 */
+      .code {
+        overflow: hidden;
+        border-radius: var(--radius);
+        background: var(--code-bg);
+        color: var(--code-fg);
+        box-shadow: var(--shadow);
+        border: 1px solid var(--line);
+      }
+      .code-head {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 8px 8px 0 12px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+      }
+      .tab {
+        padding: 8px 10px 10px;
+        border: 0;
+        border-bottom: 2px solid transparent;
+        background: none;
+        color: var(--code-dim);
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .tab[aria-selected="true"] {
+        color: var(--code-fg);
+        border-bottom-color: var(--accent);
+      }
+      .code-head .copy {
+        margin-left: auto;
+      }
+      .copy {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 28px;
+        padding: 0 9px;
+        border-radius: 7px;
+        border: 0;
+        background: rgba(255, 255, 255, 0.07);
+        color: var(--code-dim);
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .copy:hover {
+        color: var(--code-fg);
+        background: rgba(255, 255, 255, 0.12);
+      }
+      .copy svg {
+        width: 13px;
+        height: 13px;
+      }
+      .code pre {
+        margin: 0;
+        padding: 18px 20px 20px;
+        overflow-x: auto;
+        font-size: 13px;
+        line-height: 1.7;
+        tab-size: 2;
+      }
+      .code .k {
+        color: var(--code-key);
+      }
+      .code .s {
+        color: var(--code-str);
+      }
+      .code .c {
+        color: var(--code-dim);
+      }
+      .base {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 12px 10px 20px;
+        border-top: 1px solid rgba(255, 255, 255, 0.07);
+        font-size: 12.5px;
+        color: var(--code-dim);
+      }
+      .base code {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--code-fg);
+      }
+      .base .copy {
+        margin-left: auto;
+        flex-shrink: 0;
+      }
+
+      /* 分区 */
+      section.block {
+        padding: 64px 0;
+        border-top: 1px solid var(--line);
+      }
+      .block-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 12px 24px;
+        margin-bottom: 28px;
+      }
+      h2 {
+        margin: 0;
+        font-size: 26px;
+        letter-spacing: -0.02em;
+        line-height: 1.25;
+      }
+      .block-head p {
+        margin: 6px 0 0;
+        color: var(--fg-3);
+        max-width: 36em;
+      }
+      h3 {
+        margin: 0 0 6px;
+        font-size: 16px;
+      }
+
+      .grid4 {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 14px;
+      }
+      @media (max-width: 920px) {
+        .grid4 {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+      @media (max-width: 560px) {
+        .grid4 {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .card {
+        padding: 20px;
+        border-radius: var(--radius);
+        background: var(--panel);
+        border: 1px solid var(--line);
+      }
+      .card p {
+        margin: 0;
+        color: var(--fg-2);
+        font-size: 14px;
+      }
+      .ico {
+        display: grid;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        margin-bottom: 14px;
+        border-radius: 9px;
+        background: var(--accent-soft);
+        color: var(--accent-text);
+      }
+      .ico svg {
+        width: 18px;
+        height: 18px;
+      }
+
+      /* 模型表 */
+      .filters {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .chip {
+        height: 30px;
+        padding: 0 12px;
+        border-radius: 999px;
+        border: 1px solid var(--line-strong);
+        background: var(--panel);
+        color: var(--fg-2);
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .chip[aria-pressed="true"] {
+        background: var(--fg);
+        border-color: var(--fg);
+        color: var(--bg);
+      }
+      .table {
+        overflow-x: auto;
+        border-radius: var(--radius);
+        background: var(--panel);
+        border: 1px solid var(--line);
+      }
+      table {
+        width: 100%;
+        min-width: 640px;
+        border-collapse: collapse;
+        font-size: 14px;
+      }
+      th,
+      td {
+        padding: 13px 18px;
+        text-align: left;
+        border-bottom: 1px solid var(--line);
+        white-space: nowrap;
+      }
+      th {
+        color: var(--fg-3);
+        font-weight: 500;
+        font-size: 12.5px;
+        background: var(--inset);
+      }
+      tr:last-child td {
+        border-bottom: 0;
+      }
+      td.num,
+      th.num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      td code {
+        font-size: 13px;
+      }
+      .vendor {
+        color: var(--fg-3);
+      }
+      .tag {
+        display: inline-block;
+        margin-left: 8px;
+        padding: 1px 7px;
+        border-radius: 6px;
+        background: var(--accent-soft);
+        color: var(--accent-text);
+        font-size: 11.5px;
+        font-weight: 600;
+        vertical-align: 1px;
+      }
+      .note {
+        margin: 12px 2px 0;
+        color: var(--fg-3);
+        font-size: 13px;
+      }
+
+      /* 文档 */
+      .docs {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 14px;
+      }
+      @media (max-width: 920px) {
+        .docs {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .endpoints {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .endpoints li {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        padding: 9px 0;
+        border-bottom: 1px dashed var(--line);
+        font-size: 14px;
+      }
+      .endpoints li:last-child {
+        border-bottom: 0;
+      }
+      .endpoints span {
+        margin-left: auto;
+        color: var(--fg-3);
+        font-size: 13px;
+        text-align: right;
+      }
+      .method {
+        flex-shrink: 0;
+        width: 44px;
+        font: 600 11.5px var(--mono);
+        color: var(--accent-text);
+      }
+      .endpoints code {
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .inline {
+        padding: 1px 6px;
+        border-radius: 6px;
+        background: var(--inset);
+        font-size: 0.9em;
+      }
+      .errors {
+        width: 100%;
+        min-width: 0;
+        font-size: 13.5px;
+      }
+      .errors td,
+      .errors th {
+        padding: 9px 0;
+        white-space: normal;
+        vertical-align: top;
+      }
+      .errors th {
+        background: none;
+      }
+      .errors td:first-child {
+        width: 56px;
+        font: 600 13px var(--mono);
+      }
+      .errors td:nth-child(2) {
+        padding-right: 12px;
+      }
+
+      /* Key 检测 */
+      .tester {
+        grid-column: 1 / -1;
+      }
+      .tester form {
+        display: flex;
+        gap: 8px;
+        margin-top: 14px;
+      }
+      @media (max-width: 560px) {
+        .tester form {
+          flex-direction: column;
+        }
+      }
+      .field {
+        flex: 1;
+        min-width: 0;
+        height: 40px;
+        padding: 0 12px;
+        border-radius: var(--control);
+        border: 1px solid var(--line-strong);
+        background: var(--bg);
+        font-family: var(--mono);
+        font-size: 13.5px;
+      }
+      .field:focus {
+        outline: none;
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px var(--accent-soft);
+      }
+      .result {
+        margin: 12px 0 0;
+        padding: 14px 16px;
+        border-radius: var(--control);
+        background: var(--code-bg);
+        color: var(--code-fg);
+        font-size: 12.5px;
+        line-height: 1.6;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .result[hidden] {
+        display: none;
+      }
+      .result .st {
+        color: var(--code-key);
+      }
+
+      /* FAQ */
+      .faq {
+        display: grid;
+        gap: 10px;
+        max-width: 820px;
+      }
+      details {
+        border-radius: 12px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+      }
+      summary {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 15px 18px;
+        font-weight: 600;
+        cursor: pointer;
+        list-style: none;
+      }
+      summary::-webkit-details-marker {
+        display: none;
+      }
+      summary::after {
+        content: "+";
+        color: var(--fg-3);
+        font-weight: 400;
+        font-size: 20px;
+        line-height: 1;
+      }
+      details[open] summary::after {
+        content: "−";
+      }
+      details p {
+        margin: 0;
+        padding: 0 18px 16px;
+        color: var(--fg-2);
+        font-size: 14.5px;
+      }
+
+      footer {
+        padding: 28px 0 40px;
+        border-top: 1px solid var(--line);
+        color: var(--fg-3);
+        font-size: 13px;
+      }
+      footer .wrap {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 10px 24px;
+      }
+      footer nav {
+        display: flex;
+        gap: 18px;
+      }
+      footer a {
+        text-decoration: none;
+      }
+      footer a:hover {
+        color: var(--fg);
+      }
+
+      /* 登录弹窗 */
+      dialog {
+        width: min(400px, calc(100vw - 32px));
+        padding: 0;
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        background: var(--panel);
+        color: var(--fg);
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.25);
+      }
+      dialog::backdrop {
+        background: #10101247;
+        backdrop-filter: blur(2px);
+      }
+      .dlg {
+        padding: 26px 24px 22px;
+      }
+      .dlg-head {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .dlg-head p {
+        margin: 4px 0 0;
+        color: var(--fg-3);
+        font-size: 13.5px;
+      }
+      .x {
+        display: grid;
+        place-items: center;
+        width: 30px;
+        height: 30px;
+        margin: -4px -6px 0 0;
+        border: 0;
+        border-radius: 8px;
+        background: none;
+        color: var(--fg-3);
+        cursor: pointer;
+      }
+      .x:hover {
+        background: var(--inset);
+        color: var(--fg);
+      }
+      .x svg {
+        width: 16px;
+        height: 16px;
+      }
+      .dlg form {
+        display: grid;
+        gap: 14px;
+        margin-top: 20px;
+      }
+      .dlg label {
+        display: grid;
+        gap: 6px;
+        font-size: 13px;
+        font-weight: 550;
+        color: var(--fg-2);
+      }
+      .dlg .field {
+        font-family: inherit;
+        font-size: 14px;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 13px;
+      }
+      .link {
+        padding: 0;
+        border: 0;
+        background: none;
+        color: var(--accent-text);
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .link:hover {
+        text-decoration: underline;
+      }
+      .msg {
+        margin: 0;
+        padding: 9px 12px;
+        border-radius: 9px;
+        font-size: 13px;
+        background: var(--inset);
+        color: var(--fg-2);
+      }
+      .msg.err {
+        background: color-mix(in oklab, var(--danger) 12%, transparent);
+        color: var(--danger);
+      }
+      .msg[hidden] {
+        display: none;
+      }
+      .dlg .btn {
+        width: 100%;
+        height: 42px;
+      }
+      .dlg-foot {
+        margin: 16px 0 0;
+        text-align: center;
+        color: var(--fg-3);
+        font-size: 13px;
+      }
+
+      .toast {
+        position: fixed;
+        left: 50%;
+        bottom: 24px;
+        z-index: 50;
+        padding: 9px 14px;
+        border-radius: var(--control);
+        background: var(--fg);
+        color: var(--bg);
+        font-size: 13px;
+        box-shadow: var(--shadow);
+        transform: translate(-50%, 16px);
+        opacity: 0;
+        pointer-events: none;
+        transition:
+          opacity 0.2s,
+          transform 0.2s;
+      }
+      .toast.show {
+        opacity: 1;
+        transform: translate(-50%, 0);
+      }
+    </style>
+  </head>
+  <body>
+    <header class="top">
+      <div class="wrap">
+        <a class="brand" href="#" aria-label="Aura API 首页">
+          <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true">
+            <rect width="32" height="32" rx="9" fill="var(--accent)" />
+            <circle
+              cx="16"
+              cy="16"
+              r="6.5"
+              fill="none"
+              stroke="var(--accent-fg)"
+              stroke-width="2.6"
+            />
+            <circle cx="16" cy="16" r="2" fill="var(--accent-fg)" />
+          </svg>
+          Aura <small>API</small>
+        </a>
+        <nav class="nav" aria-label="主导航">
+          <a href="#features">特性</a>
+          <a href="#models">模型与价格</a>
+          <a href="#docs">接入文档</a>
+          <a href="#faq">常见问题</a>
+        </nav>
+        <button class="btn sm" type="button" data-open-login>登录控制台</button>
+      </div>
+    </header>
+
+    <div class="notice" role="note">
+      <div class="wrap">
+        <b>公告</b>
+        <span
+          >新用户注册暂时关闭，账号仅限邀请开通；已有账号与 API Key
+          不受影响。</span
+        >
+      </div>
+    </div>
+
+    <main>
+      <div class="wrap hero">
+        <div>
+          <span class="eyebrow"><i></i>OpenAI 兼容 · 按量计费</span>
+          <h1>一个 Key，<br /><em>调用主流大模型</em></h1>
+          <p class="lead">
+            统一的 OpenAI 兼容接口，覆盖对话、推理与向量模型。只需替换 Base URL
+            与 API Key，现有 SDK 和工具即可直接接入。
+          </p>
+          <div class="cta">
+            <a class="btn primary" href="#docs">查看接入文档</a>
+            <button class="btn" type="button" data-open-login>
+              登录控制台
+            </button>
+          </div>
+          <ul class="facts">
+            <li><b>9</b>个可用模型</li>
+            <li><b>SSE</b>流式输出</li>
+            <li><b>0</b>对话内容留存</li>
+          </ul>
+        </div>
+
+        <div class="code" aria-label="调用示例">
+          <div class="code-head" role="tablist" aria-label="示例语言">
+            <button
+              class="tab"
+              role="tab"
+              type="button"
+              aria-selected="true"
+              data-lang="curl"
+            >
+              cURL
+            </button>
+            <button
+              class="tab"
+              role="tab"
+              type="button"
+              aria-selected="false"
+              data-lang="python"
+            >
+              Python
+            </button>
+            <button
+              class="tab"
+              role="tab"
+              type="button"
+              aria-selected="false"
+              data-lang="node"
+            >
+              Node.js
+            </button>
+            <button
+              class="copy"
+              type="button"
+              data-copy="snippet"
+              aria-label="复制示例代码"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <rect x="9" y="9" width="12" height="12" rx="2" />
+                <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+              </svg>
+              复制
+            </button>
+          </div>
+          <pre id="snippet" role="tabpanel"></pre>
+          <div class="base">
+            Base URL
+            <code id="base-url"></code>
+            <button
+              class="copy"
+              type="button"
+              data-copy="base-url"
+              aria-label="复制 Base URL"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <rect x="9" y="9" width="12" height="12" rx="2" />
+                <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+              </svg>
+              复制
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <section class="block" id="features" aria-labelledby="features-title">
+        <div class="wrap">
+          <div class="block-head">
+            <div>
+              <h2 id="features-title">为接入而设计</h2>
+              <p>不改代码结构、不换 SDK，把精力留给业务本身。</p>
+            </div>
+          </div>
+          <div class="grid4">
+            <div class="card">
+              <div class="ico">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  aria-hidden="true"
+                >
+                  <path d="M8 9l-4 3 4 3M16 9l4 3-4 3M13.5 5l-3 14" />
+                </svg>
+              </div>
+              <h3>协议兼容</h3>
+              <p>
+                请求与响应格式与 OpenAI 一致，官方 SDK、LangChain
+                及常见客户端开箱即用。
+              </p>
+            </div>
+            <div class="card">
+              <div class="ico">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  aria-hidden="true"
+                >
+                  <path d="M4 7h16M4 12h10M4 17h6" />
+                  <circle cx="18" cy="16" r="3" />
+                </svg>
+              </div>
+              <h3>多模型统一</h3>
+              <p>
+                同一个 Key 切换不同厂商的模型，只需修改
+                <code class="inline">model</code> 字段。
+              </p>
+            </div>
+            <div class="card">
+              <div class="ico">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  aria-hidden="true"
+                >
+                  <path d="M4 19V9M10 19V5M16 19v-7M22 19H2" />
+                </svg>
+              </div>
+              <h3>用量透明</h3>
+              <p>
+                按实际 Token 计费，控制台可查看每个 Key 的调用量、费用与余额。
+              </p>
+            </div>
+            <div class="card">
+              <div class="ico">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  aria-hidden="true"
+                >
+                  <rect x="4" y="10" width="16" height="10" rx="2" />
+                  <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+                </svg>
+              </div>
+              <h3>Key 级管控</h3>
+              <p>
+                为每个 Key
+                设置额度上限、模型白名单与过期时间，泄露后可随时吊销。
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="block" id="models" aria-labelledby="models-title">
+        <div class="wrap">
+          <div class="block-head">
+            <div>
+              <h2 id="models-title">模型与价格</h2>
+              <p>
+                价格单位为人民币 / 百万
+                Token，按输入与输出分别计费，不足部分按实际用量折算。
+              </p>
+            </div>
+            <div class="filters" role="group" aria-label="按厂商筛选">
+              <button
+                class="chip"
+                type="button"
+                aria-pressed="true"
+                data-vendor=""
+              >
+                全部
+              </button>
+              <button
+                class="chip"
+                type="button"
+                aria-pressed="false"
+                data-vendor="OpenAI"
+              >
+                OpenAI
+              </button>
+              <button
+                class="chip"
+                type="button"
+                aria-pressed="false"
+                data-vendor="Anthropic"
+              >
+                Anthropic
+              </button>
+              <button
+                class="chip"
+                type="button"
+                aria-pressed="false"
+                data-vendor="Google"
+              >
+                Google
+              </button>
+              <button
+                class="chip"
+                type="button"
+                aria-pressed="false"
+                data-vendor="DeepSeek"
+              >
+                DeepSeek
+              </button>
+            </div>
+          </div>
+          <div class="table">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">模型</th>
+                  <th scope="col">厂商</th>
+                  <th scope="col">上下文</th>
+                  <th scope="col" class="num">输入</th>
+                  <th scope="col" class="num">输出</th>
+                </tr>
+              </thead>
+              <tbody id="model-rows"></tbody>
+            </table>
+          </div>
+          <p class="note">
+            价格可能随上游调整，以控制台账单为准。向量模型仅按输入计费。
+          </p>
+        </div>
+      </section>
+
+      <section class="block" id="docs" aria-labelledby="docs-title">
+        <div class="wrap">
+          <div class="block-head">
+            <div>
+              <h2 id="docs-title">接入文档</h2>
+              <p>
+                所有请求通过
+                <code class="inline">Authorization: Bearer sk-…</code> 鉴权，Key
+                在控制台「令牌」页创建。
+              </p>
+            </div>
+          </div>
+          <div class="docs">
+            <div class="card">
+              <h3>接口</h3>
+              <ul class="endpoints">
+                <li>
+                  <b class="method">POST</b><code>/v1/chat/completions</code
+                  ><span>对话补全</span>
+                </li>
+                <li>
+                  <b class="method">POST</b><code>/v1/responses</code
+                  ><span>Responses 接口</span>
+                </li>
+                <li>
+                  <b class="method">POST</b><code>/v1/completions</code
+                  ><span>文本补全</span>
+                </li>
+                <li>
+                  <b class="method">POST</b><code>/v1/embeddings</code
+                  ><span>文本向量</span>
+                </li>
+                <li>
+                  <b class="method">GET</b><code>/v1/models</code
+                  ><span>可用模型列表</span>
+                </li>
+              </ul>
+            </div>
+            <div class="card">
+              <h3>错误码</h3>
+              <table class="errors">
+                <tbody>
+                  <tr>
+                    <td>401</td>
+                    <td>未携带 Key，或 Key 格式不正确</td>
+                    <td><code class="inline">invalid_api_key</code></td>
+                  </tr>
+                  <tr>
+                    <td>404</td>
+                    <td>接口地址或请求方法错误</td>
+                    <td><code class="inline">invalid_request_error</code></td>
+                  </tr>
+                  <tr>
+                    <td>429</td>
+                    <td>账户余额或 Key 额度已用尽，充值后自动恢复</td>
+                    <td><code class="inline">insufficient_quota</code></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="card tester">
+              <h3>Key 连通性检测</h3>
+              <p>
+                直接请求本站
+                <code class="inline">GET /v1/models</code
+                >，原样显示接口返回，Key 不会被保存。
+              </p>
+              <form id="tester">
+                <input
+                  class="field"
+                  id="tester-key"
+                  type="password"
+                  placeholder="sk-..."
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="API Key"
+                />
+                <button class="btn primary" type="submit">检测</button>
+              </form>
+              <pre
+                class="result"
+                id="tester-out"
+                hidden
+                aria-live="polite"
+              ></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="block" id="faq" aria-labelledby="faq-title">
+        <div class="wrap">
+          <div class="block-head">
+            <div>
+              <h2 id="faq-title">常见问题</h2>
+            </div>
+          </div>
+          <div class="faq">
+            <details>
+              <summary>如何获得账号和 API Key？</summary>
+              <p>
+                目前仅限邀请开通。收到邀请后登录控制台，在「令牌」页即可创建与管理
+                API Key。
+              </p>
+            </details>
+            <details>
+              <summary>返回 429 insufficient_quota 是什么原因？</summary>
+              <p>
+                账户余额或该 Key 的额度已经用完。请在控制台充值或调高 Key
+                额度，恢复后无需更换 Key。
+              </p>
+            </details>
+            <details>
+              <summary>会保存我的对话内容吗？</summary>
+              <p>
+                不会。请求内容仅用于转发至上游模型，只记录 Token
+                数量等计费所需的元数据。
+              </p>
+            </details>
+            <details>
+              <summary>支持流式输出和函数调用吗？</summary>
+              <p>
+                支持。设置 <code class="inline">stream: true</code> 即以 SSE
+                返回；tools / function calling 与上游模型能力保持一致。
+              </p>
+            </details>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap">
+        <span>© <span id="year"></span> Aura API</span>
+        <nav aria-label="页脚">
+          <a href="#docs">文档</a>
+          <a href="#faq">帮助</a>
+          <a href="#" data-open-login>控制台</a>
+        </nav>
+      </div>
+    </footer>
+
+    <dialog id="login" aria-labelledby="login-title">
+      <div class="dlg">
+        <div class="dlg-head">
+          <div>
+            <h2 id="login-title" style="font-size: 20px">登录控制台</h2>
+            <p>使用受邀账号登录，管理 API Key 与用量。</p>
+          </div>
+          <button class="x" type="button" data-close aria-label="关闭">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </button>
+        </div>
+        <form id="login-form" novalidate>
+          <label>
+            邮箱
+            <input
+              class="field"
+              name="email"
+              type="email"
+              autocomplete="username"
+              placeholder="name@example.com"
+            />
+          </label>
+          <label>
+            密码
+            <input
+              class="field"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              placeholder="输入密码"
+            />
+          </label>
+          <div class="row">
+            <span></span>
+            <button class="link" type="button" id="forgot">忘记密码？</button>
+          </div>
+          <p class="msg" id="login-msg" role="alert" hidden></p>
+          <button class="btn primary" type="submit">登录</button>
+        </form>
+        <p class="dlg-foot">还没有账号？注册暂未开放，请联系邀请人。</p>
+      </div>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <script>
+      (() => {
+        "use strict";
+        const $ = (sel, root = document) => root.querySelector(sel);
+        const $$ = (sel, root = document) =>
+          Array.from(root.querySelectorAll(sel));
+        const base = `${location.origin}/v1`;
+
+        // ---- 模型价格表 ----
+        const MODELS = [
+          ["gpt-4o", "OpenAI", "128K", 17.5, 70, "推荐"],
+          ["gpt-4o-mini", "OpenAI", "128K", 1.05, 4.2],
+          ["gpt-4.1", "OpenAI", "1M", 14, 56],
+          ["o3-mini", "OpenAI", "200K", 7.7, 30.8, "推理"],
+          ["claude-3-7-sonnet", "Anthropic", "200K", 21, 105],
+          ["gemini-2.0-flash", "Google", "1M", 0.7, 2.8],
+          ["deepseek-chat", "DeepSeek", "64K", 2, 8],
+          ["deepseek-reasoner", "DeepSeek", "64K", 4, 16, "推理"],
+          ["text-embedding-3-small", "OpenAI", "8K", 0.14, null, "向量"],
+        ];
+        const price = (v) => (v == null ? "—" : `¥${v.toFixed(2)}`);
+        function renderModels(vendor) {
+          const rows = $("#model-rows");
+          rows.replaceChildren();
+          for (const [id, who, ctx, input, output, tag] of MODELS) {
+            if (vendor && who !== vendor) continue;
+            const tr = document.createElement("tr");
+            const name = document.createElement("td");
+            const code = document.createElement("code");
+            code.textContent = id;
+            name.append(code);
+            if (tag) {
+              const t = document.createElement("span");
+              t.className = "tag";
+              t.textContent = tag;
+              name.append(t);
+            }
+            tr.append(name);
+            for (const [text, cls] of [
+              [who, "vendor"],
+              [ctx, ""],
+              [price(input), "num"],
+              [price(output), "num"],
+            ]) {
+              const td = document.createElement("td");
+              td.textContent = text;
+              if (cls) td.className = cls;
+              tr.append(td);
+            }
+            rows.append(tr);
+          }
+        }
+        $$(".chip").forEach((chip) =>
+          chip.addEventListener("click", () => {
+            $$(".chip").forEach((c) =>
+              c.setAttribute("aria-pressed", String(c === chip)),
+            );
+            renderModels(chip.dataset.vendor);
+          }),
+        );
+        renderModels("");
+
+        // ---- 调用示例 ----
+        const esc = (s) =>
+          s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        const SNIPPETS = {
+          curl: () =>
+            [
+              `<span class="k">curl</span> ${esc(base)}/chat/completions \\`,
+              `  -H <span class="s">"Authorization: Bearer $AURA_API_KEY"</span> \\`,
+              `  -H <span class="s">"Content-Type: application/json"</span> \\`,
+              `  -d <span class="s">'{</span>`,
+              `<span class="s">    "model": "gpt-4o-mini",</span>`,
+              `<span class="s">    "messages": [{"role": "user", "content": "你好"}]</span>`,
+              `<span class="s">  }'</span>`,
+            ].join("\n"),
+          python: () =>
+            [
+              `<span class="k">from</span> openai <span class="k">import</span> OpenAI`,
+              ``,
+              `client = OpenAI(`,
+              `    base_url=<span class="s">"${esc(base)}"</span>,`,
+              `    api_key=<span class="s">"sk-..."</span>,  <span class="c"># 控制台「令牌」页创建</span>`,
+              `)`,
+              `reply = client.chat.completions.create(`,
+              `    model=<span class="s">"gpt-4o-mini"</span>,`,
+              `    messages=[{<span class="s">"role"</span>: <span class="s">"user"</span>, <span class="s">"content"</span>: <span class="s">"你好"</span>}],`,
+              `)`,
+              `<span class="k">print</span>(reply.choices[0].message.content)`,
+            ].join("\n"),
+          node: () =>
+            [
+              `<span class="k">import</span> OpenAI <span class="k">from</span> <span class="s">'openai'</span>;`,
+              ``,
+              `<span class="k">const</span> client = <span class="k">new</span> OpenAI({`,
+              `  baseURL: <span class="s">'${esc(base)}'</span>,`,
+              `  apiKey: process.env.AURA_API_KEY,`,
+              `});`,
+              `<span class="k">const</span> reply = <span class="k">await</span> client.chat.completions.create({`,
+              `  model: <span class="s">'gpt-4o-mini'</span>,`,
+              `  messages: [{ role: <span class="s">'user'</span>, content: <span class="s">'你好'</span> }],`,
+              `});`,
+              `console.log(reply.choices[0].message.content);`,
+            ].join("\n"),
+        };
+        function showSnippet(lang) {
+          $$(".tab").forEach((t) =>
+            t.setAttribute("aria-selected", String(t.dataset.lang === lang)),
+          );
+          $("#snippet").innerHTML = SNIPPETS[lang]();
+        }
+        $$(".tab").forEach((t) =>
+          t.addEventListener("click", () => showSnippet(t.dataset.lang)),
+        );
+        showSnippet("curl");
+        $("#base-url").textContent = base;
+
+        // ---- 复制与提示 ----
+        let toastTimer = 0;
+        function toast(text) {
+          const el = $("#toast");
+          el.textContent = text;
+          el.classList.add("show");
+          clearTimeout(toastTimer);
+          toastTimer = setTimeout(() => el.classList.remove("show"), 1800);
+        }
+        async function copy(text) {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch {
+            const area = document.createElement("textarea");
+            area.value = text;
+            area.style.position = "fixed";
+            area.style.opacity = "0";
+            document.body.append(area);
+            area.select();
+            let ok = false;
+            try {
+              ok = document.execCommand("copy");
+            } catch {}
+            area.remove();
+            return ok;
+          }
+        }
+        $$("[data-copy]").forEach((btn) =>
+          btn.addEventListener("click", async () => {
+            const ok = await copy(
+              document.getElementById(btn.dataset.copy).textContent,
+            );
+            toast(ok ? "已复制到剪贴板" : "复制失败，请手动选择复制");
+          }),
+        );
+
+        // ---- Key 检测：请求真实接口，原样展示返回 ----
+        $("#tester").addEventListener("submit", async (event) => {
+          event.preventDefault();
+          const out = $("#tester-out");
+          const button = $("#tester button");
+          const key = $("#tester-key").value.trim();
+          button.disabled = true;
+          out.hidden = false;
+          out.textContent = "请求中…";
+          try {
+            const headers = key ? { Authorization: `Bearer ${key}` } : {};
+            const res = await fetch("/v1/models", {
+              headers,
+              cache: "no-store",
+              credentials: "omit",
+            });
+            const text = await res.text();
+            let body = text;
+            try {
+              body = JSON.stringify(JSON.parse(text), null, 2);
+            } catch {}
+            out.innerHTML = "";
+            const status = document.createElement("span");
+            status.className = "st";
+            status.textContent = `HTTP ${res.status}\n`;
+            out.append(status, body);
+          } catch {
+            out.textContent = "网络错误，请稍后重试。";
+          } finally {
+            button.disabled = false;
+          }
+        });
+
+        // ---- 登录弹窗：仅受邀账号可用 ----
+        const dialog = $("#login");
+        const form = $("#login-form");
+        const msg = $("#login-msg");
+        function say(text, isError) {
+          msg.textContent = text;
+          msg.className = isError ? "msg err" : "msg";
+          msg.hidden = !text;
+        }
+        $$("[data-open-login]").forEach((el) =>
+          el.addEventListener("click", (event) => {
+            event.preventDefault();
+            say("");
+            if (typeof dialog.showModal === "function") dialog.showModal();
+            else dialog.setAttribute("open", "");
+            form.email.focus();
+          }),
+        );
+        $("[data-close]").addEventListener("click", () => dialog.close());
+        dialog.addEventListener("click", (event) => {
+          if (event.target === dialog) dialog.close();
+        });
+        $("#forgot").addEventListener("click", () =>
+          say("请联系邀请你的管理员重置密码。", false),
+        );
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          const email = form.email.value.trim();
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+            return say("请输入有效的邮箱地址。", true);
+          if (!form.password.value) return say("请输入密码。", true);
+          const submit = form.querySelector("[type=submit]");
+          submit.disabled = true;
+          submit.textContent = "登录中…";
+          say("");
+          setTimeout(
+            () => {
+              submit.disabled = false;
+              submit.textContent = "登录";
+              form.password.value = "";
+              say("邮箱或密码不正确。", true);
+              form.password.focus();
+            },
+            700 + Math.random() * 600,
+          );
+        });
+
+        $("#year").textContent = String(new Date().getFullYear());
+      })();
+    </script>
+  </body>
+</html>

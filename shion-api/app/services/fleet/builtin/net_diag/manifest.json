@@ -1,0 +1,44 @@
+{
+  "id": "net_diag",
+  "name": "网络与线路诊断",
+  "category": "diagnostics",
+  "category_label": "诊断排障",
+  "description": "只读检测节点默认路由、DNS 配置与解析、目标主机 Ping 延迟/丢包以及 HTTPS 连通性，不会改动系统任何配置。",
+  "mode": "oneshot",
+  "risk": "read_only",
+  "exclusive": false,
+  "timeout_seconds": 45,
+  "os": ["linux"],
+  "order": 30,
+  "actions": [
+    {
+      "id": "run",
+      "label": "开始网络诊断",
+      "script": "run.sh",
+      "interpreter": "sh",
+      "variant": "primary",
+      "params": [
+        {
+          "key": "target",
+          "label": "目标域名或 IP",
+          "type": "string",
+          "default": "cloudflare.com",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9.-]{0,127}$",
+          "placeholder": "cloudflare.com",
+          "description": "用于 DNS 解析、ICMP Ping 与 HTTPS 连通性探测。"
+        },
+        {
+          "key": "count",
+          "label": "Ping 次数",
+          "type": "enum",
+          "default": "4",
+          "options": [
+            { "value": "3", "label": "3 次" },
+            { "value": "4", "label": "4 次" },
+            { "value": "8", "label": "8 次" }
+          ]
+        }
+      ]
+    }
+  ]
+}
