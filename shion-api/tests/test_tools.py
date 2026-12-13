@@ -124,6 +124,25 @@ class ToolRegistryAndServiceTests(SQLiteCase):
             self.assertFalse(legacy["supported_by_agent"])
             self.assertEqual(legacy["error_code"], "agent_upgrade_required")
 
+    async def test_lost_start_receipt_preserves_identity_for_status_and_cancel(self):
+        async def lost(state, client_id, payload, **kwargs):
+            listing = await tools_service.list_executions(state, client_id)
+            self.assertEqual(listing["items"][0]["id"], payload["id"])
+            raise TimeoutError
+
+        with patch.object(tools_service, "_call_agent", side_effect=lost):
+            started = await tools_service.run_tool(
+                self.tools, "1", "bbr", ToolRunRequest(action="enable", params={"profile": "bbr_tuned"})
+            )
+        self.assertEqual(started["status"], "unknown")
+        with patch.object(
+            tools_service, "_call_agent", side_effect=[{"status": "running"}, {"status": "cancelled"}]
+        ) as send:
+            await tools_service.get_execution(self.tools, "1", started["id"])
+            cancelled = await tools_service.cancel_execution(self.tools, "1", started["id"])
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual([call.args[2]["id"] for call in send.await_args_list], [started["id"]] * 2)
+
     async def test_run_poll_incremental_logs_cancel_and_client_delete_cleanup(self):
         with patch(
             "app.services.fleet.tools.xray_service.send_managed",

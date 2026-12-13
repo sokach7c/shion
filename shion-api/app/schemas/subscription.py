@@ -30,7 +30,7 @@ class SubscriptionTemplateSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     template: Literal["minimal", "standard", "full"] = "standard"
     node_name_template: str = Field(default="", max_length=4000)
-    link_minutes: int = Field(default=5, ge=1, le=525600, strict=True)
+    link_minutes: int = Field(default=30, ge=0, le=525600, strict=True)
 
 
 class NodeNamePreview(BaseModel):

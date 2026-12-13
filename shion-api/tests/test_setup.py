@@ -1,4 +1,4 @@
-"""First-boot setup wizard, unencrypted .tar.gz backups, and online backup restore tests."""
+"""First-boot setup wizard, encrypted .shionbak backups, and online backup restore tests."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import io
 import json
 import tarfile
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -16,8 +15,9 @@ from sqlalchemy import select
 from support import SQLiteCase
 
 from app import lifecycle, main
+from app.common.errors import Conflict, Unavailable
 from app.core.database import Database
-from app.core.vault import VAULT_KEY_FILENAME, configure, resolve_secret_key
+from app.core.vault import VAULT_KEY_FILENAME, StorageCipher, configure, persist_secret_key, resolve_secret_key
 from app.models import Client, User
 from app.schemas.config import AppConfig, AuthConfig, DatabaseConfig, ServerConfig
 from app.schemas.persistent_settings import AccessSetting
@@ -25,6 +25,7 @@ from app.services.fleet import transport
 from app.services.system import access, backups, setup
 from app.services.system.settings import write_setting
 
+PASSPHRASE = "Unique-Backup-Test-42"
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
@@ -36,6 +37,15 @@ def _offline_client(**kwargs):
 
 
 class SetupAndOnlineRestoreTests(SQLiteCase):
+    def test_restored_vault_key_preserves_whitespace_and_newlines_on_restart(self):
+        configured = "configured-key-" * 3
+        secret = AuthConfig(secret_key=" \t" + "恢复密钥" * 9 + " \r\n").secret_key
+        sealed = StorageCipher(secret, "restore").encrypt(b"roundtrip")
+        persist_secret_key(self.root, secret, configured)
+        restored = resolve_secret_key(self.root, configured)
+        self.assertEqual(restored, secret)
+        self.assertEqual(StorageCipher(restored, "restore").decrypt(sealed), b"roundtrip")
+
     async def _boot_instance(self, directory: Path, secret_key: str):
         directory.mkdir(parents=True, exist_ok=True)
         config = AppConfig(
@@ -78,10 +88,30 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 self.assertEqual(status_data["database_type"], "sqlite")
                 self.assertEqual(status_data["max_backup_bytes"], backups.LIMIT)
 
+                token = setup.read_token(db.data_dir)
+                self.assertEqual((db.data_dir / "setup.token").stat().st_mode & 0o777, 0o600)
+                self.assertNotIn(token, status.text)
+                for bad_token in ("invalid", "错误"):
+                    invalid = await client.post(
+                        "/api/v1/setup/initialize",
+                        json={
+                            "setup_token": bad_token,
+                            "public_url": "https://example.com",
+                            "password": "LongPassword!",
+                        },
+                    )
+                    self.assertEqual(invalid.status_code, 403)
+                for invalid_url in ("https://bad..example", "https://-bad.example"):
+                    invalid = await client.post(
+                        "/api/v1/setup/initialize",
+                        json={"setup_token": token, "public_url": invalid_url, "password": "LongPassword!"},
+                    )
+                    self.assertEqual(invalid.status_code, 422)
                 # Invalid URL rejected
                 bad = await client.post(
                     "/api/v1/setup/initialize",
                     json={
+                        "setup_token": token,
                         "public_url": "https://panel.example.com/subpath",
                         "username": "rootadmin",
                         "password": "StrongPassword123!",
@@ -89,10 +119,24 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 )
                 self.assertEqual(bad.status_code, 422)
 
+                with (
+                    patch.object(setup.auth_service, "public_user", side_effect=RuntimeError("session failure")),
+                    self.assertRaises(RuntimeError),
+                ):
+                    await setup.initialize_system(
+                        resources,
+                        setup.SetupInitializeRequest(
+                            setup_token=token, public_url="http://rejected.example", password="LongPassword!"
+                        ),
+                    )
+                self.assertEqual(await access.public_url(db), status_data["default_public_url"])
+                self.assertEqual(setup.read_token(db.data_dir), token)
+                self.assertFalse(await setup.auth_service.is_initialized(db))
                 # Valid initialization creates builtin admin, saves public_url, and signs in
                 init = await client.post(
                     "/api/v1/setup/initialize",
                     json={
+                        "setup_token": token,
                         "public_url": "https://panel.example.com",
                         "username": "rootadmin",
                         "nickname": "站长",
@@ -102,6 +146,7 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                     },
                 )
                 self.assertEqual(init.status_code, 200, init.text)
+                self.assertFalse((db.data_dir / "setup.token").exists())
                 session_data = init.json()["data"]
                 self.assertEqual(session_data["user"]["username"], "rootadmin")
                 self.assertEqual(session_data["user"]["nickname"], "站长")
@@ -124,6 +169,7 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 again = await client.post(
                     "/api/v1/setup/initialize",
                     json={
+                        "setup_token": token,
                         "public_url": "https://other.example.com",
                         "username": "other",
                         "password": "StrongPassword123!",
@@ -145,9 +191,11 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 base_url="http://127.0.0.1:29880",
                 headers={"X-Shion-Request": "1"},
             ) as client_a:
+                token = setup.read_token(db_a.data_dir)
                 init_a = await client_a.post(
                     "/api/v1/setup/initialize",
                     json={
+                        "setup_token": token,
                         "public_url": "https://old.example.com",
                         "username": "owner",
                         "nickname": "原站长",
@@ -182,15 +230,21 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
 
                 source_pub_key = res_a.transport.public_key
 
-                # Create unencrypted .tar.gz backup via HTTP API (no password!) and download it
-                created = await client_a.post("/api/v1/backups", headers={"X-CSRF-Token": csrf_a})
+                refused = await client_a.post(
+                    "/api/v1/backups", json={"passphrase": "a" * 20}, headers={"X-CSRF-Token": csrf_a}
+                )
+                self.assertEqual(refused.status_code, 422)
+                created = await client_a.post(
+                    "/api/v1/backups", json={"passphrase": PASSPHRASE}, headers={"X-CSRF-Token": csrf_a}
+                )
                 self.assertEqual(created.status_code, 200, created.text)
                 backup_id = created.json()["data"]["id"]
                 downloaded = await client_a.get(f"/api/v1/backups/{backup_id}/download")
                 self.assertEqual(downloaded.status_code, 200)
-                self.assertIn(f"{backup_id}.tar.gz", downloaded.headers["content-disposition"])
+                self.assertIn(f"{backup_id}.shionbak", downloaded.headers["content-disposition"])
                 archive_bytes = downloaded.content
-                self.assertTrue(tarfile.is_tarfile(io.BytesIO(archive_bytes)))
+                self.assertFalse(tarfile.is_tarfile(io.BytesIO(archive_bytes)))
+                self.assertTrue(archive_bytes.startswith(backups.MAGIC))
         finally:
             await lifecycle.close_resources(res_a)
             await db_a.close()
@@ -205,14 +259,46 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 base_url="http://127.0.0.1:29880",
                 headers={"X-Shion-Request": "1"},
             ) as client_b:
+                client_b.headers.update(
+                    {"X-Shion-Setup-Token": setup.read_token(db_b.data_dir), "X-Shion-Backup-Passphrase": PASSPHRASE}
+                )
+                for data in (archive_bytes[:-1], archive_bytes[:-1] + bytes([archive_bytes[-1] ^ 1])):
+                    failure = await client_b.post("/api/v1/setup/restore", content=data)
+                    self.assertEqual(failure.status_code, 422)
+                failure = await client_b.post(
+                    "/api/v1/setup/restore",
+                    content=archive_bytes,
+                    headers={"X-Shion-Backup-Passphrase": "wrong-very-long!"},
+                )
+                self.assertEqual(failure.status_code, 422)
+                for name in ("fake-sites", "acme"):
+                    original = db_b.data_dir / name
+                    original.mkdir(exist_ok=True)
+                    (original / "sentinel").touch()
+                upload = self.root / "failure.shionbak"
+                upload.write_bytes(archive_bytes)
+                for step in ("_snapshot", "persist_secret_key"):
+                    with (
+                        patch.object(transport.httpx, "AsyncClient", side_effect=_offline_client),
+                        patch.object(setup, step, side_effect=OSError("disk failure")),
+                        self.assertRaises(OSError),
+                    ):
+                        await setup.restore_from_backup(
+                            res_b, upload, setup_token=setup.read_token(db_b.data_dir), passphrase=PASSPHRASE
+                        )
+                    self.assertFalse(await setup.auth_service.is_initialized(db_b))
+                    self.assertFalse(db_b.maintenance)
+                    for name in ("fake-sites", "acme"):
+                        self.assertTrue((db_b.data_dir / name / "sentinel").exists())
                 with patch.object(transport.httpx, "AsyncClient", side_effect=_offline_client):
                     restored = await client_b.post(
                         "/api/v1/setup/restore",
                         params={"public_url": "http://new-panel.example.com:29880"},
                         content=archive_bytes,
-                        headers={"Content-Type": "application/gzip"},
+                        headers={"Content-Type": "application/octet-stream"},
                     )
                 self.assertEqual(restored.status_code, 200, restored.text)
+                self.assertFalse(setup.read_token(db_b.data_dir))
                 body = restored.json()["data"]
                 self.assertTrue(body["restored"])
                 self.assertEqual(body["engine"], "sqlite")
@@ -256,7 +342,7 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 blocked = await client_b.post(
                     "/api/v1/setup/restore",
                     content=archive_bytes,
-                    headers={"Content-Type": "application/gzip"},
+                    headers={"Content-Type": "application/octet-stream"},
                 )
                 self.assertEqual(blocked.status_code, 409)
                 self.assertEqual(blocked.json()["error_code"], "already_initialized")
@@ -274,6 +360,12 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 base_url="http://127.0.0.1:29880",
                 headers={"X-Shion-Request": "1"},
             ) as client:
+                token = setup.read_token(db.data_dir)
+                client.headers.update({"X-Shion-Setup-Token": token, "X-Shion-Backup-Passphrase": PASSPHRASE})
+                rejected = await client.post(
+                    "/api/v1/setup/restore", content=b"no", headers={"X-Shion-Setup-Token": "bad"}
+                )
+                self.assertEqual(rejected.status_code, 403)
                 # Empty payload
                 empty = await client.post("/api/v1/setup/restore", content=b"")
                 self.assertEqual(empty.status_code, 422)
@@ -304,7 +396,11 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                         yaml.safe_dump({"auth": {"secret_key": "a" * 36}}).encode(),
                     )
                     backups.add_bytes(tar, "postgresql.dump", b"PGDMPdummy")
-                mismatch = await client.post("/api/v1/setup/restore", content=pg_buf.getvalue())
+                encrypted = io.BytesIO()
+                writer = backups.EncryptedWriter(encrypted, PASSPHRASE)
+                writer.write(pg_buf.getvalue())
+                writer.finish()
+                mismatch = await client.post("/api/v1/setup/restore", content=encrypted.getvalue())
                 self.assertEqual(mismatch.status_code, 422)
                 self.assertEqual(mismatch.json()["error_code"], "backup_engine_mismatch")
 
@@ -314,33 +410,47 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 init = await client.post(
                     "/api/v1/setup/initialize",
                     json={
+                        "setup_token": token,
                         "public_url": "http://127.0.0.1:29880",
                         "username": "admin",
                         "password": "StrongPassword123!",
                     },
                 )
                 self.assertEqual(init.status_code, 200, init.text)
+                self.assertFalse((db.data_dir / "setup.token").exists())
         finally:
             await lifecycle.close_resources(resources)
             await db.close()
 
-    async def test_postgresql_restore_invokes_pg_restore_without_password_in_argv(self):
-        pg = DatabaseConfig(type="postgresql", password="pg-secret-not-in-argv")
-        dump_path = self.root / "postgresql.dump"
-        dump_path.write_bytes(b"PGDMPtest")
+    async def test_postgresql_requires_offline_restore(self):
+        _, db, resources, _, _ = await self._boot_instance(self.root / "pg", "pg-test-" * 6)
+        try:
+            with (
+                patch.object(db.config, "type", "postgresql"),
+                patch.object(setup.auth_service, "is_initialized", return_value=False),
+            ):
+                with self.assertRaises(Conflict) as error:
+                    await setup.restore_from_backup(
+                        resources, self.root / "test", setup_token=setup.read_token(db.data_dir), passphrase=PASSPHRASE
+                    )
+                self.assertEqual(error.exception.code, "offline_restore_required")
+        finally:
+            await lifecycle.close_resources(resources)
+            await db.close()
 
-        def run_pg_restore(command, **kwargs):
-            self.assertEqual(command[0], "pg_restore")
-            self.assertIn("--clean", command)
-            self.assertIn("--single-transaction", command)
-            self.assertNotIn("pg-secret-not-in-argv", str(command))
-            password_file = Path(kwargs["env"]["PGPASSFILE"])
-            self.assertEqual(password_file.stat().st_mode & 0o777, 0o600)
-            return SimpleNamespace(returncode=0)
+    async def test_maintenance_drains_readers_and_denies_new_sessions(self):
+        entered = asyncio.Event()
 
-        with (
-            patch.object(setup.shutil, "which", return_value="/usr/bin/pg_restore"),
-            patch.object(setup.subprocess, "run", side_effect=run_pg_restore) as runner,
-        ):
-            await asyncio.to_thread(setup._restore_postgresql_dump, pg, dump_path, self.root)
-            runner.assert_called_once()
+        async def maintain():
+            async with self.db.exclusive():
+                entered.set()
+
+        async with self.db.session():
+            worker = asyncio.create_task(maintain())
+            await asyncio.sleep(0)
+            self.assertFalse(entered.is_set())
+            with self.assertRaises(Unavailable):
+                async with self.db.session():
+                    pass
+        await worker
+        self.assertTrue(entered.is_set())

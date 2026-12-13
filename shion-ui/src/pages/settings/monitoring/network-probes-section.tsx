@@ -54,7 +54,10 @@ function Form({ initial, onReset }: { initial: ProbeSettings; onReset: () => voi
     mutationFn: saveNetworkProbeSettingsApi,
     onSuccess: async (result) => {
       queryClient.setQueryData(networkProbeSettingsKey, result);
-      await queryClient.invalidateQueries({ queryKey: queryKeys.clients.all });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.clients.all }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.settings.location }),
+      ]);
       toast.success('三网目标已保存', { description: '等待各客户端 Agent 同步确认。' });
     },
     onError: (e) => setError(errorMessage(e, '保存失败')),

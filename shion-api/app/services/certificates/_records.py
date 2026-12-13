@@ -21,6 +21,7 @@ from app.models import (
 from app.models.base import new_id
 from app.schemas.certificates import DNS_PROVIDER_FIELDS, deployment_paths
 from app.services.certificates import issuer as certificate_io
+from app.services.xray.references import protect_certificate_paths
 
 if TYPE_CHECKING:
     from app.services.certificates.service import CertificateState
@@ -35,8 +36,8 @@ async def get(session: AsyncSession, cid):
     return row
 
 
-async def idle(session: AsyncSession, cid):
-    if await session.scalar(
+async def idle(session: AsyncSession, cid, *, deploying=True):
+    if deploying and await session.scalar(
         select(CertificateExecution.id)
         .join(CertificateVersion, CertificateVersion.id == CertificateExecution.version_id)
         .where(CertificateVersion.certificate_id == cid, CertificateExecution.status == "unknown")
@@ -72,7 +73,7 @@ async def provider(state: CertificateState, item_id, data):
         if not item_id:
             if data.type is None:
                 raise Invalid("请选择 DNS 厂商")
-            if not fields:
+            if set(fields) != set(DNS_PROVIDER_FIELDS[data.type]):
                 raise Invalid("请完整填写 DNS 凭据")
             p.provider = data.type
             p.secret = fields
@@ -146,6 +147,7 @@ def version(state: CertificateState, c, material):
     fingerprint = x509.load_pem_x509_certificate(material["fullchain"].encode()).fingerprint(hashes.SHA256()).hex()
     return CertificateVersion(
         certificate_id=c.id,
+        staging=c.staging,
         material=material,
         fingerprint=fingerprint,
         **{k: material[k] for k in ("domains", "ip_addresses", "issuer", "issued_at", "expires_at")},
@@ -203,6 +205,11 @@ async def get_targets(state: CertificateState, cid, data):
                 )
             )
         }
+        removed = {
+            (target.client_id, path)
+            for target in existing.values()
+            for path in (target.cert_path, target.private_key_path)
+        }
         occupied = {
             (t.client_id, p)
             for t in await session.scalars(select(CertificateTarget).where(CertificateTarget.certificate_id != cid))
@@ -220,6 +227,7 @@ async def get_targets(state: CertificateState, cid, data):
                 if (value.client_id, p) in occupied:
                     raise Conflict("该客户端文件路径已被其他部署目标占用")
                 occupied.add((value.client_id, p))
+                removed.discard((value.client_id, p))
             t = existing.get(value.id) if value.id else CertificateTarget(certificate_id=cid)
             if t is None:
                 raise Conflict("部署目标已变化")
@@ -237,6 +245,7 @@ async def get_targets(state: CertificateState, cid, data):
             session.add(t)
             await session.flush()
             keep.add(t.id)
+        await protect_certificate_paths(session, removed)
         for tid, t in existing.items():
             if tid not in keep:
                 await session.delete(t)
@@ -266,6 +275,11 @@ async def remove_locked(state: CertificateState, cid):
             raise Conflict("证书被网站引用，请先更换或关闭 HTTPS 并确认生效")
         c = await get(session, cid)
         await idle(session, cid)
+        targets = await session.scalars(select(CertificateTarget).where(CertificateTarget.certificate_id == cid))
+        await protect_certificate_paths(
+            session,
+            {(target.client_id, path) for target in targets for path in (target.cert_path, target.private_key_path)},
+        )
         await session.execute(delete(CertificateTarget).where(CertificateTarget.certificate_id == cid))
         # Retain versions and execution snapshots for audit and receipt reconciliation.
         await session.delete(c)

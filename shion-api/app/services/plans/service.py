@@ -9,7 +9,7 @@ from app.common.errors import Conflict
 from app.core.database import Database
 from app.core.vault import derive_key
 from app.models import InboundIdentity
-from app.models.plans import ClientAuthorization, PlanInbound, PlanUsage, UserCredential, UserInbound, UserPlanOverride
+from app.models.plans import ClientAuthorization, PlanInbound, PlanUsage, RetiredLedger, UserInbound, UserPlanOverride
 from app.services.xray.policies import client_credential
 
 from .grants import assign as assign
@@ -60,15 +60,16 @@ async def protect_client_removal(session: AsyncSession, cid):
 async def delete_client_records(session: AsyncSession, cid):
     identities = select(InboundIdentity.id).where(InboundIdentity.client_id == cid)
     await session.execute(delete(ClientAuthorization).where(ClientAuthorization.client_id == cid))
+    await session.execute(delete(RetiredLedger).where(RetiredLedger.client_id == cid))
     for model in (PlanUsage, UserPlanOverride):
         await session.execute(delete(model).where(model.inbound_id.in_(identities)))
 
 
-async def get_client(runtime_state: PlanResources, user, identity, inbound, *, session):
-    version = await session.scalar(select(UserCredential.version).where(UserCredential.user_id == user.id))
+def get_client(credential_key, grant, identity, inbound):
+    user = grant.user
     email = (
         f"shion-{user.uuid}-{identity.id}"
         if inbound["protocol"] in {"mixed", "http"}
         else f"shion:{user.uuid}:{identity.id}"
     )
-    return client_credential(runtime_state.credential_key, f"{user.uuid}:{identity.id}", version or 0, email, inbound)
+    return client_credential(credential_key, f"{user.uuid}:{identity.id}", grant.credential_version, email, inbound)

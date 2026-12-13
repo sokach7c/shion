@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+import h11
 import uvicorn
 from loguru import logger
 from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -18,13 +19,32 @@ from app.core import portal as _portal
 from app.core.tls import TLSMaterial, probe
 from app.schemas.config import AppConfig
 
+HEADER_TIMEOUT = 15.0
+
 
 class OriginProtocol(H11Protocol):
+    header_timer: asyncio.TimerHandle | None = None
+
     def connection_made(self, transport):
         super().connection_made(transport)
+        self.header_timer = self.loop.call_later(HEADER_TIMEOUT, transport.close)
         # Uvicorn copies this connection state into both HTTP and upgraded WS scopes.
         peer = transport.get_extra_info("ssl_object")
         self.app_state = {**self.app_state, "tls_hostname": getattr(peer, "shion_hostname", None)}
+
+    def handle_events(self):
+        super().handle_events()
+        if self.conn.their_state is h11.IDLE:
+            if self.header_timer is None:
+                self.header_timer = self.loop.call_later(HEADER_TIMEOUT, self.transport.close)
+        elif self.header_timer is not None:
+            self.header_timer.cancel()
+            self.header_timer = None
+
+    def connection_lost(self, exc):
+        if self.header_timer is not None:
+            self.header_timer.cancel()
+        super().connection_lost(exc)
 
 
 class ManagedServer(uvicorn.Server):
@@ -62,15 +82,27 @@ class ListenerState:
     def expected_count(self):
         return 1
 
-    async def verify(self):
+    async def verify(self, *, restoring=False):
         if self.tls_map:
-            for material in self.tls_map.values():
-                await probe(self.local_host, self.config.server.port, material)
+            for hostname, material in tuple(self.tls_map.items()):
+                try:
+                    await probe(self.local_host, self.config.server.port, material)
+                except (ssl.SSLError, ConnectionResetError) as error:
+                    sub_host = (urlsplit(self.subscription_url).hostname or "").encode("idna").decode()
+                    if not restoring or hostname != sub_host or len(self.tls_map) == 1:
+                        raise
+                    del self.tls_map[hostname]
+                    logger.warning("独立订阅 TLS 探测失败，已停用该 SNI 路由：异常={}", type(error).__name__)
         else:
             await probe(self.local_host, self.config.server.port)
 
     def select_context(self, connection, name, _context):
         selected = self.tls_map.get(name.lower()) if name else None
+        if name is None and not self.subscription_url and len(self.tls_map) == 1:
+            host = urlsplit(self.public_url).hostname
+            candidate = self.tls_map.get(host) if host else None
+            if candidate and candidate.ip_san:
+                selected = candidate
         if selected is None:
             return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
         connection.context = selected.context
@@ -91,15 +123,15 @@ class ListenerState:
         self.tls_map = tls
         self.subscription_url = subscription_url
         self.public_url = public_url
-        await self.start()
+        await self.start(restoring=False)
 
-    async def start(self):
+    async def start(self, *, restoring=True):
         if self.active:
             raise RuntimeError("Listeners are already running")
         if self.tls_map and urlsplit(self.public_url).scheme != "https":
             raise RuntimeError("HTTPS requires a public HTTPS origin")
         self.active = (await self.open(self.config.server.port, secure_port=bool(self.tls_map)),)
-        await self.verify()
+        await self.verify(restoring=restoring)
         self.changed.set()
 
     async def dispatch(self, secure_port: bool, scope, receive, send):
@@ -117,6 +149,9 @@ class ListenerState:
             await _portal.send_not_found(scope, send)
             return
 
+        if self.closing:
+            await _portal.send_not_found(scope, send)
+            return
         if not await _portal.classify(self, secure_port, scope, send):
             return
         await self.app(scope, receive, send)

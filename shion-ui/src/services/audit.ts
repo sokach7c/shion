@@ -47,17 +47,12 @@ export const actionLabels: Record<string, string> = {
   'clients.ledger_recovery.prepared': '下发账本恢复基线',
   'clients.ledger_recovery.confirmed': '确认账本恢复基线',
 
-  'settings.fake_sites.update': '修改伪装站点仓库',
+  'settings.cdn.update': '修改 CDN 加速设置',
   'fake_sites.sync.create': '同步伪装站点仓库',
 
   'external_nodes.import.create': '导入外部入站',
   'external_nodes.patch': '修改外部入站',
   'external_nodes.delete': '删除外部入站',
-
-  'shared_files.create': '创建共享配置文件',
-  'shared_files.update': '修改共享配置文件',
-  'shared_files.delete': '删除共享配置文件',
-  'shared_files.directory.update': '批量切换共享目录可见性',
 
   'certificates.acme.create': '创建 ACME 证书',
   'certificates.manual.create': '上传手动证书',
@@ -171,7 +166,6 @@ export const resourceLabels: Record<string, string> = {
   clients: '客户端',
   'fake-sites': '伪装网站',
   'external-nodes': '外部入站',
-  'shared-files': '共享配置',
   certificates: '证书',
   plans: '套餐与订阅',
   my: '个人订阅',
@@ -204,7 +198,6 @@ const actionGroupLabels: Record<string, string> = {
   clients: '客户端与 Xray',
   fake_sites: '伪装网站',
   external_nodes: '外部入站',
-  shared_files: '共享配置',
   certificates: '证书管理',
   plans: '套餐与用户订阅',
   my_subscription: '个人订阅',

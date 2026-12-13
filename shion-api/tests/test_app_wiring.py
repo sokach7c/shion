@@ -236,6 +236,8 @@ class FullWiringTests(SQLiteCase):
             spa = workspace / "shion-ui" / "dist" / "index.html"
             spa.parent.mkdir(parents=True)
             spa.write_text("<html>index</html>")
+            (spa.parent / "portal").mkdir()
+            (spa.parent / "portal/index.html").write_bytes(spa.read_bytes())
             with patch("app.api.static.__file__", str(fake_static)), patch("app.main.setup_logger"):
                 app = create_app(config)
             app.state.resources = resources

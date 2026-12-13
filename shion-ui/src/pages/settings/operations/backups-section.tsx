@@ -2,12 +2,16 @@ import {
   ArchiveIcon as Archive,
   CopyIcon as Copy,
   Download01Icon as Download,
+  EyeIcon as Eye,
+  EyeOffIcon as EyeOff,
   LoaderCircleIcon as Loader,
+  LockIcon as Lock,
+  SparklesIcon as Sparkles,
   TrashIcon as Trash,
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { FormEvent } from 'react';
+import { type FormEvent, useId, useState } from 'react';
 import {
   type Backup,
   createBackupApi,
@@ -18,7 +22,9 @@ import {
 import { EmptyState, Notice } from '@/components/feedback/notice';
 import { Disclosure } from '@/components/form/compose';
 import { Button, IconButton } from '@/components/ui/button';
+import { IconInput } from '@/components/ui/input';
 import { toast } from '@/components/ui/toast';
+import { cn } from '@/lib/utils';
 import {
   SettingsGroup,
   SettingsQueryState,
@@ -31,17 +37,18 @@ import { confirmDialog } from '@/stores/confirmation';
 import { copyText } from '@/utils/clipboard';
 import { downloadBlob } from '@/utils/download';
 import { formatBytes, formatDateTime, relativeTime } from '@/utils/format';
+import { GENERATED_PASSWORD_LENGTH, generateBackupPassphrase, validBackupPassphrase } from '@/utils/password';
 
 const queryKey = queryKeys.settings.backups;
 const restoreCommand =
-  'uv run python -m app.services.system.backups /path/to/backup.tar.gz /path/to/new-data --worker-id <新节点号>';
+  'uv run python -m app.services.system.backups /path/to/backup.shionbak /path/to/new-data --worker-id <新节点号>';
 
 function BackupRow({ row }: { row: Backup }) {
   const cache = useQueryClient();
   const downloadMutation = useMutation({
     mutationFn: () => downloadBackupApi(row.id),
     onSuccess: (response) => {
-      downloadBlob(response.data, `${row.id}.tar.gz`);
+      downloadBlob(response.data, `${row.id}.shionbak`);
     },
   });
   const deleteMutation = useMutation({
@@ -75,7 +82,7 @@ function BackupRow({ row }: { row: Backup }) {
           <span aria-hidden="true">·</span>
           <span className="tnum">{formatBytes(row.size)}</span>
           <span aria-hidden="true">·</span>
-          <span className="truncate font-mono text-11">{row.id}.tar.gz</span>
+          <span className="truncate font-mono text-11">{row.id}.shionbak</span>
         </span>
       }
       trailing={
@@ -115,7 +122,7 @@ function BackupList({ rows }: { rows: Backup[] }) {
         size="sm"
         icon={Archive}
         title="尚无备份"
-        description="点击下方「创建备份」后，生成的 .tar.gz 备份包会保存在主控数据目录，可直接下载。"
+        description="点击下方「创建备份」后，生成的 .shionbak 备份包会保存在主控数据目录，可直接下载。"
       />
     );
   return (
@@ -132,8 +139,8 @@ function RestoreGuide() {
     <Disclosure title="如何恢复备份" summary="初始化页上传或离线解压">
       <ol className="flex list-decimal flex-col gap-2 pl-5 text-12 text-pretty text-fg-3 marker:text-fg-4">
         <li>
-          全新部署首次启动时，打开控制台会自动进入初始化页面，切换到「从备份恢复」直接上传下载的{' '}
-          <code className="font-mono text-fg-2">.tar.gz</code> 压缩包即可恢复（要求数据库类型一致）。
+          全新 SQLite 部署首次启动时，打开控制台会自动进入初始化页面，切换到「从备份恢复」直接上传下载的{' '}
+          <code className="font-mono text-fg-2">.shionbak</code> 加密归档，并输入引导 Token 和备份口令。
         </li>
         <li>
           如需离线解压到新目录迁移，可在停止主控服务后于 <code className="font-mono text-fg-2">shion-api</code>{' '}
@@ -161,21 +168,34 @@ function RestoreGuide() {
 }
 
 export function BackupsSection() {
+  const passwordId = useId();
+  const [passphrase, setPassphrase] = useState('');
+  const [reveal, setReveal] = useState(false);
+  const [generated, setGenerated] = useState(false);
   const query = useQuery({
     queryKey,
     queryFn: ({ signal }) => listBackupsApi(signal),
   });
   const create = useMutation({
-    mutationFn: () => createBackupApi(),
+    mutationFn: () => createBackupApi({ passphrase }),
     onSuccess: async () => {
-      toast.success('备份已创建', { description: '可直接点击右侧按钮下载 .tar.gz 压缩包。' });
+      setPassphrase('');
+      setReveal(false);
+      setGenerated(false);
+      toast.success('备份已创建', { description: '可直接点击右侧按钮下载 .shionbak 加密归档。' });
       await query.refetch();
     },
   });
 
+  function fillGeneratedPassphrase() {
+    setPassphrase(generateBackupPassphrase());
+    setReveal(true);
+    setGenerated(true);
+  }
+
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (create.isPending) return;
+    if (create.isPending || !validBackupPassphrase(passphrase)) return;
     create.mutate();
   }
 
@@ -185,8 +205,8 @@ export function BackupsSection() {
     <SettingsSection
       id="backups"
       icon={Archive}
-      title="本地备份"
-      description="将业务数据（不含监控指标历史）、运行配置（含认证密钥）、伪装站点、ACME 账户与雪花 ID 状态打包为 .tar.gz 压缩包，可直接下载并在初始化页面上传恢复。"
+      title="系统备份"
+      description="将系统设置、业务数据（不含监控指标历史）、运行配置（含认证密钥）、伪装站点、ACME 账户与雪花 ID 状态打包为 .shionbak 加密归档，SQLite 可在线恢复，PostgreSQL 须离线恢复。"
       status={
         count === undefined ? undefined : (
           <SettingsStatus tone={count ? 'ok' : 'idle'}>{count ? `${count} 份备份` : '暂无备份'}</SettingsStatus>
@@ -197,14 +217,19 @@ export function BackupsSection() {
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 bg-inset/60 px-5 py-3 shadow-[inset_0_1px_0_var(--line-subtle)]">
           <p className="min-w-0 flex-1 text-12 break-words text-fg-3" aria-live="polite">
             {create.isPending ? (
-              '正在导出并打包为 .tar.gz，可能需要几分钟，请勿关闭页面。'
+              '正在导出并打包为 .shionbak，可能需要几分钟，请勿关闭页面。'
             ) : create.error ? (
               <span className="text-rose">{create.error.message}</span>
             ) : (
               '备份大小上限 512 MiB，保存在主控数据目录的 backups/ 文件夹中。'
             )}
           </p>
-          <Button type="submit" variant="primary" disabled={create.isPending} aria-busy={create.isPending}>
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={create.isPending || !validBackupPassphrase(passphrase)}
+            aria-busy={create.isPending}
+          >
             {create.isPending && (
               <HugeiconsIcon icon={Loader} className="animate-spin" strokeWidth={1.75} aria-hidden="true" />
             )}
@@ -213,9 +238,84 @@ export function BackupsSection() {
         </div>
       }
     >
+      <div className="flex flex-col gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label htmlFor={passwordId} className="text-12 font-medium text-fg-2">
+            独立备份口令（12–256 个字符，至少 6 种不同字符）
+          </label>
+          <div className="flex items-center gap-2.5">
+            {passphrase && !generated && (
+              <button
+                type="button"
+                disabled={create.isPending}
+                onClick={() => void copyText(passphrase, '备份口令')}
+                className="inline-flex items-center gap-1 text-12 text-fg-3 transition-colors hover:text-fg disabled:opacity-50"
+              >
+                <HugeiconsIcon icon={Copy} className="size-3" strokeWidth={1.75} aria-hidden="true" />
+                复制
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={create.isPending}
+              onClick={fillGeneratedPassphrase}
+              className="inline-flex items-center gap-1 text-12 font-medium text-accent-text hover:underline disabled:opacity-50"
+            >
+              <HugeiconsIcon icon={Sparkles} className="size-3" strokeWidth={1.75} aria-hidden="true" />
+              {generated ? '重新生成' : '生成强口令'}
+            </button>
+          </div>
+        </div>
+        <IconInput
+          id={passwordId}
+          icon={Lock}
+          type={reveal ? 'text' : 'password'}
+          autoComplete="new-password"
+          spellCheck={false}
+          maxLength={256}
+          value={passphrase}
+          onChange={(event) => {
+            setPassphrase(event.target.value);
+            setGenerated(false);
+          }}
+          disabled={create.isPending}
+          placeholder="请单独保存口令，遗失后无法恢复"
+          className={cn(reveal && 'font-mono text-12')}
+          trailing={
+            <IconButton
+              size="xs"
+              label={reveal ? '隐藏口令' : '显示口令'}
+              title={reveal ? '隐藏口令' : '显示口令'}
+              aria-pressed={reveal}
+              disabled={create.isPending}
+              onClick={() => setReveal((value) => !value)}
+            >
+              <HugeiconsIcon aria-hidden="true" icon={reveal ? EyeOff : Eye} strokeWidth={1.5} />
+            </IconButton>
+          }
+        />
+        {generated && passphrase && (
+          <div className="flex items-center gap-2 rounded-control bg-accent-soft py-1 pr-1 pl-2.5 text-12 text-accent-text">
+            <span className="min-w-0 flex-1">
+              已生成 {GENERATED_PASSWORD_LENGTH} 位随机强口令，创建备份前请复制并单独保存，遗失后无法恢复。
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={create.isPending}
+              className="shrink-0 text-accent-text"
+              onClick={() => void copyText(passphrase, '备份口令')}
+            >
+              <HugeiconsIcon aria-hidden="true" icon={Copy} strokeWidth={1.75} />
+              复制口令
+            </Button>
+          </div>
+        )}
+      </div>
       <Notice tone="warn" title="请妥善保管备份文件">
-        导出的 .tar.gz
-        压缩包包含数据库快照、认证密钥（auth.secret_key）与证书私钥等敏感数据，请存放在私密位置，勿公开分享。
+        导出的 .shionbak
+        加密归档包含数据库快照、认证密钥（auth.secret_key）与证书私钥等敏感数据，请存放在私密位置，勿公开分享。
       </Notice>
 
       <div className="flex flex-col gap-2">

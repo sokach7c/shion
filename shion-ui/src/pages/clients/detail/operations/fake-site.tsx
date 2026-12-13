@@ -625,7 +625,7 @@ export function FakeSiteBadge({ server }: { server: Client }) {
             <>
               <ButtonLink to="/system/settings#fake-sites" variant="ghost">
                 <HugeiconsIcon icon={Library} data-icon="inline-start" aria-hidden />
-                仓库设置
+                伪装站点同步
               </ButtonLink>
               <span className="flex-1" />
               <Button
@@ -703,12 +703,12 @@ export function FakeSiteBadge({ server }: { server: Client }) {
                   description={
                     library.length
                       ? '从网站库选择网站并设置监听地址，发布成功后自动启动。'
-                      : '请先在系统设置中配置并同步伪装站点仓库。'
+                      : '请先在系统设置中同步内置伪装站点仓库。'
                   }
                   action={
                     library.length ? undefined : (
                       <ButtonLink to="/system/settings#fake-sites" variant="outline">
-                        配置站点仓库
+                        前往同步站点
                       </ButtonLink>
                     )
                   }
@@ -725,7 +725,7 @@ export function FakeSiteBadge({ server }: { server: Client }) {
                 </h3>
                 <ButtonLink to="/system/settings#fake-sites" variant="ghost" size="xs" className="-my-1">
                   <HugeiconsIcon icon={Library} data-icon="inline-start" aria-hidden />
-                  仓库设置
+                  伪装站点同步
                 </ButtonLink>
               </div>
               {library.length ? (
@@ -744,10 +744,10 @@ export function FakeSiteBadge({ server }: { server: Client }) {
                   icon={Browser}
                   size="sm"
                   title="网站库为空"
-                  description="请先在系统设置中配置并同步伪装站点仓库。"
+                  description="请先在系统设置中同步内置伪装站点仓库。"
                   action={
                     <ButtonLink to="/system/settings#fake-sites" variant="outline" size="sm">
-                      配置站点仓库
+                      前往同步站点
                     </ButtonLink>
                   }
                 />

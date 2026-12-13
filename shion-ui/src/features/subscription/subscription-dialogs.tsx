@@ -7,8 +7,13 @@ import {
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { type FormEvent, useState } from 'react';
-import { resetSubscriptionLinkApi, type SubscriptionSummary, updateSubscriptionApi } from '@/apis/clash';
+import { type FormEvent, useId, useState } from 'react';
+import {
+  getClashMetaApi,
+  resetSubscriptionLinkApi,
+  type SubscriptionSummary,
+  updateSubscriptionApi,
+} from '@/apis/clash';
 import { getClashSettingsApi, updateClashSettingsApi } from '@/apis/system-settings';
 import { ConfirmPopover } from '@/components/feedback/confirm-popover';
 import { Notice } from '@/components/feedback/notice';
@@ -31,6 +36,7 @@ import { Button, IconButton } from '@/components/ui/button';
 import { DialogContent, DialogDescription, DialogHeader, DialogRoot, DialogTitle } from '@/components/ui/dialog';
 import { toast } from '@/components/ui/toast';
 import { AutoUpdateIntervalField } from '@/features/subscription/auto-update-interval-field';
+import { CdnPrefixControls, RuleProviderDirectSwitch } from '@/features/subscription/cdn-fields';
 import { resolveLinkFormats } from '@/features/subscription/links';
 import { useRetained } from '@/hooks/use-dialog-content';
 import { cn } from '@/lib/utils';
@@ -41,6 +47,7 @@ import {
   formatHours,
   parseIntervalHours,
 } from '@/services/subscription';
+import { DEFAULT_CDN_PREFIX, normalizeCdnPrefix, validateCdnPrefix } from '@/utils/cdn';
 import { copyText } from '@/utils/clipboard';
 import { formatDateTime, relativeTime } from '@/utils/format';
 
@@ -63,11 +70,23 @@ const matchingOptions: { value: boolean; icon: IconSvgElement; title: string; hi
 ];
 
 function SettingsForm({ subscription, onDone }: { subscription: SubscriptionSummary; onDone: () => void }) {
+  const cdnInputId = useId();
   const queryClient = useQueryClient();
+  const meta = useQuery({
+    queryKey: queryKeys.clash.meta,
+    queryFn: ({ signal }) => getClashMetaApi(signal),
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  const presets = meta.data?.cdnPresets ?? [];
+  const defaultPrefix = presets[0]?.prefix ?? DEFAULT_CDN_PREFIX;
   const state = subscription.autoUpdateState;
   const previous = subscription.autoUpdateInterval ?? state.disabledPreviousInterval;
   const [name, setName] = useState(subscription.name);
+  const [expectedVersion] = useState(subscription.version);
   const [smart, setSmart] = useState(subscription.smartNodeMatchingEnabled !== false);
+  const [cdnEnabled, setCdnEnabled] = useState(subscription.cdn?.enabled === true);
+  const [cdnBaseUrl, setCdnBaseUrl] = useState(subscription.cdn?.baseUrl || defaultPrefix);
+  const [cdnDirectDownload, setCdnDirectDownload] = useState(subscription.cdn?.directDownload === true);
   const [auto, setAuto] = useState(subscription.autoUpdateInterval !== null);
   const [hours, setHours] = useState(formatHours(previous ? previous / 3600 : AUTO_UPDATE_DEFAULT_HOURS));
   const [formatTarget, setFormatTarget] = useState<string>('');
@@ -78,14 +97,21 @@ function SettingsForm({ subscription, onDone }: { subscription: SubscriptionSumm
   const interval = parseIntervalHours(hours);
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.clash.subscriptions });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.clash.subscription(subscription.id) });
   };
 
   const save = useMutation({
     meta: { inlineError: true },
     mutationFn: () =>
       updateSubscriptionApi(subscription.id, {
+        expectedVersion,
         name: name.trim(),
         smartNodeMatchingEnabled: smart,
+        cdn: {
+          enabled: cdnEnabled,
+          baseUrl: normalizeCdnPrefix(cdnBaseUrl),
+          directDownload: cdnDirectDownload,
+        },
         autoUpdateInterval: auto && 'seconds' in interval ? interval.seconds : null,
       }),
     onSuccess: () => {
@@ -106,7 +132,8 @@ function SettingsForm({ subscription, onDone }: { subscription: SubscriptionSumm
   const trimmed = name.trim();
   const nameError = !trimmed ? '请填写订阅名称。' : trimmed.length > 100 ? '订阅名称最多 100 字。' : null;
   const intervalError = auto && 'error' in interval ? `自动更新间隔：${interval.error}。` : null;
-  const firstError = nameError ?? intervalError;
+  const cdnError = validateCdnPrefix(cdnBaseUrl, cdnEnabled) || null;
+  const firstError = nameError ?? intervalError ?? cdnError;
   const errorText = (touched && firstError) || save.error?.message;
 
   const submit = (event: FormEvent) => {
@@ -222,6 +249,46 @@ function SettingsForm({ subscription, onDone }: { subscription: SubscriptionSumm
               {state.disabledReason}。当前可用配置仍会保留；检查订阅 URL 后可重新开启。
             </Notice>
           )}
+        </ComposeSection>
+
+        <ComposeSection
+          label="CDN 加速"
+          help="开启后生成的配置与预览会直接为 GitHub 链接添加加速前缀，并可设置规则集直连下载；不影响模板与原始导入源。"
+          aside={
+            <StatusToggle
+              checked={cdnEnabled}
+              onCheckedChange={(next) => {
+                setCdnEnabled(next);
+                if (next && !cdnBaseUrl.trim()) setCdnBaseUrl(defaultPrefix);
+                setTouched(false);
+              }}
+              label="启用 GitHub 链接 CDN 加速"
+              on="已开启"
+              off="直连"
+            />
+          }
+        >
+          <CdnPrefixControls
+            id={cdnInputId}
+            label="加速地址前缀"
+            hint="可选内置公共加速节点，也可填入自建 HTTPS GitHub 反代前缀（自动补齐末尾斜杠）。"
+            presets={presets}
+            enabled={cdnEnabled}
+            baseUrl={cdnBaseUrl}
+            disabled={busy}
+            invalid={touched && Boolean(cdnError)}
+            onSelectPreset={(prefix) => {
+              setCdnBaseUrl(prefix);
+              if (!cdnEnabled) setCdnEnabled(true);
+            }}
+            onChangeUrl={setCdnBaseUrl}
+          />
+          <RuleProviderDirectSwitch
+            id={cdnInputId}
+            checked={cdnDirectDownload}
+            disabled={busy}
+            onChange={setCdnDirectDownload}
+          />
         </ComposeSection>
 
         <ComposeSection label="节点匹配" help="自动或手动更新订阅源时，如何把新拉取的节点对应回已编辑的节点。">

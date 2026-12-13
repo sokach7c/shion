@@ -211,7 +211,9 @@ def resolve_proxy_group_members(
     candidates = {member["key"]: member for member in defaults}
     for ref in config.get("extraMembers", []):
         member = available_by_key.get(member_key(ref)) or from_ref(ref)
-        if member is None or member["key"] in candidates or member["key"] == self_key:
+        if member is None or member["key"] == self_key:
+            raise ValueError(f"分组「{(self_ref or {}).get('name')}」引用不存在或指向自身：{member_key(ref)}")
+        if member["key"] in candidates:
             continue
         candidates[member["key"]] = member
 

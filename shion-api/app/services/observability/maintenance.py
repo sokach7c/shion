@@ -2,7 +2,7 @@
 
 import time
 
-from sqlalchemy import delete, exists, func, select, true
+from sqlalchemy import CursorResult, delete, exists, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import Database
@@ -70,8 +70,13 @@ async def maintain(db: Database):
                 break
             for job in jobs:
                 await materialize(session, job)
-    if time.monotonic() >= deadline:
-        return
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if not await cleanup_batch(db):
+            break
+
+
+async def cleanup_batch(db: Database):
     now = int(time.time() * 1000)
     async with db.session(write=True, lock_key="monitoring") as session:
         policy = await load_policy(session)
@@ -81,16 +86,18 @@ async def maintain(db: Database):
         if progress is None:
             progress = MetricMaintenanceState(job_key="cleanup", cursor={})
             session.add(progress)
-        statement = select(MetricSeries).order_by(MetricSeries.id).limit(16)
+        batch_size = progress.cursor.get("batch_size", 256)
+        statement = (
+            select(MetricSeries)
+            .where(~exists(select(MetricRollupJob.series_id).where(MetricRollupJob.series_id == MetricSeries.id)))
+            .order_by(MetricSeries.id)
+            .limit(32)
+        )
         if after := progress.cursor.get("series_id"):
             statement = statement.where(MetricSeries.id > after)
         series = list(await session.scalars(statement))
+        backlog = False
         for item in series:
-            pending = await session.scalar(
-                select(MetricRollupJob.series_id).where(MetricRollupJob.series_id == item.id).limit(1)
-            )
-            if pending:
-                continue
             for step, keep in windows(policy, item.metric_name).items():
                 scope = (MetricRollup.series_id == item.id, MetricRollup.resolution_ms == step)
                 expired = (
@@ -98,10 +105,18 @@ async def maintain(db: Database):
                     .where(*scope, true() if keep == 0 else MetricRollup.bucket_start_ms + step <= now - keep)
                     .distinct()
                     .order_by(MetricRollup.bucket_start_ms)
-                    .limit(128)
+                    .limit(batch_size)
                 )
-                await session.execute(delete(MetricRollup).where(*scope, MetricRollup.bucket_start_ms.in_(expired)))
-        progress.cursor = {"series_id": series[-1].id} if series else {}
+                removed = await session.execute(
+                    delete(MetricRollup)
+                    .where(*scope, MetricRollup.bucket_start_ms.in_(expired))
+                    .execution_options(synchronize_session=False)
+                )
+                backlog |= isinstance(removed, CursorResult) and removed.rowcount >= batch_size
+        progress.cursor = {
+            "series_id": series[-1].id if len(series) == 32 else None,
+            "batch_size": min(4096, batch_size * 2) if backlog else max(256, batch_size // 2),
+        }
         progress.completed_at = utc_now()
         unused = (
             select(MetricLabels.id)
@@ -109,9 +124,10 @@ async def maintain(db: Database):
                 ~exists(select(MetricSeries.id).where(MetricSeries.label_id == MetricLabels.id)),
                 ~exists(select(MetricRollup.series_id).where(MetricRollup.label_id == MetricLabels.id)),
             )
-            .limit(128)
+            .limit(batch_size)
         )
         await session.execute(delete(MetricLabels).where(MetricLabels.id.in_(unused)))
+        return backlog or len(series) == 32
 
 
 async def progress(db: Database):

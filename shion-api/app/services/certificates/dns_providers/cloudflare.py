@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import httpx
 
-from app.services.certificates.dns_providers.base import candidate_zones, dns_error, relative_name, require_fields
+from app.services.certificates.dns_providers.base import (
+    DnsBackend,
+    candidate_zones,
+    dns_error,
+    relative_name,
+    require_fields,
+)
 
 API = "https://api.cloudflare.com/client/v4"
 
 
-class CloudflareDns:
+class CloudflareDns(DnsBackend):
     def __init__(self, credentials: dict, *, timeout: float = 30, proxy: str | None = None):
         fields = require_fields("cloudflare", credentials)
         self._token = fields["token"]
@@ -21,7 +27,7 @@ class CloudflareDns:
         return httpx.Client(
             base_url=API,
             headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"},
-            timeout=self._timeout,
+            timeout=self.request_timeout,
             proxy=self._proxy,
             trust_env=False,
         )
@@ -52,33 +58,35 @@ class CloudflareDns:
                 return zone, zone_id
         raise dns_error("未找到 Cloudflare 区域，请确认域名已托管且 Token 含 Zone 读权限")
 
-    def _list_txt(self, zone_id: str, name: str) -> list[dict]:
-        payload = self._request(
-            "GET",
-            f"/zones/{zone_id}/dns_records",
-            params={"type": "TXT", "name": name, "per_page": 100},
-        )
-        return list(payload.get("result") or [])
+    def _list_txt(self, zone_id: str, name: str):
+        page = 1
+        while True:
+            payload = self._request(
+                "GET",
+                f"/zones/{zone_id}/dns_records",
+                params={"type": "TXT", "name": name, "per_page": 100, "page": page},
+            )
+            yield from payload["result"]
+            if page >= payload.get("result_info", {}).get("total_pages", 1):
+                return
+            page += 1
 
-    def upsert_txt(self, fqdn: str, content: str) -> None:
+    def upsert_txt(self, fqdn: str, content: str) -> str | None:
         zone, zone_id = self._zone_id(fqdn)
         name = relative_name(fqdn, zone)
         record_name = zone if name == "@" else f"{name}.{zone}"
         # 同名可并存多条 TXT（如根域+通配符共用 _acme-challenge），只追加不覆盖。
         for item in self._list_txt(zone_id, record_name):
-            if item.get("content") == content:
-                return
-        self._request(
+            if item.get("content", "").strip('"') == content:
+                return None
+        payload = self._request(
             "POST",
             f"/zones/{zone_id}/dns_records",
             json={"type": "TXT", "name": record_name, "content": content, "ttl": 60},
         )
 
-    def delete_txt(self, fqdn: str, content: str | None = None) -> None:
-        zone, zone_id = self._zone_id(fqdn)
-        name = relative_name(fqdn, zone)
-        record_name = zone if name == "@" else f"{name}.{zone}"
-        for item in self._list_txt(zone_id, record_name):
-            if content is not None and item.get("content") != content:
-                continue
-            self._request("DELETE", f"/zones/{zone_id}/dns_records/{item['id']}")
+        return str(payload["result"]["id"])
+
+    def delete_txt(self, fqdn: str, record_id: str) -> None:
+        _, zone_id = self._zone_id(fqdn)
+        self._request("DELETE", f"/zones/{zone_id}/dns_records/{record_id}")

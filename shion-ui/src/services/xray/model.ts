@@ -1,3 +1,4 @@
+import { sourceIPError } from '@/services/plans/model';
 import { listenerConflict } from '@/services/xray/diff';
 import {
   generateRealityShortIds,
@@ -124,6 +125,7 @@ export function usesUserAuthorization(protocol: InboundProtocol) {
 export function userAuthorizedInbound(inbound: XrayInbound): XrayInbound {
   return {
     ...inbound,
+    ipFilter: inbound.ipFilter ?? { mode: 'off', entries: [] },
     clients: [],
     accounts: [],
     flow: inbound.flow ?? '',
@@ -276,6 +278,7 @@ export function createInbound(
   const keys = generateX25519KeyPair();
   const base: XrayInbound = {
     id: newId('in'),
+    ipFilter: { mode: 'off', entries: [] },
     tag: uniqueTag(
       `${protocol}-in`,
       existing.map((item) => item.tag),
@@ -396,6 +399,8 @@ export function validateInbound(inbound: XrayInbound, others: XrayInbound[]): Fi
     const conflict = listenerConflict(inbound, others);
     if (conflict) return { field: 'port', message: conflict };
   }
+  const filterError = inbound.ipFilter && sourceIPError(0, inbound.ipFilter);
+  if (filterError) return { field: 'ipFilter', message: filterError };
   if (usesUserAuthorization(inbound.protocol) && (inbound.clients.length || inbound.accounts.length))
     return { field: 'clients', message: '此协议仅支持套餐用户授权。' };
   if (inbound.flow && !supportsFlow(inbound.protocol, inbound.transport.network, inbound.security))
@@ -435,6 +440,9 @@ export function validateOutbound(outbound: XrayOutbound, others: XrayOutbound[])
   if (others.some((item) => item.tag === outbound.tag))
     return { field: 'tag', message: `标签 ${outbound.tag} 已被其他出站使用。` };
   if (outbound.target) return null;
+  if (outbound.tls.allowInsecure) return { field: 'security', message: '当前内核不支持跳过证书校验。' };
+  if (outbound.mux.enabled && !['vless', 'vmess'].includes(outbound.protocol))
+    return { field: 'mux', message: '仅 VLESS/VMess 支持 Mux。' };
   if (outbound.protocol === 'wireguard')
     return outbound.warp ? null : { field: 'protocol', message: '请通过 WARP 管理生成出站。' };
   if (outbound.protocol === 'freedom' || outbound.protocol === 'blackhole') return null;
@@ -458,8 +466,8 @@ export function validateOutbound(outbound: XrayOutbound, others: XrayOutbound[])
       outbound.mux.concurrency > 1024)
   )
     return { field: 'mux', message: '并发数必须是 1–1024 的整数。' };
-  if (outbound.security === 'reality' && !outbound.reality.publicKey)
-    return { field: 'security', message: 'REALITY 需要服务端公钥。' };
+  if (outbound.security === 'reality' && !/^[\w-]{43}$/.test(outbound.reality.publicKey))
+    return { field: 'security', message: 'REALITY 需要无填充的 URL-safe 公钥。' };
   return null;
 }
 

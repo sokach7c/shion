@@ -39,6 +39,7 @@ def format_template(row: Json) -> Json:
     config = row["config"]
     return {
         "id": row["id"],
+        "version": row["version"],
         "name": row["name"],
         "description": row["description"],
         "builtin": False,
@@ -55,6 +56,7 @@ def builtin_templates() -> list[Json]:
     return [
         {
             "id": BUILTIN_TEMPLATE_IDS[item["id"]],
+            "version": 1,
             "name": item["name"],
             "description": item["description"],
             "builtin": True,
@@ -112,7 +114,7 @@ async def update_template(runtime_state: ClashState, template_id: str, payload: 
     if template_id in BUILTIN_TEMPLATE_IDS.values():
         raise ClashError("内置模板不能修改", 403)
     row = await runtime_state.repository.update_template(
-        template_id, _validate_template_payload(payload, partial_update=True)
+        template_id, _validate_template_payload(payload, partial_update=True), payload["expectedVersion"]
     )
     if row is None:
         raise ClashError("模板不存在", 404)

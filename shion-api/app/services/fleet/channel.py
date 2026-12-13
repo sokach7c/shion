@@ -1,6 +1,7 @@
 """现有 Agent securechan-v1 的主控端实现。"""
 
 import base64
+import hashlib
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -20,6 +21,16 @@ HANDSHAKE_HTTP_PUSH = "http-push"
 def handshake_message(channel: str, agent: bytes, master: bytes) -> bytes:
     """握手签名 v2 的签名内容：绑定 Agent 本次临时公钥与通道，签名只能用于这一次握手。"""
     return b"shion-kx-v2\n" + channel.encode() + b"\n" + agent + master
+
+
+def push_identity(instance: str, machine: str) -> str:
+    return hashlib.sha256(f"{instance}\n{machine}".encode()).hexdigest()
+
+
+def push_aad(kind: str, identity: str, request: bytes | bytearray | None = None) -> bytes:
+    if request is None:
+        return f"push-req-v2\nPOST\n{kind}\n{identity}".encode()
+    return f"push-resp-v2\nPOST\n{kind}\n{identity}".encode() + request[:9]
 
 
 def raw(key) -> bytes:

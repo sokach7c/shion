@@ -1,4 +1,4 @@
-"""Dashboard origin: browser location from the request IP, or the controller's egress IP on its own network."""
+"""Dashboard origin: derived from the configured network probe province, defaulting to Shanghai."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,16 +6,10 @@ from unittest.mock import AsyncMock, patch
 
 from support import MemoryCase
 
-from app.core.safe_fetch import FetchError
-from app.schemas.persistent_settings import GeoDataSetting
+from app.schemas.metrics import ProbeSetting
+from app.schemas.system_settings import GeoLocation
+from app.services.observability.registry import PROVINCE_LOCATIONS, PROVINCES
 from app.services.system import geodata, settings
-
-CITY_URL = "https://example.com/GeoLite2-City.mmdb"
-
-
-def located(path, nodes):
-    ip = nodes[0]["public_ipv4"]
-    return [{"country": "日本", "city": "东京", "latitude": 35.68, "longitude": 139.69, "ip": ip}]
 
 
 class LocationTests(MemoryCase):
@@ -24,38 +18,54 @@ class LocationTests(MemoryCase):
         self.directory = TemporaryDirectory(dir=Path.cwd())
         self.db.data_dir = Path(self.directory.name)
         self.state = geodata.GeoDataState(self.db, self.tasks)
-        await settings.write_setting(self.db, geodata.KEY, GeoDataSetting(geoip_city_url=CITY_URL))
-        city = geodata.get_path(self.state, "geoip_city", CITY_URL)
-        city.parent.mkdir(parents=True, exist_ok=True)
-        city.write_bytes(b"mmdb")
-        self.enterContext(patch.object(geodata, "lookup_locations", side_effect=located))
 
     async def asyncTearDown(self):
         self.directory.cleanup()
         await super().asyncTearDown()
 
-    async def test_public_request_ip_is_located_directly(self):
+    async def test_default_probe_province_is_shanghai_and_unset_falls_back_to_shanghai(self):
         with patch.object(geodata, "fetch", new_callable=AsyncMock) as fetch:
-            result = await geodata.locate(self.state, "1.1.1.1")
+            result = GeoLocation.model_validate(await geodata.locate(self.state))
+            self.assertEqual(
+                (result.source, result.province, result.province_name, result.country, result.city),
+                ("probe", "sh", "上海市", "中国", "上海"),
+            )
+            self.assertEqual((result.latitude, result.longitude), (31.23, 121.47))
+
+            await settings.write_setting(self.db, "monitoring.probes", ProbeSetting(province=None))
+            fallback = GeoLocation.model_validate(await geodata.locate(self.state))
+            self.assertEqual(
+                (fallback.source, fallback.province, fallback.province_name, fallback.country, fallback.city),
+                ("default", None, "", "中国", "上海"),
+            )
+            self.assertEqual((fallback.latitude, fallback.longitude), (31.23, 121.47))
         fetch.assert_not_awaited()
-        self.assertEqual(
-            (result["ip"], result["source"], result["city"], result["error"]), ("1.1.1.1", "request", "东京", "")
-        )
 
-    async def test_controller_network_uses_cached_egress_ip(self):
-        with patch.object(geodata, "fetch", new_callable=AsyncMock, return_value=(b"8.8.8.8\n", "text/plain")) as fetch:
-            for host in ("127.0.0.1", "::1", "192.168.1.20", "::ffff:10.0.0.5"):
-                result = await geodata.locate(self.state, host)
-                self.assertEqual((result["ip"], result["source"], result["latitude"]), ("8.8.8.8", "egress", 35.68))
-        fetch.assert_awaited_once()
+    async def test_configured_probe_province_returns_city_coordinates(self):
+        with patch.object(geodata, "fetch", new_callable=AsyncMock) as fetch:
+            await settings.write_setting(self.db, "monitoring.probes", ProbeSetting(province="gd"))
+            result = GeoLocation.model_validate(await geodata.locate(self.state))
+            self.assertEqual(
+                (result.source, result.province, result.province_name, result.country, result.city),
+                ("probe", "gd", "广东省", "中国", "广州"),
+            )
+            self.assertEqual((result.latitude, result.longitude), (23.13, 113.26))
 
-    async def test_egress_skips_bad_answers_and_retries_soon_after_failure(self):
-        answers = [FetchError("down"), (b"10.0.0.1", "text/plain"), (b"not an ip", "text/plain")]
-        with patch.object(geodata, "fetch", new_callable=AsyncMock, side_effect=answers):
-            result = await geodata.locate(self.state, "127.0.0.1")
-        self.assertEqual(result["source"], "request")
-        self.assertIsNone(result["latitude"])
-        self.assertTrue(result["error"])
-        expires, value = self.state.egress
-        self.assertIsNone(value)
-        self.assertLessEqual(expires - geodata.time.monotonic(), geodata.EGRESS_RETRY_SECONDS)
+            await settings.write_setting(self.db, "monitoring.probes", ProbeSetting(province="bj"))
+            beijing = GeoLocation.model_validate(await geodata.locate(self.state))
+            self.assertEqual((beijing.source, beijing.province, beijing.city), ("probe", "bj", "北京"))
+
+            await settings.write_setting(self.db, "monitoring.probes", ProbeSetting(province=None))
+            fallback = GeoLocation.model_validate(await geodata.locate(self.state))
+            self.assertEqual((fallback.source, fallback.province, fallback.city), ("default", None, "上海"))
+        fetch.assert_not_awaited()
+
+    def test_every_probe_province_has_valid_geo_coordinates(self):
+        self.assertEqual(set(PROVINCE_LOCATIONS), {item["code"] for item in PROVINCES})
+        for code, entry in PROVINCE_LOCATIONS.items():
+            with self.subTest(province=code):
+                parsed = GeoLocation.model_validate({"source": "probe", **entry})
+                self.assertTrue(parsed.city)
+                self.assertTrue(parsed.province_name)
+                self.assertTrue(15 <= parsed.latitude <= 55)
+                self.assertTrue(70 <= parsed.longitude <= 140)

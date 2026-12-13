@@ -255,6 +255,7 @@ class FrozenRoutes(TestCase):
             "/clients/{client_id}/tools/executions": {"get"},
             "/clients/{client_id}/tools/executions/{execution_id}": {"get"},
             "/clients/{client_id}/tools/executions/{execution_id}/cancel": {"post"},
+            "/settings/cdn": {"get", "put"},
             "/settings/geodata": {"get", "put"},
             "/geodata/files": {"get"},
             "/geodata/sync": {"post"},
@@ -284,6 +285,7 @@ class FrozenRoutes(TestCase):
         self.assertIn("201", paths["/api/v1/clients/{client_id}/xray/versions"]["post"]["responses"])
         self.assertIn("202", paths["/api/v1/geodata/sync"]["post"]["responses"])
         self.assertEqual(ACTIONS["POST", "/clients/{client_id}/logs/files/cleanup"], "clients.logs.files.create")
+        self.assertEqual(ACTIONS["PUT", "/settings/cdn"], "settings.cdn.update")
         self.assertEqual(ACTIONS["PUT", "/settings/geodata"], "settings.geodata.settings.update")
         self.assertEqual(ACTIONS["PUT", "/settings/agent-releases"], "settings.agent_updates.update")
         self.assertEqual(ACTIONS["POST", "/clients/{client_id}/tools/{tool_id}/run"], "clients.tools.run")

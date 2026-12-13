@@ -14,7 +14,7 @@ import { CountryFlag } from '@/components/display/country-flag';
 import { IconButton } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { approxLocalTime, type City, regionLabels } from '@/pages/dashboard/cities';
-import { type LngLat, timeZoneOrigin } from '@/services/geo/projection';
+import type { LngLat } from '@/services/geo/projection';
 import { DOT_LEFT, DOT_STEP, DOT_TOP, landRows } from '@/services/geo/world-dots';
 import { queryKeys } from '@/services/query-keys';
 import { formatBitRate } from '@/utils/format';
@@ -564,21 +564,16 @@ export function Globe({
 
       <p
         className="absolute bottom-4 left-4 flex max-w-[min(70%,360px)] items-center gap-2 rounded-control bg-raised/85 px-2.5 py-1.5 text-12 shadow-[inset_0_0_0_1px_var(--line-subtle)] backdrop-blur"
-        title={[originSourceLabels[origin.source], origin.ip && `IP ${origin.ip}`, origin.reason]
-          .filter(Boolean)
-          .join(' · ')}
+        title={[originSourceLabels[origin.source], origin.provinceName].filter(Boolean).join(' · ')}
       >
         <span
           aria-hidden="true"
-          className={cn(
-            'size-2 shrink-0 rounded-full',
-            origin.source === 'ip' || origin.source === 'egress' ? 'bg-accent' : 'bg-fg-4',
-          )}
+          className={cn('size-2 shrink-0 rounded-full', origin.source === 'pending' ? 'bg-fg-4' : 'bg-accent')}
         />
         <span className="shrink-0 text-fg-3">起点</span>
         <span className="truncate text-fg">{origin.source === 'pending' ? '正在定位…' : origin.label}</span>
-        {(origin.source === 'timezone' || origin.source === 'egress') && (
-          <span className="shrink-0 text-fg-3">{origin.source === 'timezone' ? '时区估算' : '出口 IP'}</span>
+        {origin.source !== 'pending' && (
+          <span className="shrink-0 text-fg-3">{origin.source === 'probe' ? '三网目标' : '默认'}</span>
         )}
       </p>
 
@@ -644,24 +639,28 @@ type FlightOrigin = {
   at: LngLat;
   /** 展示用位置名 */
   label: string;
-  ip: string;
+  /** 三网目标省份名称（默认起点时为空） */
+  provinceName: string;
   /**
-   * ip：后端 City MMDB 按请求 IP 定位；egress：请求来自主控所在网络，按主控公网出口 IP 定位；
-   * timezone：定位失败时按浏览器时区估算；pending：定位中（不绘制起点与飞线）。
+   * probe：按系统设置中的三网目标省份定位；
+   * default：未配置三网目标或加载失败，默认上海；
+   * pending：加载中（不绘制起点与飞线）。
    */
-  source: 'ip' | 'egress' | 'timezone' | 'pending';
-  /** 退回时区估算的原因 */
-  reason: string;
+  source: 'probe' | 'default' | 'pending';
+};
+
+const DEFAULT_ORIGIN: { at: LngLat; label: string } = {
+  at: [121.47, 31.23],
+  label: '中国 · 上海',
 };
 
 const originSourceLabels: Record<FlightOrigin['source'], string> = {
-  ip: '按访问 IP 定位',
-  egress: '按主控公网出口 IP 定位（本机或内网访问）',
-  timezone: '按浏览器时区估算',
+  probe: '按三网目标省份定位',
+  default: '未配置三网目标，默认上海',
   pending: '正在定位…',
 };
 
-/** 飞线起点：当前访问者的 IP 位置，失败时退回浏览器时区。 */
+/** 飞线起点：按系统设置中的三网目标省份获取坐标，未配置时默认上海。 */
 export function useClientLocation() {
   const query = useQuery({
     queryKey: queryKeys.settings.location,
@@ -671,25 +670,18 @@ export function useClientLocation() {
     refetchOnWindowFocus: false,
   });
   const data = query.data;
-  let origin: FlightOrigin;
-  if (data && data.latitude !== null && data.longitude !== null) {
-    origin = {
-      at: [data.longitude, data.latitude],
-      label: [data.country, data.city].filter(Boolean).join(' · ') || '未知位置',
-      ip: data.ip,
-      source: data.source === 'egress' ? 'egress' : 'ip',
-      reason: '',
-    };
-  } else {
-    // 定位中也先用时区位置计算城市距离，但不绘制起点与飞线，避免把估算位置当作真实起点。
-    const fallback = timeZoneOrigin();
-    origin = {
-      at: fallback.at,
-      label: fallback.label,
-      ip: data?.ip ?? '',
-      source: query.isPending ? 'pending' : 'timezone',
-      reason: data?.error || query.error?.message || (query.isPending ? '' : '无法定位访问来源'),
-    };
-  }
+  const origin: FlightOrigin = data
+    ? {
+        at: [data.longitude, data.latitude],
+        label: [data.country, data.city].filter(Boolean).join(' · ') || DEFAULT_ORIGIN.label,
+        provinceName: data.province_name ?? '',
+        source: data.source === 'probe' ? 'probe' : 'default',
+      }
+    : {
+        at: DEFAULT_ORIGIN.at,
+        label: DEFAULT_ORIGIN.label,
+        provinceName: '',
+        source: query.isPending ? 'pending' : 'default',
+      };
   return { origin, query };
 }

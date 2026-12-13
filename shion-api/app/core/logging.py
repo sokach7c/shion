@@ -21,7 +21,7 @@ _TOKEN_PATH = re.compile(r"/(clash|s|r|sub|sub-source|fake-site-download)/[^/?\s
 _ENCODED_PATH = re.compile(r"(%2[fF](?:clash|s|r|sub|sub-source|fake-site-download)%2[fF])[^%&\s\"]+")
 _BEARER = re.compile(r"(?i)\b(?:Bearer|Shion-Proof)\s+[^\s,;\"']+")
 _SECRET = re.compile(
-    r"(?i)\b(password|private[_-]?key|secret_key|device_key|bark_key|access_token|turnstile_token|token|shion_session|shion_portal_session|shion_portal_http_session|csrf_token|x-csrf-token)\b"
+    r"(?i)\b(password|passphrase|setup_token|x-shion-setup-token|x-shion-backup-passphrase|private[_-]?key|secret_key|device_key|bark_key|access_token|turnstile_token|token|shion_session|shion_portal_session|shion_portal_http_session|csrf_token|x-csrf-token)\b"
     r"([\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)"
 )
 _QUERY = re.compile(r"((?:https?://|/)[^\s?\"']*)\?[^\s\"']+")

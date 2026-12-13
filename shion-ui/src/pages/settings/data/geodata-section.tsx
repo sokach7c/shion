@@ -18,20 +18,12 @@ import {
   syncGeoDataApi,
   updateGeoSettingsApi,
 } from '@/apis/system-settings';
-import { IconInput, InlineInput, Sentence } from '@/components/form/compose';
+import { InlineInput, Sentence } from '@/components/form/compose';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Switch } from '@/components/ui/switch';
 import { toast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
-import {
-  DEFAULT_GITHUB_PROXY,
-  GITHUB_PROXIES,
-  inspectGeoProxyState,
-  proxyLabel,
-  rewriteGeoUrlWithProxy,
-} from '@/pages/settings/data/geodata-proxy';
-import { SettingsField, SettingsFooter, SettingsQueryState, SettingsSection } from '@/pages/settings/settings-section';
+import { SettingsFooter, SettingsQueryState, SettingsSection } from '@/pages/settings/settings-section';
 import { queryKeys } from '@/services/query-keys';
 import { formatDateTime, relativeTime } from '@/utils/format';
 
@@ -42,21 +34,14 @@ const section = {
   id: 'geodata',
   icon: Database,
   title: 'GEO 数据库',
-  description: '节点地区识别与规则分类使用的 GeoIP / GeoSite 数据，主控下载后保存在本地数据目录。',
+  description:
+    '使用内置官方 GeoIP / GeoSite / 城市库源，主控下载后保存在本地数据目录；网络受限时可在上方「CDN 加速」中开启代理获取。',
 } as const;
 
-type GeoUrlField = 'geoip_url' | 'geosite_url' | 'geoip_city_url';
-
-const kinds: { kind: GeoKind; field: GeoUrlField; label: string; icon: typeof Globe2; placeholder: string }[] = [
-  { kind: 'geoip', field: 'geoip_url', label: 'GeoIP', icon: Globe2, placeholder: 'geoip.dat 下载地址' },
-  { kind: 'geosite', field: 'geosite_url', label: 'GeoSite', icon: Tags, placeholder: 'geosite.dat 下载地址' },
-  {
-    kind: 'geoip_city',
-    field: 'geoip_city_url',
-    label: '城市库',
-    icon: MapPin,
-    placeholder: 'GeoLite2-City.mmdb 下载地址',
-  },
+const kinds: { kind: GeoKind; label: string; icon: typeof Globe2 }[] = [
+  { kind: 'geoip', label: 'GeoIP', icon: Globe2 },
+  { kind: 'geosite', label: 'GeoSite', icon: Tags },
+  { kind: 'geoip_city', label: '城市库', icon: MapPin },
 ];
 
 function Catalogue({
@@ -114,9 +99,7 @@ function Catalogue({
                   />
                   <span className="min-w-0 break-words">{file.error}</span>
                 </span>
-              ) : !file?.configured ? (
-                <span className="text-12 text-fg-3">未配置下载地址</span>
-              ) : ready && file.updated_at ? (
+              ) : ready && file?.updated_at ? (
                 <span className="flex flex-col text-12 text-fg-3">
                   <span title={formatDateTime(file.updated_at)}>更新于 {relativeTime(file.updated_at)}</span>
                   {file.categories.length > 0 && <span className="tnum">{file.categories.length} 个分类</span>}
@@ -135,13 +118,8 @@ function Catalogue({
 function GeoForm({ settings, onReset }: { settings: GeoSettings; onReset: () => void }) {
   const queryClient = useQueryClient();
   const hoursId = useId();
-  const [draft, setDraft] = useState(settings);
+  const [autoSync, setAutoSync] = useState(settings.geo_auto_sync);
   const [hours, setHours] = useState(String(settings.geo_sync_hours));
-  const [preferredProxy, setPreferredProxy] = useState<string>(
-    () =>
-      inspectGeoProxyState([settings.geoip_url, settings.geosite_url, settings.geoip_city_url]).detectedPrefix ??
-      DEFAULT_GITHUB_PROXY,
-  );
   const catalogue = useQuery({
     queryKey: catalogueKey,
     queryFn: ({ signal }) => getGeoCatalogueApi(signal),
@@ -165,49 +143,21 @@ function GeoForm({ settings, onReset }: { settings: GeoSettings; onReset: () => 
     },
   });
 
-  const proxyState = inspectGeoProxyState([draft.geoip_url, draft.geosite_url, draft.geoip_city_url]);
-  const selectedProxy =
-    proxyState.activePrefix ?? (proxyState.mixed ? proxyState.detectedPrefix : null) ?? preferredProxy;
-  const proxyActive = proxyState.activePrefix !== null;
-
-  function applyProxy(prefix: string | null) {
-    setDraft((d) => ({
-      ...d,
-      geoip_url: rewriteGeoUrlWithProxy(d.geoip_url, prefix),
-      geosite_url: rewriteGeoUrlWithProxy(d.geosite_url, prefix),
-      geoip_city_url: rewriteGeoUrlWithProxy(d.geoip_city_url, prefix),
-    }));
-  }
-
-  function selectProxy(prefix: string) {
-    setPreferredProxy(prefix);
-    if (proxyActive || proxyState.mixed) {
-      applyProxy(prefix);
-    }
-  }
-
   const hoursValue = Number(hours);
   const hoursInvalid = !/^\d+$/.test(hours) || hoursValue < 1 || hoursValue > 8760;
   const next: GeoSettings = {
-    geoip_url: draft.geoip_url.trim(),
-    geosite_url: draft.geosite_url.trim(),
-    geoip_city_url: draft.geoip_city_url.trim(),
-    geo_auto_sync: draft.geo_auto_sync,
+    geo_auto_sync: autoSync,
     geo_sync_hours: hoursInvalid ? settings.geo_sync_hours : hoursValue,
   };
-  const noSource = !next.geoip_url && !next.geosite_url && !next.geoip_city_url;
   const dirty =
-    (Object.keys(next) as (keyof GeoSettings)[]).some((key) => next[key] !== settings[key]) ||
+    next.geo_auto_sync !== settings.geo_auto_sync ||
+    next.geo_sync_hours !== settings.geo_sync_hours ||
     hours !== String(settings.geo_sync_hours);
-  const error = hoursInvalid
-    ? '同步间隔请输入 1–8760 的整数小时。'
-    : next.geo_auto_sync && noSource
-      ? '开启自动同步需要至少一个下载地址。'
-      : save.error?.message;
+  const error = hoursInvalid ? '同步间隔请输入 1–8760 的整数小时。' : save.error?.message;
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (hoursInvalid || (next.geo_auto_sync && noSource) || save.isPending) return;
+    if (hoursInvalid || save.isPending) return;
     save.mutate(next);
   }
 
@@ -217,81 +167,6 @@ function GeoForm({ settings, onReset }: { settings: GeoSettings; onReset: () => 
       onSubmit={submit}
       footer={<SettingsFooter dirty={dirty} pending={save.isPending} error={error} onReset={onReset} />}
     >
-      <SettingsField label="下载地址" hint="留空的数据库不会下载；地址需为不含账号密码的 HTTP(S) 链接。">
-        <div className="flex flex-col gap-2">
-          {kinds.map(({ field, label, icon, placeholder }) => (
-            <IconInput
-              key={field}
-              icon={icon}
-              type="url"
-              value={draft[field]}
-              onChange={(e) => setDraft((d) => ({ ...d, [field]: e.target.value }))}
-              placeholder={placeholder}
-              aria-label={`${label}下载地址`}
-              spellCheck={false}
-              inputClassName="font-mono text-12"
-            />
-          ))}
-        </div>
-
-        <div className="mt-1 flex flex-col gap-2 rounded-control bg-inset/60 p-3 shadow-[inset_0_0_0_1px_var(--line-subtle)]">
-          <div className="flex items-center justify-between gap-3">
-            <label
-              htmlFor={`${hoursId}-proxy`}
-              className={cn(
-                'flex min-w-0 items-center gap-2 text-13 font-medium select-none',
-                proxyState.hasGitHubUrl ? 'cursor-pointer text-fg' : 'cursor-not-allowed text-fg-3',
-              )}
-            >
-              <Checkbox
-                id={`${hoursId}-proxy`}
-                checked={proxyActive}
-                indeterminate={proxyState.mixed}
-                disabled={!proxyState.hasGitHubUrl}
-                onCheckedChange={(checked) => applyProxy(checked ? selectedProxy : null)}
-              />
-              <span>GitHub 代理加速</span>
-            </label>
-            <span className="font-mono text-11 text-fg-3">
-              {proxyActive ? proxyLabel(proxyState.activePrefix) : proxyState.mixed ? '部分使用代理' : '直连'}
-            </span>
-          </div>
-
-          <fieldset className="flex flex-wrap gap-1.5 border-0 p-0" aria-label="常用 GitHub 代理">
-            {GITHUB_PROXIES.map((proxy) => {
-              const selected = selectedProxy === proxy.prefix;
-              return (
-                <button
-                  key={proxy.id}
-                  type="button"
-                  aria-pressed={selected}
-                  disabled={!proxyState.hasGitHubUrl}
-                  onClick={() => selectProxy(proxy.prefix)}
-                  className={cn(
-                    'inline-flex h-6 items-center rounded-pill px-2.5 font-mono text-11 transition-colors outline-none',
-                    'focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:outline-solid',
-                    'disabled:pointer-events-none disabled:opacity-45',
-                    selected && proxyActive
-                      ? 'bg-accent text-on-accent shadow-[0_1px_2px_rgb(0_0_0/0.12)]'
-                      : selected
-                        ? 'bg-raised text-fg shadow-[inset_0_0_0_1px_var(--line-strong)]'
-                        : 'bg-raised/60 text-fg-3 shadow-[inset_0_0_0_1px_var(--line-subtle)] hover:text-fg-2',
-                  )}
-                >
-                  {proxy.label}
-                </button>
-              );
-            })}
-          </fieldset>
-
-          <p className="text-11 text-fg-3">
-            {proxyState.hasGitHubUrl
-              ? '勾选或切换代理将直接修改上方 GitHub 下载地址前缀，点击保存后生效。'
-              : '当前下载地址中没有 GitHub 链接，无需代理加速。'}
-          </p>
-        </div>
-      </SettingsField>
-
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-4">
           <div className="min-w-0">
@@ -303,13 +178,9 @@ function GeoForm({ settings, onReset }: { settings: GeoSettings; onReset: () => 
               GeoSite，每次启动均检查下载一次，缺失或来源变更也自动补齐；关闭后不定时更新，手动同步仍会通知 Agent。
             </p>
           </div>
-          <Switch
-            aria-labelledby={`${hoursId}-auto`}
-            checked={draft.geo_auto_sync}
-            onChange={(checked) => setDraft((d) => ({ ...d, geo_auto_sync: checked }))}
-          />
+          <Switch aria-labelledby={`${hoursId}-auto`} checked={autoSync} onChange={setAutoSync} />
         </div>
-        {draft.geo_auto_sync && (
+        {autoSync && (
           <Sentence>
             <span>每</span>
             <InlineInput
@@ -352,9 +223,15 @@ export function GeodataSection() {
           error={settings.error}
           retrying={settings.isFetching}
           onRetry={() => void settings.refetch()}
-          rows={4}
+          rows={2}
         />
       </SettingsSection>
     );
-  return <GeoForm key={seq} settings={settings.data} onReset={() => setSeq((n) => n + 1)} />;
+  return (
+    <GeoForm
+      key={`${seq}:${settings.data.geo_auto_sync}:${settings.data.geo_sync_hours}`}
+      settings={settings.data}
+      onReset={() => setSeq((n) => n + 1)}
+    />
+  );
 }

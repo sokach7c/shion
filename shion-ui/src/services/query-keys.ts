@@ -93,12 +93,6 @@ export const queryKeys = {
 
   externalNodes: ['external-nodes'] as const,
 
-  sharedFiles: {
-    all: ['shared-files'] as const,
-    list: ['shared-files', 'list'] as const,
-    detail: (id: string | null) => ['shared-files', 'detail', id] as const,
-  },
-
   alerts: {
     metrics: ['alerts', 'metrics'] as const,
     templates: ['alerts', 'templates'] as const,
@@ -117,6 +111,7 @@ export const queryKeys = {
     metrics: ['settings', 'metrics'] as const,
     networkProbes: ['settings', 'network-probes'] as const,
     storage: ['settings', 'storage'] as const,
+    cdn: ['settings', 'cdn'] as const,
     geodata: ['settings', 'geodata', 'settings'] as const,
     geoCatalogue: ['settings', 'geodata', 'catalogue'] as const,
     location: ['settings', 'geodata', 'location'] as const,

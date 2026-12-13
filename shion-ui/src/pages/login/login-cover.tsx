@@ -1,5 +1,5 @@
 import { motion, useReducedMotion } from 'motion/react';
-import { useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 import { BrandLockup } from '@/components/display/brand-mark';
 import { EASE_OUT } from '@/lib/ease';
 import { cn } from '@/lib/utils';
@@ -7,7 +7,7 @@ import { ActionSwapText } from '@/pages/login/action-swap';
 import { FlightCover } from '@/pages/login/flight-cover';
 
 /**
- * 登录封面：小方格网格拼出的世界地图与飞线（见 flight-cover.tsx）+ 逐字浮现的标题与轮换关键词。
+ * 登录与初始化封面：小方格网格拼出的世界地图与飞线（见 flight-cover.tsx）+ 逐字浮现的标题与轮换关键词。
  * 颜色全部来自主题变量，随明暗主题切换；标题以外均为装饰。
  */
 
@@ -15,7 +15,7 @@ import { FlightCover } from '@/pages/login/flight-cover';
 const keywords = ['节点', '线路', '订阅', '流量', '证书'];
 
 /** 逐字浮现：每个字从轻微模糊、下沉处升起。 */
-function RevealText({ text, delay = 0, className }: { text: string; delay?: number; className?: string }) {
+export function RevealText({ text, delay = 0, className }: { text: string; delay?: number; className?: string }) {
   const reduce = useReducedMotion();
   if (reduce) return <span className={className}>{text}</span>;
   return (
@@ -39,7 +39,7 @@ function RevealText({ text, delay = 0, className }: { text: string; delay?: numb
 }
 
 /** 关键词每 2.4 秒逐字滚动换一个。 */
-function RotatingKeyword() {
+export function RotatingKeyword() {
   const reduce = useReducedMotion();
   const [index, setIndex] = useState(0);
   useEffect(() => {
@@ -55,7 +55,17 @@ function RotatingKeyword() {
   );
 }
 
-export function LoginCover({ className }: { className?: string }) {
+export function LoginCover({
+  className,
+  headerExtra,
+  headline,
+  description = '部署节点、分发订阅、观测流量，都在同一个控制台中完成。',
+}: {
+  className?: string;
+  headerExtra?: ReactNode;
+  headline?: ReactNode;
+  description?: string;
+}) {
   return (
     <section
       aria-label="Shion"
@@ -72,22 +82,25 @@ export function LoginCover({ className }: { className?: string }) {
       />
       <FlightCover className="-z-10" />
 
-      <header className="relative flex items-center justify-between p-8">
+      <header className="relative flex items-center justify-between gap-3 p-8">
         <BrandLockup size={24} />
+        {headerExtra}
       </header>
 
       <div className="relative mt-auto p-8 pt-24 [background:linear-gradient(to_top,var(--bg-inset)_35%,transparent)] xl:p-10 xl:pt-28">
         <h2 className="max-w-[16em] text-[34px] leading-[42px] font-medium tracking-[-0.025em] text-fg xl:text-[40px] xl:leading-[48px]">
-          <span className="flex flex-wrap items-baseline">
-            <RevealText text="所有" />
-            <RotatingKeyword />
-            <RevealText text="，" delay={0.1} />
-          </span>
-          <RevealText text="尽在一处掌控。" delay={0.25} className="block text-fg-3" />
+          {headline ?? (
+            <>
+              <span className="flex flex-wrap items-baseline">
+                <RevealText text="所有" />
+                <RotatingKeyword />
+                <RevealText text="，" delay={0.1} />
+              </span>
+              <RevealText text="尽在一处掌控。" delay={0.25} className="block text-fg-3" />
+            </>
+          )}
         </h2>
-        <p className="mt-4 max-w-[30em] text-14 leading-relaxed text-pretty text-fg-2">
-          部署节点、分发订阅、观测流量，都在同一个控制台中完成。
-        </p>
+        <p className="mt-4 max-w-[30em] text-14 leading-relaxed text-pretty text-fg-2">{description}</p>
         <p className="mt-8 text-12 text-fg-4">© {new Date().getFullYear()} Shion</p>
       </div>
     </section>

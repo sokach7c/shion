@@ -39,3 +39,19 @@ export function generatePassword(length = GENERATED_PASSWORD_LENGTH) {
   }
   return chars.join('');
 }
+
+/** 校验 .shionbak 备份口令强度：12–256 个字符，至少含 6 种不同字符。 */
+export function validBackupPassphrase(value: string): boolean {
+  const length = Array.from(value).length;
+  return length >= 12 && length <= 256 && new Set(value.trim()).size >= 6;
+}
+
+/** 生成符合 .shionbak 校验规则（12–256 位、至少含 6 种不同字符）的随机强口令。 */
+export function generateBackupPassphrase(length = GENERATED_PASSWORD_LENGTH): string {
+  const targetLength = Math.min(Math.max(length, 12), 256);
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const candidate = generatePassword(targetLength);
+    if (validBackupPassphrase(candidate)) return candidate;
+  }
+  return generatePassword(targetLength);
+}

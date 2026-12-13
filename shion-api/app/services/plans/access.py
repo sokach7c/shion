@@ -64,13 +64,21 @@ async def grants(session: AsyncSession, uid=None, inbound_ids=None) -> list[Gran
             select(UserPlanOverride).where(UserPlanOverride.assignment_id.in_([a.id for a, _, _, _ in rows]))
         )
     }
-    versions = dict((await session.execute(select(UserCredential.user_id, UserCredential.version))).all())
+    direct_rows = (await session.execute(direct)).all()
+    user_ids = {user.id for _, user, _, _ in rows} | {user.id for _, user in direct_rows}
+    versions = dict(
+        (
+            await session.execute(
+                select(UserCredential.user_id, UserCredential.version).where(UserCredential.user_id.in_(user_ids))
+            )
+        ).all()
+    )
     result = [
         Grant(u, a, r, overrides.get((a.id, r.inbound_id)), r.traffic_mode or p.traffic_mode, versions.get(u.id, 0))
         for a, u, r, p in rows
     ]
     seen = {(g.user.id, g.inbound_id) for g in result}
-    for a, u in await session.execute(direct):
+    for a, u in direct_rows:
         if (u.id, a.inbound_id) in seen:
             raise Conflict("套餐与直绑入站冲突，请先解除重复关联")
         result.append(Grant(u, a, a, None, a.traffic_mode, versions.get(u.id, 0)))
@@ -101,15 +109,10 @@ async def validate_exclusive(session: AsyncSession):
 
 
 async def validate_capacity(session: AsyncSession):
+    from .authorization import check_payloads
+
     await validate_exclusive(session)
-    identities = {i.id: i.client_id for i in await session.scalars(select(InboundIdentity))}
-    counts = {}
-    for grant in await grants(session):
-        if grant.period.enabled and grant.user.enabled:
-            cid = identities.get(grant.inbound_id)
-            counts[cid] = counts.get(cid, 0) + 1
-            if counts[cid] > 1024:
-                raise Conflict("单客户端用户入站授权超过 1024 项，请减少关联")
+    await check_payloads(session)
 
 
 async def remove_user_grants(session: AsyncSession, uid):

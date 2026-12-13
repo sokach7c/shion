@@ -18,8 +18,9 @@ MIN_AUTO_UPDATE_INTERVAL_SECONDS_ADMIN = 3600
 AUTO_UPDATE_NODE_QUOTA_FAILURE_THRESHOLD = 3
 AUTO_UPDATE_NODE_QUOTA_DISABLED_REASON = "节点数连续超过配额"
 
-_NUMERIC_RE = re.compile(r"^\d+(?:\.\d+)?(?:e[+-]?\d+)?$", re.IGNORECASE)
-_BYTES_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB|PB)\b", re.IGNORECASE)
+MAX_TRAFFIC = 2**63 - 1
+_NUMERIC_RE = re.compile(r"^[0-9]{1,19}(?:\.[0-9]{1,9})?(?:e[+-]?[0-9]{1,3})?$", re.IGNORECASE)
+_BYTES_RE = re.compile(r"(?<![\d.])([0-9]{1,19}(?:\.[0-9]{1,9})?)[ \t]{0,16}(B|KB|MB|GB|TB|PB)\b", re.IGNORECASE)
 _BYTE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
 _TRAFFIC_KEYS = ("upload", "download", "total")
 
@@ -29,7 +30,7 @@ def min_auto_update_interval_seconds(is_admin: bool) -> int:
 
 
 def _non_negative(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    return type(value) in (int, float) and 0 <= value <= MAX_TRAFFIC
 
 
 def _decode(value: str) -> str:
@@ -63,8 +64,8 @@ def parse_subscription_user_info(header: str) -> Json:
         if not key or not value:
             continue
         if _NUMERIC_RE.match(value):
-            numeric = float(value)
-            if math.isfinite(numeric) and numeric >= 0:
+            numeric = int(value) if value.isdecimal() else float(value)
+            if _non_negative(numeric):
                 normalized = normalize_expire_seconds(numeric) if key == "expire" else math.floor(numeric)
                 if normalized is not None:
                     info[key] = normalized
@@ -79,7 +80,7 @@ def parse_subscription_user_info(header: str) -> Json:
 def normalize_user_info(info: Any) -> Json:
     if not isinstance(info, dict):
         return {}
-    out: Json = {key: info[key] for key in _TRAFFIC_KEYS if _non_negative(info.get(key))}
+    out: Json = {key: int(info[key]) for key in _TRAFFIC_KEYS if _non_negative(info.get(key))}
     expire = normalize_expire_seconds(info.get("expire"))
     if expire is not None:
         out["expire"] = expire
@@ -115,10 +116,13 @@ def _labeled_value(text: str, labels: tuple[str, ...]) -> str | None:
 
 
 def _human_bytes(text: str) -> int | None:
+    if len(text) > 512:
+        return None
     match = _BYTES_RE.search(text)
     if not match:
         return None
-    return round(float(match.group(1)) * 1024 ** _BYTE_UNITS.index(match.group(2).upper()))
+    amount = round(float(match.group(1)) * 1024 ** _BYTE_UNITS.index(match.group(2).upper()))
+    return amount if amount <= MAX_TRAFFIC else None
 
 
 def _node_hints(nodes: list[Json]) -> Json:
@@ -131,7 +135,7 @@ def _node_hints(nodes: list[Json]) -> Json:
     )
     for node in nodes:
         name = node["name"].strip() if isinstance(node, dict) and isinstance(node.get("name"), str) else ""
-        if not name:
+        if not name or len(name) > 512:
             continue
         for key, labels, convert in specs:
             if key in hints:
@@ -182,7 +186,7 @@ def merge_subscription_user_info(target: Json, patch: Any) -> Json:
     normalized = normalize_user_info(patch)
     for key in _TRAFFIC_KEYS:
         if key in normalized:
-            target[key] = target.get(key, 0) + normalized[key]
+            target[key] = min(MAX_TRAFFIC, target.get(key, 0) + normalized[key])
     if _valid_expire(normalized.get("expire")):
         current = target.get("expire")
         target["expire"] = min(current, normalized["expire"]) if _non_negative(current) else normalized["expire"]
@@ -216,9 +220,7 @@ def _profile_url(value: Any) -> str | None:
 def normalize_response_info(raw: Any) -> Json | None:
     if not isinstance(raw, dict):
         return None
-    out: Json = {key: raw[key] for key in _TRAFFIC_KEYS if _non_negative(raw.get(key))}
-    if _non_negative(raw.get("expire")) and raw["expire"] > MIN_EXPIRE_SECONDS:
-        out["expire"] = raw["expire"]
+    out = normalize_user_info(raw)
     url = _profile_url(raw.get("profileWebPageUrl", raw.get("profile-web-page-url")))
     if url:
         out["profileWebPageUrl"] = url

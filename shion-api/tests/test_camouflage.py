@@ -13,11 +13,9 @@ from app.main import create_app
 from app.models.enums import UserRole
 from app.schemas.config import AppConfig, AuthConfig, ServerConfig
 from app.schemas.persistent_settings import AccessSetting
-from app.schemas.shared_files import SharedFileCreate
 from app.schemas.users import UserCreate
 from app.services.fleet import master_migration, transport
 from app.services.identity import users as users_service
-from app.services.subscription import shared_files as shared_files_service
 from app.services.system.settings import write_setting
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -81,6 +79,15 @@ class CamouflageRuntimeTests(SQLiteCase):
             )
             (dist_dir / "favicon.svg").write_text("<svg>shion-icon</svg>", encoding="utf-8")
             (dist_dir / "assets" / "app-ABCDEFGH.js").write_text("console.log('app');", encoding="utf-8")
+            portal = dist_dir / "portal"
+            (portal / "assets").mkdir(parents=True)
+            (portal / "index.html").write_bytes((dist_dir / "index.html").read_bytes())
+            (portal / "favicon.svg").write_bytes((dist_dir / "favicon.svg").read_bytes())
+            (portal / "assets/app-ABCDEFGH.js").write_text("portal app")
+            (portal / "assets/admin-ABCDEFGH.js").write_text("/settings/geodata")
+            (portal / "manifest.json").write_text(
+                '{"index.html":{"file":"assets/app-ABCDEFGH.js"},"admin":{"file":"assets/admin-ABCDEFGH.js"}}'
+            )
 
             with (
                 patch("app.api.static.frontend_index", return_value=(dist_dir / "index.html").resolve()),
@@ -178,7 +185,6 @@ class CamouflageRuntimeTests(SQLiteCase):
                         "/portal/favicon.svg",
                         "/portal/assets/app-ABCDEFGH.js",
                         "/s/invalid-token",
-                        "/f/missing.txt",
                         "/random/unknown",
                     ):
                         resp = await anon.get(probe_path)
@@ -202,7 +208,6 @@ class CamouflageRuntimeTests(SQLiteCase):
                         ("GET", "/portal/assets/app-ABCDEFGH.js", {}),
                         ("GET", "/s/invalid-token", {}),
                         ("GET", "/s/invalid-token?target=nonsense", {}),
-                        ("GET", "/f/missing.txt", {}),
                         ("GET", "/api/v1/auth/session", {"X-Shion-Portal": "1"}),
                         ("GET", "/api/v1/auth/session", fake_portal),
                         ("GET", "/api/v1/my/subscription", fake_portal),
@@ -232,7 +237,7 @@ class CamouflageRuntimeTests(SQLiteCase):
 
                     console_asset = await anon.get(f"/{prefix}/assets/app-ABCDEFGH.js")
                     self.assertEqual(console_asset.status_code, 200)
-                    self.assertIn("immutable", console_asset.headers["cache-control"])
+                    self.assertEqual(console_asset.headers["cache-control"], "public, max-age=31536000, immutable")
                     self.assertIn("app", console_asset.text)
 
                     # Root-only/internal routes must not be exposed under /{route_prefix}.
@@ -240,7 +245,6 @@ class CamouflageRuntimeTests(SQLiteCase):
                         f"/{prefix}/_shion_health",
                         f"/{prefix}/portal/",
                         f"/{prefix}/s/abc",
-                        f"/{prefix}/f/a.txt",
                     ):
                         self.assertEqual((await anon.get(blocked_under_prefix)).status_code, 404, blocked_under_prefix)
 
@@ -260,9 +264,6 @@ class CamouflageRuntimeTests(SQLiteCase):
                         ),
                     )
                 ).model_dump()
-                await shared_files_service.create_file(
-                    self.db, SharedFileCreate(path="rules/demo.txt", content="DOMAIN,example.com", enabled=True)
-                )
 
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app),
@@ -307,11 +308,6 @@ class CamouflageRuntimeTests(SQLiteCase):
                     base_url="https://panel.example.com:29880",
                     headers={"X-Shion-Request": "1"},
                 ) as portal_client:
-                    # Valid shared file at root works.
-                    shared_resp = await portal_client.get("/f/rules/demo.txt")
-                    self.assertEqual(shared_resp.status_code, 200)
-                    self.assertEqual(shared_resp.text, "DOMAIN,example.com")
-
                     enter = await portal_client.get(f"/portal/?token={portal_token}", follow_redirects=False)
                     self.assertEqual(enter.status_code, 303, enter.text)
                     self.assertEqual(enter.headers["location"], "/portal/")
@@ -327,8 +323,10 @@ class CamouflageRuntimeTests(SQLiteCase):
 
                     portal_asset = await portal_client.get("/portal/assets/app-ABCDEFGH.js")
                     self.assertEqual(portal_asset.status_code, 200)
-                    self.assertIn("immutable", portal_asset.headers["cache-control"])
+                    self.assertEqual(portal_asset.headers["cache-control"], "private, max-age=31536000, immutable")
                     self.assertIn("app", portal_asset.text)
+                    denied = await portal_client.get("/portal/assets/admin-ABCDEFGH.js")
+                    self.assertEqual((denied.status_code, denied.text), (404, "Not Found"))
 
                     portal_icon = await portal_client.get("/portal/favicon.svg")
                     self.assertEqual(portal_icon.status_code, 200)
@@ -373,7 +371,7 @@ class SubscriptionDomainMaskingTests(SQLiteCase):
                 baseline = await client.get("/random/unknown")
                 self.assertEqual((baseline.status_code, baseline.text), (404, "Not Found"))
                 expected = (404, list(baseline.headers.multi_items()), baseline.content)
-                for probe_path in ("/s/invalid-token", "/f/missing.txt", "/portal/", "/v1/models", "/"):
+                for probe_path in ("/s/invalid-token", "/portal/", "/v1/models", "/"):
                     resp = await client.get(probe_path)
                     self.assertEqual(
                         (resp.status_code, list(resp.headers.multi_items()), resp.content), expected, probe_path

@@ -104,7 +104,9 @@ export function SubscriptionLinkPanel({
   async function copyUrl() {
     if (!available || !selected || expiredNow()) return;
     if (await copyRaw(selected.url)) {
-      setMessage(expiring ? '地址已复制，请在有效期内导入客户端。' : '地址已复制，可在客户端中粘贴导入。');
+      setMessage(
+        expiring && expiresAt !== null ? '地址已复制，请在有效期内导入客户端。' : '地址已复制，可在客户端中粘贴导入。',
+      );
     } else {
       setManualCopy(selected.url);
     }
@@ -172,7 +174,9 @@ export function SubscriptionLinkPanel({
   const expiryText = !expiring
     ? ''
     : expiresAt === null
-      ? '暂无可用地址，请点击“刷新外链”生成。'
+      ? selected
+        ? '长期有效，不限制访问时间。'
+        : '暂无可用地址，请点击“刷新外链”生成。'
       : expired
         ? `已于 ${expiryDate} 过期，重新启用后地址不变。`
         : `有效期至 ${expiryDate}，过期后可重新启用，地址不变。`;

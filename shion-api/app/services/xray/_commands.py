@@ -32,16 +32,17 @@ async def settle_control(db, row, status, explicit):
     return False
 
 
-def command_response(command, receipt, result):
+def command_response(command, receipt, result, runtime=None):
     """No awaits: complete a waiting command even while its caller holds the operation lock."""
     if isinstance(receipt, dict):
         result["acknowledged_receipt"] = receipt.get("id")
         if command and receipt.get("id") == command["id"] and not command["future"].done():
-            command["future"].set_result(
-                receipt.get("result")
-                if command["action"] in {"logs", "operation", "retire"} and receipt.get("success") is True
-                else receipt.get("success") is True
-            )
+            value = receipt.get("success") is True
+            if command["action"] in {"start", "stop", "restart"}:
+                value = (value, runtime)
+            elif value and command["action"] in {"logs", "operation", "retire"}:
+                value = receipt.get("result")
+            command["future"].set_result(value)
     if command and not command["sent"]:
         command["sent"] = True
         result["command"] = {
@@ -276,7 +277,7 @@ async def control(state: XrayState, payload):
                 ) from exc
         else:
             try:
-                accepted = await _await_command(state, cid, action, 65)
+                accepted, runtime = await _await_command(state, cid, action, 65)
             except TimeoutError as exc:
                 raise TaskFailure(
                     "xray_command_timeout", "65 秒内未收到 Xray 控制回执，请核对远端状态；不会自动重发"
@@ -284,9 +285,10 @@ async def control(state: XrayState, payload):
             if not accepted:
                 raise TaskFailure("xray_command_rejected", "Agent 明确拒绝 Xray 控制指令，请检查远端状态")
             logger.debug("Xray 控制指令已回执，正在核对状态：客户端={}，动作={}", cid, action)
-            _, snapshot = state.observed.get(cid, (0, None))
-            if snapshot is None:
-                raise TaskFailure("xray_state_unavailable", "Xray 指令已回执，但尚无可验证的运行状态")
+            try:
+                snapshot = await operations.observe(state, cid, runtime)
+            except (ValueError, Invalid) as exc:
+                raise TaskFailure("xray_state_unavailable", "Xray 指令已回执，但尚无可验证的运行状态") from exc
         if error := snapshot.get("error"):
             raise TaskFailure(snapshot.get("error_code") or "xray_state_unconfirmed", error)
         if snapshot["running"] != (action != "stop") or snapshot.get("sync_status") == "recovery_failed":

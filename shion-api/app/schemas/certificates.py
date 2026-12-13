@@ -103,12 +103,17 @@ class Provider(Model):
         return value
 
     def credential_fields(self) -> dict[str, str]:
-        if self.type is None:
-            return {}
-        return {key: getattr(self, key).strip() for key in DNS_PROVIDER_FIELDS[self.type] if getattr(self, key).strip()}
+        return {
+            key: getattr(self, key).strip()
+            for fields in DNS_PROVIDER_FIELDS.values()
+            for key in fields
+            if getattr(self, key).strip()
+        }
 
     @model_validator(mode="after")
     def credentials_valid(self):
+        if self.token and any(not char.isascii() or not (char.isalnum() or char in "-_") for char in self.token):
+            raise ValueError("Cloudflare Token 格式无效")
         # 创建时 type 必填且字段齐全；更新时由服务层结合是否换密再校验。
         if self.type is None:
             return self
@@ -116,9 +121,6 @@ class Provider(Model):
         provided = [key for key in fields if getattr(self, key).strip()]
         if provided and len(provided) != len(fields):
             raise ValueError("请完整填写该 DNS 厂商所需凭据")
-        if self.type == "cloudflare" and self.token:
-            if any(not c.isascii() or not (c.isalnum() or c in "-_") for c in self.token):
-                raise ValueError("Cloudflare Token 格式无效")
         return self
 
 
@@ -344,6 +346,7 @@ class CertificateView(BaseModel):
     status: Literal["pending", "issuing", "valid", "expired", "error"]
     operation: str | None
     needs_reissue: bool
+    version_staging: bool
     issuer: str | None
     issued_at: str | None
     expires_at: str | None

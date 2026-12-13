@@ -153,6 +153,8 @@ class LinksPersistenceTests(SQLiteCase):
             self.assertEqual(resp.status_code, 200, resp.text)
             self.assertEqual(resp.headers["content-type"].split(";")[0], "application/yaml")
             self.assertIn("HK01", resp.text)
+            head = await client.head(f"/s/{token}")
+            self.assertEqual((head.content, head.headers["content-length"]), (b"", str(len(resp.content))))
 
             rejected = await client.get(f"/s/{token}?target=base64")
             self.assertEqual(rejected.status_code, 422)

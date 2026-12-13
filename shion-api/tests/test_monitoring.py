@@ -29,6 +29,24 @@ from app.services.observability.common import (
 
 
 class IngestTests(MonitoringCase):
+    async def test_display_labels_have_separate_window_budget(self):
+        points = [
+            self.point(
+                "network.rx.rate",
+                "1",
+                tags={"interface_id": "eth0"},
+                window_ms=1000,
+                labels={"interface_name": str(index)},
+                seconds=-index,
+            )
+            for index in range(257)
+        ]
+        self.assertEqual((await self.report(points))["result"], "rejected")
+        self.sequence = 0
+        self.assertEqual((await self.report([self.point(labels={"random": "value"})]))["result"], "rejected")
+        self.sequence = 0
+        self.assertEqual((await self.report(points[:1]))["result"], "accepted")
+
     async def test_report_loads_only_the_series_and_rollups_in_this_batch(self):
         self.assertEqual((await self.report([self.point(), self.point("memory.usage")]))["result"], "accepted")
         loaded_series, loaded_rollups = [], []
@@ -137,8 +155,8 @@ class IngestTests(MonitoringCase):
         await self.report([self.counter(value=str(baseline + 111), seconds=6)])
         traffic = (await queries.traffic_batch(self.db, ["1"]))["1"]
         self.assertEqual(Decimal(traffic["display"][0]["value"]), 10)
-        self.assertIsNone(traffic["xray_used_bytes"])
-        self.assertTrue(traffic["xray_incomplete"])
+        self.assertIsNone(traffic["cycle_used_bytes"])
+        self.assertTrue(traffic["cycle_incomplete"])
         await self.report([self.counter(value="9", seconds=9, epoch="reboot")])
         async with self.db.session() as session:
             row = (
@@ -303,6 +321,48 @@ class IngestTests(MonitoringCase):
 
 
 class ProjectionTests(MonitoringCase):
+    async def test_history_batches_and_excludes_later_samples(self):
+        self.at = self.at.replace(second=0, microsecond=0) - timedelta(minutes=3)
+        points = [
+            self.point("disk.usage", "40", tags={"filesystem_id": str(index)}, seconds=seconds)
+            for index in range(60)
+            for seconds in (2, 89)
+        ]
+        self.assertEqual((await self.report(points))["result"], "accepted")
+        statements = []
+
+        def capture(conn, cursor, statement, *args):
+            if "metric_rollup" in statement:
+                statements.append(statement)
+
+        event.listen(self.db.engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            history = await queries.client_history(
+                self.db, "1", group="system", start=self.at, end=self.at + timedelta(seconds=65)
+            )
+        finally:
+            event.remove(self.db.engine.sync_engine, "before_cursor_execute", capture)
+        self.assertEqual(len(history["items"]), 60)
+        self.assertEqual(len(statements), 2)
+        self.assertEqual(history["end"], (self.at + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:00.000Z"))
+
+    async def test_rollup_deadline_does_not_skip_retention(self):
+        with (
+            patch.object(maintenance.time, "monotonic", side_effect=[0, 5, 5, 5]),
+            patch.object(maintenance, "cleanup_batch", return_value=False) as cleanup,
+        ):
+            await maintenance.maintain(self.db)
+        cleanup.assert_awaited_once_with(self.db)
+
+    def test_retention_promotes_presets_and_custom_to_daily(self):
+        policy = MetricStorageSettings(
+            minute_retention_minutes=20, five_minute_retention_minutes=80, hour_retention_hours=25
+        )
+        self.assertEqual(resolve_window("7d", storage=policy)[2], 86400000)
+        self.assertEqual(
+            resolve_window("1h", self.at - timedelta(days=5), self.at - timedelta(days=2), storage=policy)[2], 86400000
+        )
+
     async def test_rollups_restart_idempotence_and_query_fallback(self):
         await self.report([self.point(value="20", seconds=0), self.point(value="40", seconds=3)])
         query = MetricQuery(
@@ -396,10 +456,50 @@ class ProjectionTests(MonitoringCase):
         self.assertEqual(Decimal(result["probe"]["ct"]["failure_rate"]), 20)
         self.assertIsNone(result["probe"]["ct"]["loss_rate"])
         self.assertIsNone(result["probe"]["cm"])
+        mismatch = [
+            self.point("probe.sent", "5", tags=tags, seconds=1),
+            self.point("probe.received", "5", tags=tags, seconds=2),
+        ]
+        self.assertEqual((await self.report(mismatch))["result"], "rejected")
+        self.sequence -= 1
         tags["target_revision"] = "1"
         self.assertEqual(
             (await self.report([self.point("probe.rtt", "8", seconds=3, tags=tags)]))["result"], "rejected"
         )
+
+    async def test_user_traffic_search_and_rollup_query_count(self):
+        async with self.db.session(write=True) as session:
+            session.add_all(
+                User(id=str(index), username=f"team-{index}", nickname="", password_hash="unused")
+                for index in range(202, 222)
+            )
+        for seconds, amount in [(0, "100"), (3, "130")]:
+            points = [
+                self.counter(
+                    f"xray.user_inbound.{direction}.total",
+                    amount,
+                    seconds=seconds,
+                    tags={"object_id": "102", "user_id": str(index)},
+                )
+                for index in range(201, 222)
+                for direction in ("uplink", "downlink")
+            ]
+            self.assertEqual((await self.report(points))["result"], "accepted")
+        statements = []
+
+        def capture(conn, cursor, statement, *args):
+            if "metric_rollup" in statement:
+                statements.append(statement)
+
+        event.listen(self.db.engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            result = await users.inbounds(self.db, search="team-", sort="username", offset=5, limit=2)
+        finally:
+            event.remove(self.db.engine.sync_engine, "before_cursor_execute", capture)
+        self.assertEqual(len(statements), 2)
+        self.assertEqual(result["total"], 20)
+        self.assertEqual([row["username"] for row in result["items"]], ["team-216", "team-215"])
+        self.assertEqual(Decimal(result["summary"]["uplink"]), 600)
 
     async def test_user_traffic_history_across_clients(self):
         tags = {"object_id": "102", "user_id": "201"}
@@ -424,7 +524,7 @@ class ProjectionTests(MonitoringCase):
 
     async def test_refresh_only_change_does_not_invalidate_agent_revision(self):
         previous = await settings.sampling(self.db)
-        self.assertEqual(previous["refresh_interval_seconds"], 10)
+        self.assertEqual(previous["refresh_interval_seconds"], 5)
         saved = await settings.update_sampling(
             self.metrics, MonitoringSettings.model_validate({**previous, "refresh_interval_seconds": 15})
         )
@@ -518,7 +618,7 @@ class ProjectionTests(MonitoringCase):
 
 
 class MonitoringDefaultsTests(TestCase):
-    def test_balanced_sampling_and_storage_defaults(self):
+    def test_realtime_sampling_and_storage_defaults(self):
         defaults = MonitoringSettings()
         self.assertEqual(
             defaults.model_dump(),
@@ -526,11 +626,11 @@ class MonitoringDefaultsTests(TestCase):
                 "revision": None,
                 "groups": {"system": True, "network": True, "probe": True, "xray": True},
                 "user_details": True,
-                "speed_interval_seconds": 5,
-                "report_interval_seconds": 10,
-                "system_interval_seconds": 20,
-                "probe_interval_seconds": 120,
-                "refresh_interval_seconds": 10,
+                "speed_interval_seconds": 3,
+                "report_interval_seconds": 5,
+                "system_interval_seconds": 10,
+                "probe_interval_seconds": 180,
+                "refresh_interval_seconds": 5,
             },
         )
         self.assertEqual(

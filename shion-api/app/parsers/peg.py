@@ -9,7 +9,7 @@ from typing import Any
 from app.parsers.util import Json
 
 _DOMAIN_CHARS = re.compile(r"[0-9a-zA-Z\[\\\]^_`\-.]+")
-_DOMAIN_TEST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]")
+_DOMAIN_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 _WS = " \r\t"
 
 
@@ -100,7 +100,7 @@ def one_of(*literals: str) -> Value:
 def domain(strict: bool) -> Value:
     def parse(cur: Cursor) -> str | None:
         value = cur.regex(_DOMAIN_CHARS)
-        if _DOMAIN_TEST.search(value):
+        if len(value) <= 253 and "." in value and all(_DOMAIN_LABEL.fullmatch(label) for label in value.split(".")):
             return value
         if strict:
             raise GrammarError(f"Invalid domain: {value}")
@@ -130,7 +130,9 @@ def option(
 
 def others(cur: Cursor) -> None:
     cur.comma()
-    cur.span("=,")
+    key = cur.span("=,").strip().lower().replace("_", "-")
+    if key not in ("icon", "group", "category", "benchmark-url", "test-url", "test-timeout", "underlying-proxy-icon"):
+        raise Backtrack
     cur.equals()
     cur.span("=,")
 
@@ -203,7 +205,7 @@ SURGE_CIPHERS = (
 def _surge_ws_headers(text: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for pair in text.split("|"):
-        parts = pair.strip().split(":")
+        parts = pair.strip().split(":", 1)
         if len(parts) < 2:
             raise GrammarError("invalid ws-headers")
         result[parts[0].strip()] = unquote_value(parts[1].strip())

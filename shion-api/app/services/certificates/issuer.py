@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import time
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
+from threading import Event
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -26,8 +29,10 @@ if TYPE_CHECKING:
     from app.services.certificates.service import CertificateState
 
 
-def parse_material(fullchain, private_key):
+def parse_material(fullchain, private_key, *, allow_expired=False):
     try:
+        if re.search(r"-----BEGIN (?!CERTIFICATE-----)", fullchain):
+            raise ValueError()
         chain = x509.load_pem_x509_certificates(fullchain.encode())
         leaf = chain[0]
         key = serialization.load_pem_private_key(private_key.encode(), password=None)
@@ -39,14 +44,26 @@ def parse_material(fullchain, private_key):
         ips = [str(ip) for ip in san.get_values_for_type(x509.IPAddress)]
         if not names and not ips:
             raise ValueError()
+        now = datetime.now(UTC)
+        if any(
+            now < cert.not_valid_before_utc or (not allow_expired and now >= cert.not_valid_after_utc) for cert in chain
+        ):
+            raise ValueError()
+        depth = 0
         for child, issuer in zip(chain, chain[1:]):
             child.verify_directly_issued_by(issuer)
-        now = datetime.now(UTC)
-        if not leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc:
-            raise ValueError()
+            constraints = issuer.extensions.get_extension_for_class(x509.BasicConstraints).value
+            if not constraints.ca or (constraints.path_length is not None and depth > constraints.path_length):
+                raise ValueError()
+            if any(isinstance(ext.value, x509.KeyUsage) and not ext.value.key_cert_sign for ext in issuer.extensions):
+                raise ValueError()
+            if issuer.subject != issuer.issuer:
+                depth += 1
         return {
-            "fullchain": fullchain.strip() + "\n",
-            "private_key": private_key.strip() + "\n",
+            "fullchain": b"".join(cert.public_bytes(serialization.Encoding.PEM) for cert in chain).decode(),
+            "private_key": key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            ).decode(),
             "domains": names,
             "ip_addresses": ips,
             "issuer": leaf.issuer.rfc4514_string(),
@@ -60,7 +77,7 @@ def parse_material(fullchain, private_key):
         ) from None
 
 
-def _issue_sync(root, cert_id, config, provider, credentials, proxy):
+def _issue_sync(root, cert_id, config, provider, credentials, proxy, deadline, cancelled):
     environment = "staging" if config["staging"] else "production"
     try:
         fullchain, private_key = acme.obtain(
@@ -70,6 +87,8 @@ def _issue_sync(root, cert_id, config, provider, credentials, proxy):
             provider=provider,
             credentials=credentials,
             proxy=proxy,
+            deadline=deadline,
+            cancelled=cancelled,
         )
     except TaskFailure as exc:
         try:
@@ -108,9 +127,25 @@ def _issue_sync(root, cert_id, config, provider, credentials, proxy):
 
 
 async def issue(root, cert_id, config, provider, credentials, proxy=None):
+    cancelled = Event()
+    worker = asyncio.create_task(
+        asyncio.to_thread(
+            _issue_sync, root, cert_id, config, provider, credentials, proxy, time.monotonic() + 1200, cancelled
+        )
+    )
     try:
         async with asyncio.timeout(1200):
-            return await asyncio.to_thread(_issue_sync, root, cert_id, config, provider, credentials, proxy)
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                cancelled.set()
+                done = asyncio.gather(worker, return_exceptions=True)
+                while not done.done():
+                    try:
+                        await asyncio.shield(done)
+                    except asyncio.CancelledError:
+                        continue
+                raise
     except TimeoutError as exc:
         logger.error("证书签发超时：证书={}", cert_id)
         raise TaskFailure(
@@ -183,22 +218,25 @@ def matches_hostname(leaf, hostname):
         return False
 
 
-async def material(state: CertificateState, cid, public_url, version_id=None):
+async def material(state: CertificateState, cid, public_url, version_id=None, *, allow_expired=False):
 
     async with state.db.session() as session:
         cert = await session.get(Certificate, cid) if cid else None
-        if not cert or not cert.current_version_id or cert.staging:
+        if not cert or not cert.current_version_id:
             raise Conflict("请选择已签发且非测试环境的证书")
         version = await session.get(CertificateVersion, version_id or cert.current_version_id)
         if not version or version.certificate_id != cid:
             raise Conflict("证书版本不存在或不属于所选证书")
+        if version.staging:
+            raise Conflict("请选择非测试环境签发的证书版本")
         payload = version.material
         vid = version.id
-    parse_material(payload["fullchain"], payload["private_key"])
+    parse_material(payload["fullchain"], payload["private_key"], allow_expired=allow_expired)
     leaf = x509.load_pem_x509_certificate(payload["fullchain"].encode())
-    if not leaf.not_valid_before_utc <= datetime.now(UTC) < leaf.not_valid_after_utc:
-        raise Conflict("证书未生效或已过期")
     hostname = urlsplit(public_url).hostname
     if not hostname or not matches_hostname(leaf, hostname):
         raise Conflict("证书 SAN 未覆盖公共地址的域名或 IP")
-    return vid, load_tls(payload["fullchain"], payload["private_key"], hostname)
+    expired = allow_expired and datetime.now(UTC) >= leaf.not_valid_after_utc
+    if expired:
+        logger.warning("主控证书已过期，仅恢复原 TLS 监听以等待续签或人工更换：证书={}，版本={}", cid, vid)
+    return vid, load_tls(payload["fullchain"], payload["private_key"], hostname, expired=expired)

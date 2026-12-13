@@ -21,6 +21,7 @@ from app.models import (
     User,
 )
 from app.services.certificates._records import get, idle
+from app.services.certificates.issuer import parse_material
 from app.services.identity.audit import add_log
 from app.services.system.tasks import TaskFailure
 
@@ -38,7 +39,7 @@ async def check_certificate_task(session: AsyncSession, payload):
     cid = payload.get("certificate_id")
     if await session.get(Certificate, cid) is None:
         raise Conflict("证书不存在")
-    await idle(session, cid)
+    await idle(session, cid, deploying="execution_ids" in payload)
 
 
 async def attach_deploy(session: AsyncSession, row):
@@ -77,9 +78,21 @@ async def settle_issue(session, row, status, explicit):
     return False
 
 
+async def skip_unsent(session: AsyncSession, task_id: str):
+    for execution in await session.scalars(
+        select(CertificateExecution).where(
+            CertificateExecution.task_id == task_id, CertificateExecution.status == "pending"
+        )
+    ):
+        execution.status = "failed"
+        execution.error_code = "deployment_not_started"
+        execution.file_status = execution.reload_status = execution.command_status = "skipped"
+
+
 async def settle_deploy(session: AsyncSession, row, status, explicit):
     if status == "succeeded":
         return False
+    await skip_unsent(session, row.id)
     if not explicit:
         row.error_message = "操作未完整完成，请查看分阶段记录；未知结果请核对回执，不会自动重放"
     return bool(
@@ -133,7 +146,7 @@ async def prepare(state: CertificateState, cid, target_ids, retry=None, check_id
                 raise Invalid("部署目标不属于该证书")
             targets = [t for t in targets if t.id in target_ids]
         ids = []
-        material = v.material
+        material = parse_material(v.material["fullchain"], v.material["private_key"])
         for t in targets:
             client = await session.get(Client, t.client_id)
             if not client or not client.enabled:
@@ -159,6 +172,7 @@ async def prepare(state: CertificateState, cid, target_ids, retry=None, check_id
                     raise Conflict("只能重试该目标最新一次失败命令")
                 if (
                     not previous
+                    or previous.error_code == "receipt_expired"
                     or previous.version_id != v.id
                     or previous.target_revision != t.revision
                     or previous.file_status != "success"
@@ -268,7 +282,11 @@ async def apply_result(state: CertificateState, eid, result):
     allowed = {"pending", "running", "success", "failed", "partial", "unknown", "skipped", "rolled_back", "timeout"}
     async with state.db.session(write=True, lock_key="resources") as session:
         e = await session.get(CertificateExecution, eid)
-        if e is None or (e.status == "success" and result.get("status") != "success"):
+        if (
+            e is None
+            or e.error_code == "receipt_expired"
+            or (e.status == "success" and result.get("status") != "success")
+        ):
             return
         for key in ("status", "file_status", "reload_status", "command_status"):
             if result.get(key) in allowed:
@@ -278,6 +296,7 @@ async def apply_result(state: CertificateState, eid, result):
             if result.get("error_code")
             in {
                 "operation_unconfirmed",
+                "receipt_expired",
                 "deployment_not_started",
                 "deployment_rejected",
                 "deployment_failed",
@@ -293,6 +312,9 @@ async def apply_result(state: CertificateState, eid, result):
             else None
         )
 
+        if e.error_code == "receipt_expired":
+            e.status = "failed"
+            e.command_status = "unknown"
         for key in ("exit_code", "duration_ms"):
             value = result.get(key)
             bounds = (-1, 255) if key == "exit_code" else (0, 3600000)
@@ -307,6 +329,8 @@ async def reconcile(state: CertificateState, cid, eid):
         v = await session.get(CertificateVersion, e.version_id) if e else None
         if not v or v.certificate_id != cid:
             raise NotFound("部署记录不存在")
+        if e.error_code == "receipt_expired":
+            raise Conflict("回执已淘汰，不能再次核对或重放命令", code="receipt_expired")
         client_id = e.client_id
     async with _xray_service.lock(state.xray, client_id):
         result = await _xray_service.send_managed(

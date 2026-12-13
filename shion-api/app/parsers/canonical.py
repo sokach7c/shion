@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.parsers.mihomo import normalize_certificate_fingerprint, normalize_protocol_fields, stable_json
+from app.parsers.mihomo import CLIENT_FINGERPRINT_ALIASES, normalize_protocol_fields, stable_json
 from app.parsers.nodes import is_subscription_info_node_name
-from app.parsers.util import Json, is_record
+from app.parsers.util import Json, is_record, validate_tree
 
 FieldPath = tuple[str, ...]
 
@@ -131,7 +131,7 @@ def canonicalize_node(node: Any) -> Any:
         return node
     node_type = node["type"].strip().lower() if isinstance(node.get("type"), str) else ""
     out = dict(node)
-    has_cert_fp = normalize_certificate_fingerprint(out.get("fingerprint")) is not None
+    has_cert_fp = str(out.get("fingerprint")).lower() not in CLIENT_FINGERPRINT_ALIASES
     for types, canonical, aliases in ALIAS_RULES:
         if types and node_type not in types:
             continue
@@ -182,7 +182,7 @@ def is_client_update_placeholder(node: Any) -> bool:
     port = node.get("port")
     try:
         port_value = float(port) if port is not None else float("nan")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         port_value = float("nan")
     loopback = server in ("127.0.0.1", "localhost", "0.0.0.0", "::1", "[::1]")
     return (
@@ -215,7 +215,14 @@ def merge_unique_errors(*parts: list[str]) -> list[str]:
 def normalize_parse_result(
     nodes: list[Json], errors: list[str], prior: list[str] | None = None, *, deduplicate: bool = True
 ) -> Json:
-    canonical = [canonicalize_node(n) for n in nodes]
+    canonical = []
+    errors = list(errors)
+    for index, node in enumerate(nodes, 1):
+        try:
+            validate_tree(node)
+            canonical.append(canonicalize_node(node))
+        except (ValueError, TypeError, OverflowError):
+            errors.append(f"第 {index} 个节点字段无效")
     kept = [n for n in canonical if not is_client_update_placeholder(n)]
     deduped = dedupe_nodes(kept) if deduplicate else kept
     merged = merge_unique_errors(

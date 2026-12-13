@@ -106,6 +106,7 @@ class EventRecord(BaseModel):
     recovery_value: str | None
     condition: str
     status: Literal["firing", "closed", "recovered"]
+    close_reason: str | None = None
     closed_at: str | None
     evaluation_status: str | None
     trigger_delivery: AlertDelivery

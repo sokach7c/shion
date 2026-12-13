@@ -35,6 +35,7 @@ from app.services.clash.builder.defaults import default_template_config
 from app.services.clash.service import ClashState
 from app.services.clash.sources import auto_update
 from app.services.identity.security import SecurityState
+from app.services.system.tasks import TaskFailure
 
 # Starlette currently emits this dependency migration notice at import time.
 # The project freezes httpx; do not alter dependencies in this isolated batch.
@@ -185,7 +186,9 @@ class ClashCoreCase(IsolatedAsyncioTestCase):
         )
         self.assertFalse(created["builtin"])
         self.assertEqual((await templates.list_templates(self.state, "mine"))[0]["id"], created["id"])
-        updated = await templates.update_template(self.state, created["id"], {"name": "Renamed"})
+        updated = await templates.update_template(
+            self.state, created["id"], {"name": "Renamed", "expectedVersion": created["version"]}
+        )
         self.assertEqual(updated["name"], "Renamed")
         with self.assertRaises(ServiceError):
             await templates.create_template(
@@ -239,7 +242,12 @@ class ClashCoreCase(IsolatedAsyncioTestCase):
         detail = await subscriptions.get_subscription(self.state, sid)
         self.assertEqual(detail["nodes"][0]["password"], "test-password")
         self.assertEqual(
-            (await subscriptions.update_subscription(self.state, sid, {"name": "Changed"}))["name"], "Changed"
+            (
+                await subscriptions.update_subscription(
+                    self.state, sid, {"name": "Changed", "expectedVersion": detail["version"]}
+                )
+            )["name"],
+            "Changed",
         )
         rendered = await subscriptions.generate_public_yaml(self.state, sid, token)
         self.assertIsNotNone(rendered)
@@ -359,6 +367,16 @@ class ClashCoreCase(IsolatedAsyncioTestCase):
             meta = client.get("/api/v1/clash/meta")
             self.assertEqual(meta.status_code, 200, meta.text)
             self.assertTrue(meta.json()["data"]["modules"])
+            self.assertEqual(
+                [item["prefix"] for item in meta.json()["data"]["cdnPresets"]],
+                [
+                    "https://gh-proxy.org/",
+                    "https://ghfast.top/",
+                    "https://v4.gh-proxy.org/",
+                    "https://v6.gh-proxy.org/",
+                    "https://cdn.gh-proxy.org/",
+                ],
+            )
             self.assertEqual(set(meta.json()), {"data"})
             parsed = client.post("/api/v1/clash/parse", json={"content": LINK})
             self.assertEqual(parsed.status_code, 200, parsed.text)
@@ -394,7 +412,20 @@ class ClashCoreCase(IsolatedAsyncioTestCase):
             self.assertEqual(client.get("/api/v1/clash/templates?tab=mine").status_code, 200)
             self.assertEqual(client.get("/api/v1/clash/templates/" + tid).status_code, 200)
             self.assertEqual(
-                client.patch("/api/v1/clash/templates/" + tid, json={"description": "updated"}).status_code, 200
+                client.patch(
+                    "/api/v1/clash/templates/" + tid,
+                    json={"description": "updated", "expectedVersion": template.json()["data"]["version"]},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                client.patch(
+                    "/api/v1/clash/templates/" + tid, json={"description": "old", "expectedVersion": 1}
+                ).status_code,
+                409,
+            )
+            self.assertEqual(
+                client.patch("/api/v1/clash/templates/" + tid, json={"description": "old"}).status_code, 422
             )
             self.assertEqual(client.delete("/api/v1/clash/templates/" + tid).status_code, 200)
             source_result = {"ok": True, "parsedNodes": [NODE], "parseErrors": [], "headers": {}}
@@ -426,8 +457,37 @@ class ClashCoreCase(IsolatedAsyncioTestCase):
                 self.assertEqual(detected.status_code, 200, detected.text)
                 self.assertEqual(detected.json()["data"]["format"], "yaml")
             sid = saved["id"]
-            updated = client.patch("/api/v1/clash/subscriptions/" + sid, json={"name": "Updated router"})
+            updated = client.patch(
+                "/api/v1/clash/subscriptions/" + sid,
+                json={
+                    "name": "Updated router",
+                    "cdn": {"enabled": True, "baseUrl": "https://v6.gh-proxy.org", "directDownload": True},
+                    "expectedVersion": saved["version"],
+                },
+            )
             self.assertEqual(updated.status_code, 200, updated.text)
+            self.assertEqual(updated.json()["data"]["version"], saved["version"] + 1)
+            self.assertEqual(
+                updated.json()["data"]["cdn"],
+                {"enabled": True, "baseUrl": "https://v6.gh-proxy.org/", "directDownload": True},
+            )
+            proxied = client.get(saved["path"])
+            self.assertEqual(proxied.status_code, 200, proxied.text)
+            proxied_yaml = yaml.safe_load(proxied.text)
+            self.assertTrue(
+                all(
+                    provider["url"].startswith("https://v6.gh-proxy.org/https://github.com/")
+                    and provider.get("proxy") == "DIRECT"
+                    for provider in proxied_yaml["rule-providers"].values()
+                )
+            )
+            self.assertEqual(
+                client.patch(
+                    "/api/v1/clash/subscriptions/" + sid, json={"name": "old", "expectedVersion": saved["version"]}
+                ).status_code,
+                409,
+            )
+            self.assertEqual(client.patch("/api/v1/clash/subscriptions/" + sid, json={"name": "old"}).status_code, 422)
             refreshed = client.post("/api/v1/clash/subscriptions/" + sid + "/refresh")
             self.assertEqual(refreshed.status_code, 200, refreshed.text)
             reset = client.post("/api/v1/clash/subscriptions/" + sid + "/reset-link", json={"token": saved["token"]})
@@ -518,7 +578,9 @@ class ClashCoreCase(IsolatedAsyncioTestCase):
 
         async def fetching(state, source):
             await subscriptions.update_subscription(
-                state, created["id"], {"name": "New edit", "config": {"mixedPort": 12345}}
+                state,
+                created["id"],
+                {"name": "New edit", "expectedVersion": created["version"], "config": {"mixedPort": 12345}},
             )
             return {"ok": True, "nodes": [{**NODE, "name": "Stale network result"}], "errors": [], "headers": {}}
 
@@ -554,6 +616,76 @@ class ClashCoreCase(IsolatedAsyncioTestCase):
         self.assertEqual(yaml.safe_load(output)["proxies"][0]["password"], "test-password")
         self.assertIn("attachment", headers["content-disposition"])
         self.assertIn("upload=100", headers["subscription-userinfo"])
+
+    async def test_invalid_delivery_cannot_replace_snapshot(self):
+        created = await subscriptions.create_subscription(self.state, {"name": "valid", "nodes": [NODE]})
+        for change in (
+            {"config": {"dnsYaml": "dns: ["}},
+            {"nodes": [{**NODE, "type": "unknown"}]},
+            {"config": {"dnsYaml": "mixed-port: 8001", "listenerPorts": {"Tokyo": 8001}}},
+            {"nodes": [], "urls": ["https://example.org/sub"]},
+        ):
+            with self.assertRaises(ServiceError):
+                await subscriptions.update_subscription(
+                    self.state, created["id"], {**change, "expectedVersion": created["version"]}
+                )
+        with self.assertRaises(ServiceError):
+            await subscriptions.create_subscription(
+                self.state, {"name": "invalid", "nodes": [NODE], "config": {"dnsYaml": "proxies: []"}}
+            )
+        draft = await subscriptions.create_subscription(
+            self.state, {"name": "draft", "urls": ["https://example.org/sub"]}
+        )
+        self.assertEqual(draft["nodeCount"], 0)
+        saved = await subscriptions.get_subscription(self.state, created["id"])
+        self.assertEqual(saved["version"], created["version"])
+        self.assertIsNotNone(await subscriptions.generate_public_yaml(self.state, saved["id"], saved["token"]))
+
+    async def test_dirty_traffic_does_not_block_listing_delivery_or_repair(self):
+        created = await subscriptions.create_subscription(self.state, {"name": "dirty", "nodes": [NODE]})
+        async with self.db.session(write=True) as session:
+            row = await session.get(ClashSubscription, created["id"])
+            assert row is not None
+            row.subscription_info = {"total": 10**309, "download": 15}
+            row.config = {
+                "sources": [
+                    {"id": "source", "type": "nodes", "content": LINK, "subscriptionUserInfo": {"total": 10**309}}
+                ]
+            }
+        self.assertEqual((await subscriptions.list_subscriptions(self.state))[0]["subscriptionInfo"], {"download": 15})
+        result = await subscriptions.generate_public_yaml(self.state, created["id"], created["token"])
+        assert result is not None
+        self.assertEqual(result[1]["subscription-userinfo"], "download=15")
+        await subscriptions.refresh(self.state, created["id"])
+        self.assertEqual((await subscriptions.get_subscription(self.state, created["id"]))["subscriptionInfo"], {})
+
+    async def test_scan_isolates_bad_config_but_propagates_cancellation(self):
+        ids = []
+        for name in ("bad", "good"):
+            created = await subscriptions.create_subscription(
+                self.state, {"name": name, "nodes": [NODE], "autoUpdateInterval": 360}
+            )
+            ids.append(created["id"])
+            async with self.db.session(write=True) as session:
+                row = await session.get(ClashSubscription, created["id"])
+                assert row is not None
+                row.created_at = "2020-01-01T00:00:00.000Z"
+                if name == "bad":
+                    row.config = {"dnsYaml": "dns: ["}
+        with (
+            patch.object(self.state.repository, "auto_update_ids", AsyncMock(return_value=ids)),
+            patch.object(auto_update, "record_intent", AsyncMock(return_value="7000")),
+            patch.object(auto_update, "complete", AsyncMock()),
+            self.assertRaises(TaskFailure),
+        ):
+            await auto_update.scan(self.state)
+        good = await subscriptions.get_subscription(self.state, ids[1])
+        self.assertIsNotNone(good["lastUpdatedAt"])
+        with (
+            patch.object(auto_update, "_auto_update", AsyncMock(side_effect=asyncio.CancelledError)),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await auto_update.scan(self.state)
 
     async def test_auto_update_persists_attempt_and_failure_without_replacing_nodes(self):
         created = await subscriptions.create_subscription(
@@ -593,6 +725,201 @@ class ClashCoreCase(IsolatedAsyncioTestCase):
         self.assertEqual(detail["nodes"][0]["password"], "test-password")
         self.assertIsNotNone(detail["autoUpdateState"]["lastAttemptedAt"])
         self.assertEqual(detail["autoUpdateState"]["externalFailureCount"], 1)
+
+    async def test_subscription_cdn_rewrites_github_urls_dynamically_on_delivery_only(self):
+        prefix = "https://cdn.gh-proxy.org/"
+        raw_ui = "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
+        raw_asn = "https://github.com/xishang0128/geoip/releases/download/latest/GeoLite2-ASN.mmdb"
+        raw_jsdelivr = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat"
+        raw_custom_rule = "https://raw.githubusercontent.com/example/rules/main/custom.yaml"
+        already_proxied = "https://gh-proxy.org/https://raw.githubusercontent.com/example/rules/main/proxied.yaml"
+        raw_gh_provider = "https://raw.githubusercontent.com/example/subs/main/nodes.yaml"
+        raw_direct_provider = "https://sub.example.com/feed.yaml"
+        dns_yaml = (
+            f"mixed-port: 7897\nexternal-ui-url: {raw_ui}\ngeox-url:\n  geoip: {raw_jsdelivr}\n  asn: {raw_asn}\n"
+        )
+        created = await subscriptions.create_subscription(
+            self.state,
+            {
+                "name": "CDN Sub",
+                "nodes": [NODE],
+                "config": {
+                    "template": "minimal",
+                    "dnsYaml": dns_yaml,
+                    "customRuleSets": [
+                        {
+                            "id": "custom_gh",
+                            "name": "Custom GH",
+                            "behavior": "domain",
+                            "format": "yaml",
+                            "path": raw_custom_rule,
+                            "target": "DIRECT",
+                        },
+                        {
+                            "id": "custom_proxied",
+                            "name": "Already Proxied",
+                            "behavior": "domain",
+                            "format": "yaml",
+                            "path": already_proxied,
+                            "target": "DIRECT",
+                        },
+                    ],
+                    "sources": [
+                        {
+                            "id": "src_gh",
+                            "type": "url",
+                            "content": raw_gh_provider,
+                            "useProxyProviders": True,
+                            "providerFileName": "gh_provider",
+                        },
+                        {
+                            "id": "src_other",
+                            "type": "url",
+                            "content": raw_direct_provider,
+                            "useProxyProviders": True,
+                            "providerFileName": "other_provider",
+                        },
+                    ],
+                    "cdn": {"enabled": True, "baseUrl": "https://cdn.gh-proxy.org", "directDownload": True},
+                },
+            },
+        )
+        self.assertEqual(created["cdn"], {"enabled": True, "baseUrl": prefix, "directDownload": True})
+
+        # Storage keeps original GitHub URLs untouched.
+        detail = await subscriptions.get_subscription(self.state, created["id"])
+        self.assertEqual(detail["config"]["cdn"], {"enabled": True, "baseUrl": prefix, "directDownload": True})
+        self.assertIn(f"external-ui-url: {raw_ui}", detail["config"]["dnsYaml"])
+        self.assertEqual(detail["config"]["customRuleSets"][0]["path"], raw_custom_rule)
+        self.assertEqual(detail["config"]["sources"][0]["content"], raw_gh_provider)
+
+        # Preview directly reflects CDN prefix and rule-providers proxy: DIRECT (WYSIWYG with delivered YAML).
+        preview_data = editor.preview(detail["config"], detail["nodes"])
+        preview_clash = yaml.safe_load(preview_data["yaml"])
+        self.assertEqual(preview_clash["external-ui-url"], prefix + raw_ui)
+        self.assertEqual(preview_clash["geox-url"]["asn"], prefix + raw_asn)
+        self.assertEqual(preview_clash["geox-url"]["geoip"], raw_jsdelivr)
+        self.assertEqual(preview_clash["rule-providers"]["custom_gh"]["url"], prefix + raw_custom_rule)
+        self.assertEqual(preview_clash["rule-providers"]["custom_proxied"]["url"], already_proxied)
+        self.assertEqual(preview_clash["proxy-providers"]["gh_provider"]["url"], prefix + raw_gh_provider)
+        self.assertEqual(preview_clash["proxy-providers"]["other_provider"]["url"], raw_direct_provider)
+        for name, provider in preview_clash["rule-providers"].items():
+            self.assertEqual(provider.get("proxy"), "DIRECT", name)
+            if name not in ("custom_gh", "custom_proxied"):
+                self.assertTrue(provider["url"].startswith(prefix + "https://github.com/"), name)
+
+        # Template export omits CDN; applying a template preserves existing CDN setting.
+        exported_tpl = editor.config_to_template(detail["config"])
+        self.assertNotIn("cdn", exported_tpl)
+        reapplied = editor.apply_template(detail["config"], exported_tpl)
+        self.assertEqual(reapplied["cdn"], {"enabled": True, "baseUrl": prefix, "directDownload": True})
+
+        # Public config fetch dynamically prefixes all GitHub download URLs and adds proxy: DIRECT to rule-providers.
+        delivered = await subscriptions.generate_public_yaml(self.state, created["id"], created["token"])
+        self.assertIsNotNone(delivered)
+        assert delivered is not None
+        delivered_yaml, _ = delivered
+        delivered_clash = yaml.safe_load(delivered_yaml)
+        self.assertEqual(delivered_clash["external-ui-url"], prefix + raw_ui)
+        self.assertEqual(delivered_clash["geox-url"]["asn"], prefix + raw_asn)
+        self.assertEqual(delivered_clash["geox-url"]["geoip"], raw_jsdelivr)
+        self.assertEqual(delivered_clash["rule-providers"]["custom_gh"]["url"], prefix + raw_custom_rule)
+        self.assertEqual(delivered_clash["rule-providers"]["custom_proxied"]["url"], already_proxied)
+        for name, provider in delivered_clash["rule-providers"].items():
+            self.assertEqual(provider.get("proxy"), "DIRECT", name)
+        builtin_providers = {
+            name: provider
+            for name, provider in delivered_clash["rule-providers"].items()
+            if name not in ("custom_gh", "custom_proxied")
+        }
+        self.assertTrue(builtin_providers)
+        for name, provider in builtin_providers.items():
+            self.assertTrue(provider["url"].startswith(prefix + "https://github.com/"), name)
+        self.assertEqual(delivered_clash["proxy-providers"]["gh_provider"]["url"], prefix + raw_gh_provider)
+        self.assertEqual(delivered_clash["proxy-providers"]["other_provider"]["url"], raw_direct_provider)
+        self.assertEqual(
+            delivered_clash["proxy-providers"]["gh_provider"]["health-check"]["url"],
+            "https://www.gstatic.com/generate_204",
+        )
+        self.assertEqual(delivered_clash["proxies"][0]["server"], NODE["server"])
+
+        # Disabling CDN prefix while keeping directDownload=True keeps raw URLs and still adds proxy: DIRECT.
+        direct_only = await subscriptions.update_subscription(
+            self.state,
+            created["id"],
+            {
+                "expectedVersion": created["version"],
+                "cdn": {"enabled": False, "baseUrl": prefix, "directDownload": True},
+            },
+        )
+        self.assertEqual(direct_only["cdn"], {"enabled": False, "baseUrl": prefix, "directDownload": True})
+        direct_only_yaml = await subscriptions.generate_public_yaml(self.state, created["id"], created["token"])
+        assert direct_only_yaml is not None
+        direct_only_clash = yaml.safe_load(direct_only_yaml[0])
+        self.assertEqual(direct_only_clash["external-ui-url"], raw_ui)
+        self.assertEqual(direct_only_clash["rule-providers"]["custom_gh"]["url"], raw_custom_rule)
+        self.assertTrue(all(p.get("proxy") == "DIRECT" for p in direct_only_clash["rule-providers"].values()))
+
+        # Disabling both removes proxy: DIRECT and reverts delivery to raw URLs.
+        updated = await subscriptions.update_subscription(
+            self.state,
+            created["id"],
+            {
+                "expectedVersion": direct_only["version"],
+                "cdn": {"enabled": False, "baseUrl": prefix, "directDownload": False},
+            },
+        )
+        self.assertEqual(updated["cdn"], {"enabled": False, "baseUrl": prefix, "directDownload": False})
+        direct = await subscriptions.generate_public_yaml(self.state, created["id"], created["token"])
+        assert direct is not None
+        direct_clash = yaml.safe_load(direct[0])
+        self.assertEqual(direct_clash["external-ui-url"], raw_ui)
+        self.assertEqual(direct_clash["rule-providers"]["custom_gh"]["url"], raw_custom_rule)
+        self.assertEqual(direct_clash["proxy-providers"]["gh_provider"]["url"], raw_gh_provider)
+        self.assertTrue(all("proxy" not in p for p in direct_clash["rule-providers"].values()))
+
+        # Invalid CDN prefix values are rejected cleanly in both save and editor preview.
+        for bad_cdn in (
+            {"enabled": True, "baseUrl": ""},
+            {"enabled": True, "baseUrl": "http://gh-proxy.org/"},
+            {"enabled": True, "baseUrl": "https://gh-proxy.org/?q=1"},
+            {"enabled": True, "baseUrl": "https://user:pass@gh-proxy.org/"},
+            {"enabled": False, "baseUrl": "http://gh-proxy.org/", "directDownload": True},
+        ):
+            with self.subTest(bad_cdn=bad_cdn):
+                with self.assertRaises(ServiceError):
+                    await subscriptions.update_subscription(
+                        self.state,
+                        created["id"],
+                        {"expectedVersion": updated["version"], "cdn": bad_cdn},
+                    )
+                bad_preview = editor.preview({**detail["config"], "cdn": bad_cdn}, detail["nodes"])
+                self.assertEqual(bad_preview["yaml"], "")
+                self.assertTrue(bad_preview["error"])
+
+        # apply_github_cdn only adds proxy: DIRECT to http rule-providers and only rewrites known asset keys.
+        from app.services.clash.builder.generator import apply_github_cdn
+
+        non_http_and_custom = apply_github_cdn(
+            {
+                "rule-providers": {
+                    "remote": {"type": "http", "url": raw_custom_rule},
+                    "local": {"type": "file", "path": "./local.yaml"},
+                    "inline_set": {"type": "inline", "payload": ["DOMAIN,example.com"]},
+                },
+                "custom-note": "https://github.com/example/repo",
+                "geox-url": {"asn": raw_asn},
+                "external-ui-url": raw_ui,
+            },
+            {"enabled": True, "baseUrl": prefix, "directDownload": True},
+        )
+        self.assertEqual(non_http_and_custom["rule-providers"]["remote"]["proxy"], "DIRECT")
+        self.assertEqual(non_http_and_custom["rule-providers"]["remote"]["url"], prefix + raw_custom_rule)
+        self.assertNotIn("proxy", non_http_and_custom["rule-providers"]["local"])
+        self.assertNotIn("proxy", non_http_and_custom["rule-providers"]["inline_set"])
+        self.assertEqual(non_http_and_custom["custom-note"], "https://github.com/example/repo")
+        self.assertEqual(non_http_and_custom["geox-url"]["asn"], prefix + raw_asn)
+        self.assertEqual(non_http_and_custom["external-ui-url"], prefix + raw_ui)
 
 
 def test_public_rate_limit_expires_and_does_not_store_tokens():

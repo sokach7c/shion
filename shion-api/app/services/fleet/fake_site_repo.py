@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -14,12 +15,15 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.common.errors import Conflict, NotFound
+from app.common.errors import NotFound
+from app.core.blocking import run_blocking
 from app.core.safe_fetch import fetch
 from app.models import Task
 from app.models.base import utc_now
+from app.schemas.fake_sites import BUILTIN_FAKE_SITE_REPO_REF, BUILTIN_FAKE_SITE_REPO_URL
 from app.schemas.persistent_settings import FakeSiteRepoSetting
 from app.services.fleet import fake_site_storage as storage
+from app.services.system import cdn as cdn_service
 from app.services.system.settings import read_in_session, write_in_session
 from app.services.system.tasks import ACTIVE
 
@@ -46,6 +50,9 @@ def archive_url(repo_url, ref):
     return f"{base}/archive/{ref}.zip"
 
 
+BUILTIN_ARCHIVE_URL = archive_url(BUILTIN_FAKE_SITE_REPO_URL, BUILTIN_FAKE_SITE_REPO_REF)
+
+
 async def syncing(session: AsyncSession):
     return bool(
         await session.scalar(select(Task.id).where(Task.kind == "fake_sites.sync", Task.status.in_(ACTIVE)).limit(1))
@@ -55,35 +62,18 @@ async def syncing(session: AsyncSession):
 async def status(state: FakeSiteState):
     async with state.db.session() as session:
         config = await read_in_session(session, KEY, FakeSiteRepoSetting)
-        return {**config.model_dump(), "configured": bool(config.repo_url), "syncing": await syncing(session)}
-
-
-async def update(state: FakeSiteState, data):
-    async with state.repo_lock, state.db.session(write=True, lock_key=KEY) as session:
-        if await syncing(session):
-            raise Conflict("仓库正在同步，请完成后再修改设置")
-        current = await read_in_session(session, KEY, FakeSiteRepoSetting)
-        value = (
-            FakeSiteRepoSetting(**{**current.model_dump(), **data.model_dump()})
-            if data.repo_url
-            else FakeSiteRepoSetting(repo_url="", ref=data.ref)
-        )
-        await write_in_session(session, KEY, value)
-    return await status(state)
+        return {**config.model_dump(), "syncing": await syncing(session)}
 
 
 async def enqueue(state: FakeSiteState, actor, log):
     async with state.repo_lock, state.db.session(write=True, lock_key=KEY) as session:
-        config = await read_in_session(session, KEY, FakeSiteRepoSetting)
-        if not config.repo_url:
-            raise Conflict("请先配置公开仓库地址")
         return await state.tasks.enqueue_in_session(
             session,
             "fake_sites.sync",
             "request",
             actor=actor,
             log=log,
-            payload={"repo_url": config.repo_url, "ref": config.ref},
+            payload={},
         )
 
 
@@ -91,7 +81,7 @@ async def catalog(state: FakeSiteState, session):
     config = await read_in_session(session, KEY, FakeSiteRepoSetting)
     if not config.revision:
         return [], config.revision
-    data = await asyncio.to_thread(storage.manifest, storage.root(state.db) / "repo")
+    data = await asyncio.to_thread(storage.manifest, storage.snapshot(state.db, config.revision))
     return data.sites, config.revision
 
 
@@ -102,25 +92,27 @@ async def listing(state: FakeSiteState):
 
 
 async def get(state: FakeSiteState, session, site_id):
-    sites, _ = await catalog(state, session)
+    sites, revision = await catalog(state, session)
     site = next((site for site in sites if site.id == site_id), None)
     if site is None:
         raise NotFound("站点不在当前仓库中，请同步仓库并重新选择")
-    return site
+    return site, revision
 
 
 async def cover(state: FakeSiteState, site_id):
     async with state.repo_lock, state.db.session() as session:
-        site = await get(state, session, site_id)
+        site, revision = await get(state, session, site_id)
 
         def read():
-            path, media = storage.cover_file(storage.root(state.db) / "repo", site)
+            path, media = storage.cover_file(storage.snapshot(state.db, revision), site)
             return path.read_bytes(), media
 
         return await asyncio.to_thread(read)
 
 
 async def run(state: FakeSiteState, payload):
+    cdn_config = await cdn_service.read(state.db)
+    download = cdn_service.resolve_url(BUILTIN_ARCHIVE_URL, cdn_config)
     root = storage.root(state.db)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = tempfile.mkdtemp(prefix=".staging-", dir=root)
@@ -128,37 +120,41 @@ async def run(state: FakeSiteState, payload):
     try:
         archive = staging / "archive.zip"
         with archive.open("wb") as sink:
-            await fetch(
-                archive_url(payload["repo_url"], payload["ref"]), limit=200 * 1024 * 1024, timeout=180, sink=sink
-            )
+            await fetch(download, limit=200 * 1024 * 1024, timeout=180, sink=sink)
         with archive.open("rb") as source:
             revision = hashlib.file_digest(source, "sha256").hexdigest()
-        work = asyncio.create_task(asyncio.to_thread(storage.extract_archive, archive, staging / "content"))
-        try:
-            directory, data = await asyncio.shield(work)
-        except asyncio.CancelledError:
-            await work
-            raise
+        directory, data = await run_blocking(storage.extract_archive, archive, staging / "content")
         async with state.repo_lock:
-            current, previous = root / "repo", staging / "previous"
-            if current.exists():
-                os.replace(current, previous)
-            try:
+            current = storage.snapshot(state.db, revision)
+            if not current.exists():
                 os.replace(directory, current)
-                async with state.db.session(write=True, lock_key=KEY) as session:
-                    config = FakeSiteRepoSetting(
-                        **payload, synced_at=utc_now(), revision=revision, site_count=len(data.sites)
-                    )
-                    await write_in_session(session, KEY, config)
-            except BaseException:
-                if current.exists():
-                    os.replace(current, staging / "rejected")
-                if previous.exists():
-                    os.replace(previous, current)
-                raise
+            async with state.db.session(write=True, lock_key=KEY) as session:
+                config = FakeSiteRepoSetting(synced_at=utc_now(), revision=revision, site_count=len(data.sites))
+                await write_in_session(session, KEY, config)
+            await run_blocking(prune, root, current)
         return {"revision": revision, "site_count": len(data.sites)}
     finally:
-        await asyncio.to_thread(shutil.rmtree, staging)
+        await run_blocking(shutil.rmtree, staging)
+
+
+def prune(root: Path, current: Path | None):
+    for path in root.glob("repo-*"):
+        if path != current and re.fullmatch(r"repo-[0-9a-f]{64}", path.name):
+            shutil.rmtree(path, ignore_errors=True)
+
+
+async def recover(state: FakeSiteState):
+    async with state.repo_lock:
+        async with state.db.session() as session:
+            config = await read_in_session(session, KEY, FakeSiteRepoSetting)
+        root = storage.root(state.db)
+        current = storage.snapshot(state.db, config.revision) if config.revision else None
+        legacy = root / "repo"
+        if current and not current.exists() and legacy.is_dir():
+            os.replace(legacy, current)
+        await run_blocking(prune, root, current)
+        for path in root.glob(".staging-*"):
+            await run_blocking(shutil.rmtree, path, ignore_errors=True)
 
 
 async def settle(session, task, status, explicit):

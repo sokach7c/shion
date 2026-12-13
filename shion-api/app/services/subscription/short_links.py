@@ -51,14 +51,6 @@ _CLASH_FORMATS: tuple[tuple[SubscriptionTarget, str, str, SubscriptionTarget | N
 )
 
 
-def shared_file_path(path: str) -> str:
-    return f"/f/{quote(path, safe='/')}"
-
-
-def shared_file_url(origin: str, path: str) -> str:
-    return origin.rstrip("/") + shared_file_path(path)
-
-
 def short_path(token: str) -> str:
     return f"/s/{quote(token, safe='')}"
 
@@ -142,7 +134,7 @@ async def issue(
     return row
 
 
-def renew(row: SubscriptionLink, expires_at: str | datetime) -> None:
+def renew(row: SubscriptionLink, expires_at: str | datetime | None) -> None:
     if row.expires_at is not None and row.expires_at <= utc_now():
         row.expires_at = _format_expiry(expires_at)
 

@@ -19,11 +19,15 @@ from app.models.plans import ClientAuthorization, PlanUsage
 from app.models.storage_types import utc_timestamp
 from app.schemas.authorization import AuthorizationReceipt
 
-from .ledger_recovery import reconcile
-from .usage import get_usage
+from .ledger_recovery import ZERO_TIME, reconcile
+from .usage import new_usage
 
 if TYPE_CHECKING:
     from app.services.plans.service import PlanResources
+
+
+# 旧版 Agent 每天上报 Xray 转发字节 {"bytes"}；新版按网卡分方向上报 {"rx", "tx"}。
+DAY_FORMATS = ({"bytes"}, {"rx", "tx"}, {"rx", "tx", "legacy"})
 
 
 def verified_days(value):
@@ -32,19 +36,32 @@ def verified_days(value):
     for day, row in value.items():
         if not isinstance(day, str) or not day.isascii() or not day.isdecimal() or len(day) > 7:
             raise Invalid("客户端流量日期无效")
-        if str(int(day)) != day or int(day) > 2932896 or not isinstance(row, dict) or set(row) != {"bytes"}:
+        if str(int(day)) != day or int(day) > 2932896 or not isinstance(row, dict) or set(row) not in DAY_FORMATS:
             raise Invalid("客户端流量记录无效")
-        count = row["bytes"]
-        if (
-            not isinstance(count, str)
-            or not count.isascii()
-            or not count.isdecimal()
-            or len(count) > 19
-            or int(count) > 2**63 - 1
-            or str(int(count)) != count
-        ):
-            raise Invalid("客户端流量字节数无效")
+        for count in row.values():
+            if (
+                not isinstance(count, str)
+                or not count.isascii()
+                or not count.isdecimal()
+                or len(count) > 19
+                or int(count) > 2**63 - 1
+                or str(int(count)) != count
+            ):
+                raise Invalid("客户端流量字节数无效")
     return value
+
+
+def cycle_usage(days: dict, first_day: int, last_day: int, mode: str) -> int:
+    """周期内用量：单向取上下行合计中较大者，双向为两者之和；旧格式的字节数直接计入。"""
+    rx = tx = legacy = 0
+    for key, row in days.items():
+        if first_day <= int(key) <= last_day:
+            if "bytes" in row:
+                legacy += int(row["bytes"])
+            else:
+                rx, tx = rx + int(row["rx"]), tx + int(row["tx"])
+                legacy += int(row.get("legacy", "0"))
+    return legacy + (max(rx, tx) if mode == "one_way" else rx + tx)
 
 
 async def monthly_totals(session: AsyncSession, clients):
@@ -61,6 +78,8 @@ async def monthly_totals(session: AsyncSession, clients):
             not report.get("client_traffic_supported")
             or report.get("recovery_pending")
             or report.get("client_traffic_fault")
+            or report.get("client_traffic_sample_error")
+            or report.get("ledger_error")
         ):
             continue
         day = clients[cid].traffic_reset_day
@@ -74,9 +93,7 @@ async def monthly_totals(session: AsyncSession, clients):
         if reported_at < start:
             continue
         first_day, last_day = int(start.timestamp()) // 86400, int(today.timestamp()) // 86400
-        total = sum(
-            int(v["bytes"]) for k, v in report["client_traffic_days"].items() if first_day <= int(k) <= last_day
-        )
+        total = cycle_usage(report["client_traffic_days"], first_day, last_day, clients[cid].traffic_count_mode)
         totals[cid] = (
             str(total),
             (
@@ -159,7 +176,7 @@ def validate_report(data: dict) -> None:
                 if not isinstance(value, str) or not value:
                     raise ValueError
                 utc_timestamp(value)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 raise Invalid("账本时间必须包含时区", code="invalid_ledger_time") from None
     if "client_traffic_days" in data:
         verified_days(data["client_traffic_days"])
@@ -191,7 +208,7 @@ async def ingest(state: PlanResources, cid: str, data: dict) -> dict | None:
                     **auth.report,
                     "ledger_error": error.code,
                     "error": error.detail,
-                    "reported_at": utc_now(),
+                    "ledger_error_at": utc_now(),
                 }
                 await publish_receipt(session, cid, auth)
         raise
@@ -234,17 +251,39 @@ async def ingest_in_session(session: AsyncSession, cid: str, data: dict) -> dict
         u.uuid: u.id
         for u in await session.scalars(select(User).where(User.uuid.in_([r["user_uuid"] for r in data["records"]])))
     }
+    usages = {
+        (usage.user_id, usage.inbound_id): usage
+        for usage in await session.scalars(
+            select(PlanUsage).where(PlanUsage.inbound_id.in_(identities), PlanUsage.user_id.in_(users.values()))
+        )
+    }
+    policies = {
+        (policy["user_id"], policy["inbound_id"]): policy
+        for entries in auth.payload.get("configurations", {}).values()
+        for entry in entries
+        for policy in entry["policies"]
+    }
     for row in data["records"]:
         uid, iid = users.get(row["user_uuid"]), row["inbound_id"]
         if uid is None:
             continue  # 删除的账号不再获得凭据；不会复活账号或转移其账本。
         if iid not in identities:
             raise Invalid("用量入站不属于客户端", code="invalid_ledger_identity")
-        usage = await get_usage(session, uid, iid)
-        await apply_usage(usage, row, seq, data["storage_error"])
+        usage = usages.get((uid, iid))
+        if usage is None:
+            usage = new_usage(uid, iid)
+            session.add(usage)
+        await apply_usage(usage, row, seq, data["storage_error"], policies.get((uid, iid)))
     days = data.get("client_traffic_days")
-    traffic = {"client_traffic_supported": days is not None, "client_traffic_fault": data["storage_error"]}
-    if days is not None and not data["storage_error"]:
+    verify_day_progress(previous.get("client_traffic_days", {}), days or {})
+    traffic = {
+        "client_traffic_supported": days is not None,
+        "client_traffic_fault": data["storage_error"],
+        "client_traffic_sample_error": data.get("client_traffic_sample_error") is True,
+        # 新版 Agent 按网卡统计并接受统计方式；旧版仍统计 Xray 转发字节。
+        "client_traffic_source": "interface" if data.get("client_traffic_source") == "interface" else "xray",
+    }
+    if days is not None:
         traffic.update(client_traffic_days=days, client_traffic_since=previous.get("client_traffic_since") or utc_now())
     applied = data.get("authorization_revision", "")
     auth.report = {
@@ -254,14 +293,18 @@ async def ingest_in_session(session: AsyncSession, cid: str, data: dict) -> dict
         "sequence": seq,
         "snapshot_digest": digest,
         "source_geoip": data.get("source_geoip") is True,
+        "inbound_ip_filter": data.get("inbound_ip_filter") is True,
         "ip_policy_version": 1 if data.get("ip_policy_version") == 1 else 0,
         "applied_revision": applied,
         "reported_at": utc_now(),
         "keys": data.get("keys", []) if applied == auth.revision else [],
         "ledger_protocol": 1,
         "ledger_error": "ledger_storage_error" if data["storage_error"] else "",
+        "ledger_error_at": utc_now() if data["storage_error"] else None,
         "error": "账本存储异常，受管流量已阻止"
         if data["storage_error"]
+        else "网卡流量采样不可用，启用阻断限制时停止受管流量"
+        if traffic["client_traffic_sample_error"]
         else "授权等待节点 GeoIP 数据或分类"
         if data.get("source_geoip_pending") is True
         else "授权尚未应用"
@@ -271,14 +314,33 @@ async def ingest_in_session(session: AsyncSession, cid: str, data: dict) -> dict
     return None
 
 
-async def apply_usage(usage: PlanUsage, row: dict, seq: str, storage_error: bool) -> None:
+def verify_day_progress(previous, days):
+    today = int(datetime.now(UTC).timestamp()) // 86400
+    if any(int(day) > today for day in days):
+        raise Invalid("客户端流量日期超前", code="invalid_ledger_time")
+    for day, old in previous.items():
+        if int(day) <= today - 31:
+            continue
+        current = days.get(day)
+        if current is None or any(
+            int(current.get("legacy" if key == "bytes" and "rx" in current else key, "0")) < int(value)
+            for key, value in old.items()
+        ):
+            raise Conflict("客户端日流量丢失或回退", code="ledger_counter_rollback")
+
+
+def monthly_boundary(value, day):
+    return value.replace(
+        day=min(day, calendar.monthrange(value.year, value.month)[1]), hour=0, minute=0, second=0, microsecond=0
+    )
+
+
+async def apply_usage(usage: PlanUsage, row: dict, seq: str, storage_error: bool, policy=None) -> None:
     usage.reported_at = utc_now()
-    if storage_error:
-        usage.state = "storage_error"
-        return
+    state = "storage_error" if storage_error else row["state"]
     if int(seq) <= usage.report_sequence:
         # 已确认快照重放只恢复临时故障展示，不覆盖计数或重置标记。
-        usage.state = row["state"]
+        usage.state = state
         return
     reset = row["reset_sequence"]
     if reset not in {usage.reset_sequence or "0", usage.applied_reset_sequence or "0"}:
@@ -287,12 +349,38 @@ async def apply_usage(usage: PlanUsage, row: dict, seq: str, storage_error: bool
     assert isinstance(period, str)  # validate_report 已要求带时区的非空文本。
     if usage.period_start and period < usage.period_start:
         raise Conflict("账本计费周期回退", code="ledger_period_rollback")
-    if period == usage.period_start and reset == (usage.applied_reset_sequence or "0"):
+    start = datetime.fromisoformat(period)
+    next_reset = datetime.fromisoformat(row["next_reset"]).astimezone(UTC)
+    now = datetime.now(UTC)
+    if start > now + timedelta(seconds=30) or next_reset > now + timedelta(days=32):
+        raise Conflict("账本时间异常超前", code="invalid_ledger_time")
+    monthly = False
+    if policy and policy["monthly_reset"]:
+        day = policy["reset_day"]
+        if next_reset <= start or next_reset != monthly_boundary(next_reset, day):
+            raise Conflict("账本重置日期与授权不符", code="invalid_ledger_time")
+        monthly = bool(
+            usage.period_start
+            and period > usage.period_start
+            and start <= now
+            and (start == monthly_boundary(start, day) or period == usage.next_reset)
+            and next_reset
+            == (
+                monthly_boundary(start, day)
+                if monthly_boundary(start, day) > start
+                else monthly_boundary(start.replace(day=1) + timedelta(days=32), day)
+            )
+            and (not usage.next_reset or period >= usage.next_reset)
+        )
+    elif next_reset != datetime.fromisoformat(ZERO_TIME) and utc_timestamp(next_reset) != usage.next_reset:
+        raise Conflict("账本未授权月度重置", code="invalid_ledger_time")
+    manual = reset != (usage.applied_reset_sequence or "0") and reset == usage.reset_sequence
+    if not manual and not monthly:
         if any(int(row[key]) < getattr(usage, key) for key in ("uplink", "downlink", "billed_bytes")):
             raise Conflict("累计用量回退", code="ledger_counter_rollback")
     for key in ("uplink", "downlink", "billed_bytes", "remainder"):
         setattr(usage, key, int(row.get(key, "0")))
     usage.applied_reset_sequence = reset if reset != "0" else None
-    usage.report_sequence, usage.state = int(seq), row["state"]
+    usage.report_sequence, usage.state = int(seq), state
     usage.connections = row["connections"]
     usage.period_start, usage.next_reset = period, utc_timestamp(row["next_reset"])

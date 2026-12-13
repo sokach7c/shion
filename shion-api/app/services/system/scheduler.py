@@ -7,7 +7,7 @@ from datetime import datetime
 from loguru import logger
 from sqlalchemy import select
 
-from app.common.errors import Conflict, ServiceError
+from app.common.errors import Conflict
 from app.core.database import Database
 from app.models import Schedule
 from app.models.base import utc_now
@@ -70,24 +70,36 @@ class SchedulerState:
     async def scan(self):
         if self.tasks.closing:
             return
-        async with self.db.session(write=True) as session:
-            due = []
-            for schedule in await session.scalars(
-                select(Schedule).where(Schedule.enabled.is_(True), Schedule.next_run_at <= utc_now())
-            ):
-                schedule.next_run_at = later(schedule.interval_seconds)
-                due.append((schedule.id, schedule.key, schedule.kind))
-        # 与请求、重试共用登记规则；同类任务仍在执行时本轮跳过。
-        for schedule_id, key, kind in due:
+        async with self.db.session() as session:
+            due = list(
+                await session.scalars(
+                    select(Schedule.id).where(Schedule.enabled.is_(True), Schedule.next_run_at <= utc_now())
+                )
+            )
+        for schedule_id in due:
             try:
-                task_id = await self.tasks.enqueue(kind, "schedule", schedule=schedule_id)
-            except Conflict:
-                continue
-            except ServiceError as exc:
-                logger.warning("定时任务未能登记：配置={}，类型={}，原因={}", key, kind, exc.detail)
-                continue
-            logger.debug("定时任务已创建：id={}，配置={}，类型={}", task_id, key, kind)
-            self.tasks.launch(task_id)
+                async with self.db.session(write=True) as session:
+                    schedule = await session.get(Schedule, schedule_id)
+                    if (
+                        not schedule
+                        or not schedule.enabled
+                        or not schedule.next_run_at
+                        or schedule.next_run_at > utc_now()
+                    ):
+                        continue
+                    try:
+                        task_id = await self.tasks.enqueue_in_session(
+                            session, schedule.kind, "schedule", schedule=schedule.id
+                        )
+                    except Conflict as error:
+                        if error.code != "task_active":
+                            raise
+                        task_id = None
+                    schedule.next_run_at = later(schedule.interval_seconds)
+                if task_id:
+                    self.tasks.launch(task_id)
+            except Exception as error:
+                logger.warning("定时任务登记失败：配置={}，异常={}", schedule_id, type(error).__name__)
 
 
 async def ensure_schedule(

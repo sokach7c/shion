@@ -1,6 +1,7 @@
 """Single-process resource ownership, explicit domain hooks and orderly shutdown."""
 
 import asyncio
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from functools import partial
 
@@ -33,7 +34,7 @@ from app.services.plans.authorization import PlansAuthorizationProvider
 from app.services.plans.service import PlanResources
 from app.services.subscription.personal import SubscriptionResources
 from app.services.subscription.short_links import require_origin as link_origin
-from app.services.system import access, history, initialization, notifications
+from app.services.system import access, history, initialization, notifications, setup
 from app.services.system import backups as backup_service
 from app.services.system import geodata as geodata_service
 from app.services.system.access import AccessState
@@ -171,6 +172,7 @@ async def start_resources(state: RuntimeState) -> bool:
     await state.security.initialize()
     await auth_service.initialize(state.auth)
     initialized = await auth_service.is_initialized(state.database)
+    setup.prepare_token(state.database.data_dir, initialized)
     await access.restore(state.access)
     await state.tasks.recover()
     await certificate_service.recover(state.certificates)
@@ -209,18 +211,19 @@ async def start_resources(state: RuntimeState) -> bool:
 
 async def close_resources(state: RuntimeState) -> None:
     state.listener.closing = True
-    await state.scheduler.close()
-    state.metrics.closing = True
-    if state.releases.task:
-        state.releases.task.cancel()
-        await asyncio.gather(state.releases.task, return_exceptions=True)
-    try:
-        await state.tasks.close()
-    finally:
-        try:
-            await state.transport.stop()
-        finally:
-            await backup_service.close(state.backups)
-            await clash_service.stop(state.clash)
-            await metrics_service.close(state.metrics)
-            await state.listener.close()
+
+    async def stop_releases():
+        state.metrics.closing = True
+        if state.releases.task:
+            state.releases.task.cancel()
+            await asyncio.gather(state.releases.task, return_exceptions=True)
+
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(metrics_service.close, state.metrics)
+        stack.push_async_callback(clash_service.stop, state.clash)
+        stack.push_async_callback(backup_service.close, state.backups)
+        stack.push_async_callback(state.transport.stop)
+        stack.push_async_callback(state.tasks.close)
+        stack.push_async_callback(stop_releases)
+        stack.push_async_callback(state.scheduler.close)
+        await state.listener.close()

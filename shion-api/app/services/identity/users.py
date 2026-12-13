@@ -15,7 +15,7 @@ from app.models.base import utc_now
 from app.models.enums import UserRole
 from app.schemas.users import UserCreate, UserRecord, UserUpdate
 from app.services.identity.profile import profile_values
-from app.services.plans.access import remove_user_grants
+from app.services.plans.access import remove_user_grants, validate_capacity
 
 
 def public_user(user: User) -> UserRecord:
@@ -59,7 +59,7 @@ async def _editable(session: AsyncSession, user_id: str) -> User:
 
 async def update_user(db: Database, user_id: str, data: UserUpdate) -> UserRecord:
     profile = await profile_values(data)
-    async with db.session(write=True) as session:
+    async with db.session(write=True, lock_key=("default", "plans", "portal")) as session:
         user = await _editable(session, user_id)
         # PATCH: an omitted or null role/enabled keeps the stored value.
         changes = {key: value for key in ("role", "enabled") if (value := getattr(data, key)) is not None}
@@ -76,6 +76,7 @@ async def update_user(db: Database, user_id: str, data: UserUpdate) -> UserRecor
         revoke_password = user.login_enabled and not login_enabled
         user.login_enabled = login_enabled
         revoke = role != user.role or enabled != bool(user.enabled)
+        enabling = enabled and not user.enabled
         for key, value in {**profile, **changes}.items():
             setattr(user, key, value)
         if revoke:
@@ -85,13 +86,15 @@ async def update_user(db: Database, user_id: str, data: UserUpdate) -> UserRecor
                 sql_delete(AuthSession).where(AuthSession.user_id == user_id, AuthSession.scope != "portal_link")
             )
         await session.flush()
+        if enabling:
+            await validate_capacity(session)
         await session.refresh(user)
         return public_user(user)
 
 
 async def reset_password(db: Database, user_id: str, password: str) -> None:
     hashed = await asyncio.to_thread(hash_password, password)
-    async with db.session(write=True) as session:
+    async with db.session(write=True, lock_key=("default", "portal")) as session:
         user = await _editable(session, user_id)
         user.password_hash = hashed
         await session.execute(sql_delete(AuthSession).where(AuthSession.user_id == user_id))

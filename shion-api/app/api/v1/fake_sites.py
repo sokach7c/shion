@@ -24,11 +24,6 @@ async def repo_settings(sites: FakeSitesStateDep):
     return ok(await repository.status(sites))
 
 
-@router.put("/settings/fake-sites", response_model=ApiResponse[dto.FakeSiteRepoStatus])
-async def update_repo(sites: FakeSitesStateDep, data: dto.FakeSiteRepoSettings):
-    return ok(await repository.update(sites, data))
-
-
 @router.get("/fake-sites", response_model=ApiResponse[list[dto.SiteView]])
 async def listing(sites: FakeSitesStateDep):
     return ok(await repository.listing(sites))

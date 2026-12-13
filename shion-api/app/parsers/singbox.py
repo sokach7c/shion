@@ -10,7 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from app.parsers.util import Json, is_record
+from app.parsers.mihomo import is_supported_node, normalize_protocol_fields
+from app.parsers.util import Json, is_record, parse_port_number, validate_tree
 
 # VLESS / VMess 等出站支持的传输层；xhttp、kcp、quic 与 TCP HTTP 伪装在 sing-box 中不存在。
 _UNSUPPORTED_NETWORKS = {
@@ -43,11 +44,8 @@ def _text(value: Any) -> str:
 
 
 def _port(value: Any) -> int:
-    try:
-        port = int(value)
-    except (TypeError, ValueError):
-        raise UnsupportedProxy("端口无效") from None
-    if not 0 < port < 65536:
+    port = parse_port_number(value)
+    if port is None:
         raise UnsupportedProxy("端口无效")
     return port
 
@@ -89,7 +87,7 @@ def _server_ports(value: Any) -> list[str]:
 
 
 def _tls(proxy: Json, *, force: bool = False) -> Json | None:
-    if not force and proxy.get("tls") is not True:
+    if not force and proxy.get("tls") is not True and not proxy.get("reality-opts"):
         return None
     ech = proxy.get("ech-opts")
     if is_record(ech) and ech.get("enable"):
@@ -100,6 +98,10 @@ def _tls(proxy: Json, *, force: bool = False) -> Json | None:
         tls["server_name"] = server_name
     if proxy.get("skip-cert-verify") is True:
         tls["insecure"] = True
+    if proxy.get("disable-sni"):
+        tls["disable_sni"] = True
+    if proxy.get("tls13"):
+        tls["min_version"] = "1.3"
     alpn = _strings(proxy.get("alpn"))
     if alpn:
         tls["alpn"] = alpn
@@ -124,7 +126,10 @@ def _transport(proxy: Json) -> Json | None:
         return None
     if network == "ws":
         opts = _record(proxy.get("ws-opts"))
-        headers = {k: str(v) for k, v in (opts.get("headers") or {}).items() if isinstance(k, str)}
+        headers = opts.get("headers", {})
+        if not is_record(headers) or not all(isinstance(value, str) for value in headers.values()):
+            raise UnsupportedProxy("WebSocket headers 必须是字符串映射")
+        headers = dict(headers)
         path = _text(opts.get("path")) or "/"
         if opts.get("v2ray-http-upgrade"):
             transport: Json = {"type": "httpupgrade", "path": path}
@@ -208,6 +213,7 @@ def _trojan(proxy: Json, base: Json) -> Json:
 def _hysteria2(proxy: Json, base: Json) -> Json:
     outbound: Json = {**base, "type": "hysteria2", "password": str(proxy.get("password") or "")}
     if proxy.get("ports"):
+        outbound.pop("server_port")
         outbound["server_ports"] = _server_ports(proxy["ports"])
         interval = proxy.get("hop-interval")
         if isinstance(interval, int) and interval > 0:
@@ -229,7 +235,15 @@ def _hysteria(proxy: Json, base: Json) -> Json:
     if not up or not down:
         raise UnsupportedProxy("Hysteria 需要上下行带宽")
     outbound: Json = {**base, "type": "hysteria", "up_mbps": up, "down_mbps": down}
-    auth = _text(proxy.get("auth-str")) or _text(proxy.get("auth_str"))
+    auth = proxy.get("auth-str") or proxy.get("auth_str")
+    if auth is not None and not isinstance(auth, str):
+        raise UnsupportedProxy("Hysteria 认证字段无效")
+    if proxy.get("ports"):
+        raise UnsupportedProxy("sing-box Hysteria v1 不支持端口跳跃")
+    if proxy.get("auth"):
+        if auth or not _text(proxy["auth"]):
+            raise UnsupportedProxy("Hysteria 认证字段无效")
+        outbound["auth"] = proxy["auth"]
     if auth:
         outbound["auth_str"] = auth
     if _text(proxy.get("obfs")):
@@ -334,6 +348,16 @@ _CONVERTERS = {
 
 def to_outbound(proxy: Json, tag: str | None = None) -> Json:
     """把单个 Mihomo 代理转换为 sing-box 出站；无法表达时抛出 `UnsupportedProxy`。"""
+    if any(
+        key in proxy
+        for key in ("fingerprint", "tls-fingerprint", "tls-cert-sha256", "tls-pubkey-sha256", "server-fingerprint")
+    ):
+        raise UnsupportedProxy("sing-box 无法等价保留服务器证书或公钥固定")
+    try:
+        validate_tree(proxy)
+        proxy = normalize_protocol_fields(proxy)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise UnsupportedProxy("节点字段无效") from error
     kind = _text(proxy.get("type")).lower()
     if kind in _UNSUPPORTED_TYPES:
         raise UnsupportedProxy(_UNSUPPORTED_TYPES[kind])
@@ -344,4 +368,18 @@ def to_outbound(proxy: Json, tag: str | None = None) -> Json:
     if not server:
         raise UnsupportedProxy("缺少服务器地址")
     base = {"tag": tag or str(proxy.get("name") or server), "server": server, "server_port": _port(proxy.get("port"))}
-    return converter(proxy, base)
+    if not is_supported_node(proxy):
+        raise UnsupportedProxy("节点认证或协议字段无效")
+    if "dialer-proxy" in proxy:
+        detour = _text(proxy["dialer-proxy"])
+        if not detour or detour == base["tag"]:
+            raise UnsupportedProxy("中转引用无效")
+        base["detour"] = detour
+    if proxy.get("tfo") is not None:
+        base["tcp_fast_open"] = proxy["tfo"]
+    try:
+        return converter(proxy, base)
+    except UnsupportedProxy:
+        raise
+    except (TypeError, ValueError, OverflowError) as error:
+        raise UnsupportedProxy("出站字段格式无效") from error

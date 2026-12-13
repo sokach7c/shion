@@ -61,8 +61,8 @@ def _failed(message: str, category: str, status: int | None = None) -> FetchResu
     )
 
 
-def _decode_body(encoded: Any, max_bytes: int) -> str | None:
-    if not isinstance(encoded, str):
+def _decode_body(encoded: Any, size: Any, max_bytes: int) -> str | None:
+    if not isinstance(encoded, str) or type(size) is not int or not 0 <= size <= max_bytes:
         return None
     try:
         compressed = base64.b64decode(encoded, validate=True)
@@ -70,7 +70,7 @@ def _decode_body(encoded: Any, max_bytes: int) -> str | None:
         raw = inflater.decompress(compressed, max_bytes + 1)
     except (binascii.Error, zlib.error):
         return None
-    if len(raw) > max_bytes or inflater.unconsumed_tail:
+    if len(raw) != size or not inflater.eof or inflater.unused_data or inflater.unconsumed_tail:
         return None
     return raw.decode("utf-8", errors="replace")
 
@@ -122,7 +122,7 @@ async def agent_fetch_text(
         return _failed(message, category, extra)
     if reply.get("encoding") != "gzip+base64":
         return _unavailable("节点回传格式无效")
-    content = _decode_body(reply.get("body"), limit)
+    content = _decode_body(reply.get("body"), reply.get("size"), limit)
     if content is None:
         return _failed("订阅响应过大或节点回传内容损坏", "network", 413)
     raw_headers = reply.get("headers")

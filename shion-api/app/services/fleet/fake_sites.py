@@ -7,10 +7,11 @@ import time
 from functools import partial
 
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.errors import AgentResponseError, Conflict, Invalid, NotFound, Unauthorized
+from app.core.blocking import run_blocking
 from app.core.vault import derive_key
 from app.models import (
     CertificateExecution,
@@ -24,6 +25,7 @@ from app.models import (
 )
 from app.models.base import new_id, utc_now
 from app.services.certificates import websites
+from app.services.certificates._execution import skip_unsent
 from app.services.fleet import fake_site_repo as repository
 from app.services.fleet import fake_site_storage as storage
 from app.services.fleet.maintenance import client_task, maintenance_busy
@@ -87,10 +89,19 @@ class FakeSiteState:
 
 
 def active_binding():
-    return ClientFakeSite.status.in_(["confirmed", "pending", "running"])
+    return (
+        ClientFakeSite.status.in_(["confirmed", "pending", "running"])
+        | ClientFakeSite.site_id.is_not(None)
+        | (func.coalesce(ClientFakeSite.result["applied_digest"].as_string(), "") != "")
+    )
 
 
 async def delete_client_records(db: AsyncSession, cid):
+    await db.execute(
+        sql_delete(CertificateTarget).where(
+            CertificateTarget.client_id == cid, CertificateTarget.managed_site_id.is_not(None)
+        )
+    )
     await db.execute(sql_delete(ClientFakeSite).where(ClientFakeSite.client_id == cid, ~active_binding()))
 
 
@@ -172,16 +183,11 @@ async def enqueue(state: FakeSiteState, cid, data, actor=None, log=None):
             deploying = data.action == "deploy" or (
                 data.action == "configure" and current is not None and site_id != current.site_id
             )
-            site = await repository.get(state, session, site_id) if deploying else None
+            site, revision = await repository.get(state, session, site_id) if deploying else (None, "")
             previous_updated_at = current.updated_at if current else None
         archive = {}
         if site is not None:
-            work = asyncio.create_task(asyncio.to_thread(storage.build, state.db, site))
-            try:
-                archive = await asyncio.shield(work)
-            except asyncio.CancelledError:
-                await work
-                raise
+            archive = await run_blocking(storage.build, state.db, site, revision)
         async with state.db.session(write=True, lock_key=("resources", f"client:{cid}")) as session:
             client = await session.get(Client, cid)
             if not client or not client.enabled:
@@ -200,6 +206,7 @@ async def enqueue(state: FakeSiteState, cid, data, actor=None, log=None):
                 row = ClientFakeSite(client_id=cid, result={})
                 session.add(row)
                 await session.flush()
+            row.pending_site_id = None
             action, access = data.action, {}
             if action in {"deploy", "configure"}:
                 site_id = data.site_id or row.site_id
@@ -259,7 +266,7 @@ async def enqueue(state: FakeSiteState, cid, data, actor=None, log=None):
                 "applied_digest": row.result.get("applied_digest", ""),
                 "site_name": row.result.get("site_name"),
             }
-            return await state.tasks.enqueue_in_session(
+            task_id = await state.tasks.enqueue_in_session(
                 session,
                 "fake_sites.operation",
                 "request" if actor else "system",
@@ -270,8 +277,14 @@ async def enqueue(state: FakeSiteState, cid, data, actor=None, log=None):
                     "operation": operation,
                     "origin": origin,
                     "site_name": site.name if site else row.result.get("site_name"),
+                    "site_id": row.pending_site_id,
                 },
             )
+            if eid := access.get("execution_id"):
+                execution = await session.get(CertificateExecution, eid)
+                assert execution is not None
+                execution.task_id = task_id
+            return task_id
 
 
 async def rpc(state: FakeSiteState, cid, payload, timeout=180):
@@ -295,6 +308,12 @@ async def accept(state: FakeSiteState, cid, oid, result):
         if status in {"confirmed", "failed"} and result.get("instance_id") != row.id:
             raise Conflict("Agent 未确认对应网站实例")
         if status == "confirmed":
+            if result.get("operation_id") != oid:
+                raise Conflict("Agent 未确认对应网站操作")
+            if action in {"start", "stop"}:
+                enabled = action == "start"
+                if result.get("enabled") is not enabled or result.get("running") is not enabled:
+                    raise Conflict("网站运行状态与目标不匹配")
             expected = row.desired_access if action in {"deploy", "configure"} else row.applied_access
             if action == "deploy" and result.get("digest") != operation.get("digest"):
                 raise Conflict("网站内容回执与发布目标不匹配")
@@ -333,13 +352,16 @@ async def accept(state: FakeSiteState, cid, oid, result):
             else:
                 row.applied_access = confirmed
                 row.address, row.port = result["address"], result["port"]
-                row.site_id = row.pending_site_id or row.site_id
+                if action == "deploy":
+                    row.site_id = task.payload["site_id"]
         safe.update(
             site_name=task.payload.get("site_name")
             if status == "confirmed" and action == "deploy"
             else row.result.get("site_name"),
             requested_action=action,
-            applied_digest=result.get("digest", "") if status == "confirmed" else row.result.get("applied_digest", ""),
+            applied_digest=result.get("digest", "")
+            if status == "confirmed" and action == "deploy"
+            else row.result.get("applied_digest", ""),
         )
         row.status, row.result = status, safe
         if status in {"confirmed", "failed"}:
@@ -362,6 +384,7 @@ async def mark_failed(state: FakeSiteState, cid, oid, code):
         row = await binding(session, cid)
         if row and row.operation_id == oid and row.status != "failed":
             row.status = "failed"
+            row.pending_site_id = None
             row.result = {**row.result, "status": "failed", "error_code": code}
 
 
@@ -447,6 +470,8 @@ async def download(state: FakeSiteState, token):
 
 
 async def settle_operation(db, task, status, explicit):
+    if status != "succeeded":
+        await skip_unsent(db, task.id)
     row = await binding(db, task.payload["client_id"])
     if (
         row
@@ -455,14 +480,17 @@ async def settle_operation(db, task, status, explicit):
         and status != "succeeded"
     ):
         row.status = "failed"
+        row.pending_site_id = None
         row.result = {**row.result, "status": "failed", "error_code": "execution_interrupted"}
     return False
 
 
 async def recover(state: FakeSiteState):
+    await repository.recover(state)
     async with state.db.session(write=True, lock_key="resources") as session:
         for row in await session.scalars(
             select(ClientFakeSite).where(ClientFakeSite.status.in_(["pending", "running"]))
         ):
             row.status = "failed"
+            row.pending_site_id = None
             row.result = {**row.result, "status": "failed", "error_code": "execution_interrupted"}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -13,7 +14,7 @@ from typing import Any
 from app.parsers import parse_subscription
 from app.parsers.util import Json, is_record
 from app.services.clash.builder.generator import generate_clash_yaml
-from app.services.clash.builder.names import keep_only_valid_node_source_ids
+from app.services.clash.builder.names import get_node_source_ids, keep_only_valid_node_source_ids
 from app.services.clash.builder.subscription_config import (
     IMPORTED_NODE_CONTROL_FIELDS,
     build_generate_options,
@@ -176,6 +177,9 @@ async def refresh_node_snapshot(
 
     current: list[Json] = []
     for node in stored_nodes:
+        if not get_node_source_ids(node):
+            current.append(node)
+            continue
         clean = normalize_origin({k: v for k, v in node.items() if k not in IMPORTED_NODE_CONTROL_FIELDS})
         kept = keep_only_valid_node_source_ids(clean, valid_ids)
         if kept:
@@ -231,12 +235,6 @@ async def refresh_node_snapshot(
                 else:
                     source.pop("subscriptionUserInfo", None)
 
-    def merge_source_info(source_id: str, value: Any) -> None:
-        update_source_info(source_id, value)
-        normalized = normalize_user_info(value)
-        if has_user_info(normalized):
-            merge_subscription_user_info(info, normalized)
-
     def wants_supplemental(source: Json) -> bool:
         return bool(source.get("userinfoUrl") or source.get("userinfoUserAgent"))
 
@@ -245,9 +243,8 @@ async def refresh_node_snapshot(
         if headers:
             merge_metadata(headers)
             header = headers.get("subscription-userinfo")
-            merge_source_info(
-                source["id"], resolve_subscription_user_info(parse_subscription_user_info(header)) if header else None
-            )
+            if header:
+                update_source_info(source["id"], resolve_subscription_user_info(parse_subscription_user_info(header)))
 
     def merge(source: Json, nodes: list[Json], treat_as_new: bool) -> None:
         nonlocal current, rename_map
@@ -286,8 +283,6 @@ async def refresh_node_snapshot(
             resolved = resolve_subscription_user_info(
                 parse_subscription_user_info(header) if header else None, fetched["nodes"] if fetched["ok"] else []
             )
-            if has_user_info(resolved):
-                merge_subscription_user_info(info, resolved)
             if not fetched["ok"] or not fetched["nodes"]:
                 error_info = fetched.get("errorInfo") or {}
                 errors = fetched.get("errors") or []
@@ -316,13 +311,11 @@ async def refresh_node_snapshot(
             continue
 
         try:
-            parsed = parse_subscription(source["content"])
-        except (ValueError, TypeError) as error:
-            record_failure(source, str(error) or "解析失败", errorCategory="parse")
+            parsed = await asyncio.to_thread(parse_subscription, source["content"])
+        except (ValueError, TypeError):
+            record_failure(source, "订阅内容解析失败", errorCategory="parse")
             continue
         resolved = resolve_subscription_user_info(None, parsed["nodes"])
-        if has_user_info(resolved):
-            merge_subscription_user_info(info, resolved)
         if not parsed["nodes"]:
             record_failure(source, "未解析到可用节点", errorCategory="parse")
             continue
@@ -331,21 +324,8 @@ async def refresh_node_snapshot(
         stats["refreshedSourceCount"] += 1
         stats["refreshedStaticSourceCount"] += 1
 
-    if (
-        fetch_userinfo
-        and stats["usedUrlFetch"]
-        and (not has_user_info(info) or any(s["type"] == "url" and wants_supplemental(s) for s in saved))
-    ):
-        for source in saved:
-            if (
-                source["type"] != "url"
-                or source.get("useProxyProviders")
-                or (only is not None and source["id"] not in only)
-            ):
-                continue
-            if not wants_supplemental(source) and has_user_info(info):
-                continue
-            await supplemental(source)
+    for source in refreshed_sources:
+        merge_subscription_user_info(info, source.get("subscriptionUserInfo"))
 
     for key, state in metadata.items():
         if not state["conflict"] and state["value"]:

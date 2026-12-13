@@ -117,6 +117,12 @@ def _apply_query(node: Json, params: SearchParams) -> None:
     verification = parse_boolish(params.get("tls-verification"))
     node_type = node["type"]
     if node_type in ("http", "https", "socks4", "socks5"):
+        for key in ("tls", "over-tls"):
+            if params.has(key):
+                tls = parse_boolish(params.get(key))
+                if tls is None:
+                    raise ParseError("TLS 布尔字段无效")
+                node["tls"] = tls or node.get("tls") is True
         if sni:
             node["sni"] = sni
         if insecure is not None:
@@ -154,11 +160,13 @@ def _server_port(text: str) -> tuple[str, int | None]:
     if text.startswith("[") and "]" in text:
         end = text.index("]")
         after = text[end + 1 :]
-        return text[1:end], js_parse_int(after[1:]) if after.startswith(":") else None
+        if after and not after.startswith(":"):
+            raise ParseError("无效的端口号")
+        return text[1:end], _check_port(js_parse_int(after[1:])) if after else None
     if ":" not in text:
         return text, None
     index = text.rindex(":")
-    return text[:index], js_parse_int(text[index + 1 :])
+    return text[:index], _check_port(js_parse_int(text[index + 1 :]))
 
 
 def build_simple_node(
@@ -332,7 +340,7 @@ def parse_telegram_proxy_link(uri: str) -> Json:
     if not server:
         raise ParseError("缺少服务器地址")
     port = _check_port(port)
-    username = safe_decode_uri_component(params.get("user") or "") if params.get("user") else None
-    password = safe_decode_uri_component(params.get("pass") or "") if params.get("pass") else None
-    name = safe_decode_form(params.get("remark") or params.get("remarks") or "") or f"{kind.upper()}-{server}:{port}"
+    username = params.get("user") or None
+    password = params.get("pass") or None
+    name = params.get("remark") or params.get("remarks") or f"{kind.upper()}-{server}:{port}"
     return build_simple_node("socks5" if kind == "socks" else kind, name, server, port, username, password)

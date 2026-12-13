@@ -5,6 +5,7 @@ export type Draft = { config: ClashConfig; nodes: ClashNode[] };
 
 export type EditingSubscription = {
   id: string;
+  version: number;
   name: string;
   token: string;
   subscriptionUrl: string;

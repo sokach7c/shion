@@ -12,7 +12,7 @@ from app.models import Client
 from app.models.metric_store import MetricSeries
 from app.services.observability.aggregate import combine
 from app.services.observability.common import numeric, resolve_window, stamp, storage_resolution
-from app.services.observability.queries import read_buckets
+from app.services.observability.queries import bucket_batches
 from app.services.observability.settings import load_policy, settings_in
 
 
@@ -45,10 +45,12 @@ async def client_summary(db: Database, cid, range_name="24h", start=None, end=No
         policy = await load_policy(session)
         start_ms, end_ms, step, label = resolve_window(range_name, start, end, now_ms=now, storage=policy[0])
         storage_step = storage_resolution(step)
-        for series in await session.scalars(
-            select(MetricSeries).where(MetricSeries.entity_id == cid, MetricSeries.metric_name.in_(names))
-        ):
-            rows = await read_buckets(session, series, start_ms, end_ms, storage_step, now, policy)
+        identities = list(
+            await session.scalars(
+                select(MetricSeries).where(MetricSeries.entity_id == cid, MetricSeries.metric_name.in_(names))
+            )
+        )
+        async for series, rows, _ in bucket_batches(session, identities, start_ms, end_ms, storage_step, now, policy):
             if not rows:
                 if not series.metric_name.startswith("probe."):
                     groups.setdefault(series.metric_name, []).append(combine([]))
@@ -104,7 +106,9 @@ async def client_summary(db: Database, cid, range_name="24h", start=None, end=No
             # Incomplete probe pairs stay unknown, never fabricate successful probes.
             if sent is None or received is None or not 0 <= received <= sent:
                 continue
-            if sent_stats["count"] != received_stats["count"]:
+            if any(
+                sent_stats[field] != received_stats[field] for field in ("count", "first_sample_at", "last_sample_at")
+            ):
                 continue
             rate = (sent - received) * 100 / sent if sent else None
             result["probe"][operator] = dict(

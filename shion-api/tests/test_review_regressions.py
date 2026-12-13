@@ -21,19 +21,17 @@ from app.api import static
 from app.api.exceptions import register_exception_handlers
 from app.api.v1 import clash, deps, my_subscription
 from app.api.v1.system_settings import AccessResponse
-from app.common.errors import Conflict, Invalid, NotFound, RateLimited
+from app.common.errors import Conflict, Invalid, RateLimited
 from app.core import safe_fetch, vault
 from app.models import AuthSession, Client, ClientFakeSite, ClientRuntime, Log, Setting, User
 from app.schemas.config import AppConfig
 from app.schemas.fake_sites import Operation, SiteEntry
-from app.schemas.shared_files import SharedFileCreate
 from app.services.clash.builder.defaults import default_template_config
 from app.services.clash.service import ClashState
 from app.services.fleet import fake_sites as sites
 from app.services.fleet.transport import TransportState
 from app.services.identity import auth as auth_service
 from app.services.identity.security import LoginBucket, SecurityState
-from app.services.subscription import shared_files as shared
 from app.services.system import access
 
 
@@ -95,18 +93,6 @@ class AuditRegressionTests(SQLiteCase):
             self.assertEqual(row.value, {"count": 0})
             self.assertIsNone(await session.scalar(select(Setting).where(Setting.key == "must-rollback")))
 
-    async def test_shared_file_misses_and_not_modified_do_not_acquire_writer(self):
-        row = await shared.create_file(self.db, SharedFileCreate(path="a.txt", content="hello"))
-        with patch.object(self.db, "sqlite_writer", wraps=self.db.sqlite_writer) as writer:
-            with self.assertRaises(NotFound):
-                await shared.public_delivery(self.db, "missing", "", head=False)
-            cached = await shared.public_delivery(self.db, "a.txt", f'"{row["content_sha256"]}"', head=False)
-            self.assertTrue(cached.not_modified)
-            writer.assert_not_called()
-            delivered = await shared.public_delivery(self.db, "a.txt", "", head=False)
-            self.assertEqual(delivered.content, b"hello")
-            writer.assert_called_once()
-
     async def test_site_archive_does_not_hold_writer(self):
         async with self.db.session(write=True) as session:
             session.add(
@@ -127,7 +113,9 @@ class AuditRegressionTests(SQLiteCase):
         with (
             patch.object(sites, "public_url", return_value="https://example.com"),
             patch.object(sites.xray_service, "lock", return_value=asyncio.Lock()),
-            patch.object(sites.repository, "get", return_value=SiteEntry(id="blog", name="Blog", dir="blog")),
+            patch.object(
+                sites.repository, "get", return_value=(SiteEntry(id="blog", name="Blog", dir="blog"), "a" * 64)
+            ),
             patch.object(sites.storage, "build", side_effect=build),
         ):
             task = asyncio.create_task(sites.enqueue(state, "1", Operation(action="deploy", site_id="blog")))
@@ -162,7 +150,9 @@ class AuditRegressionTests(SQLiteCase):
         with (
             patch.object(sites, "public_url", return_value="https://example.com"),
             patch.object(sites.xray_service, "lock", return_value=asyncio.Lock()),
-            patch.object(sites.repository, "get", return_value=SiteEntry(id="blog", name="Blog", dir="blog")),
+            patch.object(
+                sites.repository, "get", return_value=(SiteEntry(id="blog", name="Blog", dir="blog"), "a" * 64)
+            ),
             patch.object(sites.storage, "build", side_effect=build),
             self.assertRaises(Conflict),
         ):

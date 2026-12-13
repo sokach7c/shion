@@ -77,7 +77,7 @@ export function DetailRow({ label, children }: { label: string; children: ReactN
 
 /** 展开区左侧：客户端连接这台服务器需要的参数。 */
 export function ConnectionDetails({ inbound, host }: { inbound: XrayInbound; host: string }) {
-  const { transport, tls, reality } = inbound;
+  const { transport, tls, reality, ipFilter } = inbound;
   const address = host ? `${host.includes(':') ? `[${host}]` : host}:${inbound.port}` : '';
   const streamExtra =
     transport.network === 'grpc'
@@ -140,6 +140,14 @@ export function ConnectionDetails({ inbound, host }: { inbound: XrayInbound; hos
           <span className="text-fg-3">无</span>
         </DetailRow>
       )}
+      {ipFilter && ipFilter.mode !== 'off' && (
+        <DetailRow label="来源名单">
+          <span className="truncate" title={ipFilter.entries.join('、')}>
+            {ipFilter.mode === 'allow' ? '白名单' : '黑名单'} · {ipFilter.entries.slice(0, 3).join('、') || '暂无规则'}
+            {ipFilter.entries.length > 3 && ` 等 ${ipFilter.entries.length} 条`}
+          </span>
+        </DetailRow>
+      )}
       <DetailRow label="嗅探">
         {inbound.sniffing.enabled ? (
           <span className="font-mono text-12">{inbound.sniffing.destOverride.join(' / ') || '已开启'}</span>
@@ -173,6 +181,7 @@ export function InboundRow({
   onDelete: () => void;
 }) {
   const panelId = `inbound-${inbound.id}-details`;
+  const { ipFilter } = inbound;
 
   return (
     <div className={cn('bg-raised', !inbound.enable && 'bg-inset/30')}>
@@ -191,15 +200,22 @@ export function InboundRow({
             {protocolLabels[inbound.protocol]}
           </Pill>
           <div className="min-w-0">
-            <button
-              type="button"
-              onClick={onExpand}
-              aria-expanded={expanded}
-              aria-controls={panelId}
-              className="max-w-full truncate font-mono text-13 font-medium outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-[var(--focus)] focus-visible:after:ring-inset"
-            >
-              {inbound.tag}
-            </button>
+            <div className="flex flex-wrap items-center gap-x-1.5">
+              <button
+                type="button"
+                onClick={onExpand}
+                aria-expanded={expanded}
+                aria-controls={panelId}
+                className="max-w-full truncate font-mono text-13 font-medium outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-[var(--focus)] focus-visible:after:ring-inset"
+              >
+                {inbound.tag}
+              </button>
+              {ipFilter && ipFilter.mode !== 'off' && (
+                <Pill tone={ipFilter.mode === 'allow' ? 'teal' : 'amber'}>
+                  {ipFilter.mode === 'allow' ? '白名单' : '黑名单'} {ipFilter.entries.length}
+                </Pill>
+              )}
+            </div>
             <p className="truncate text-12 text-fg-3">{inbound.remark || protocolHints[inbound.protocol]}</p>
           </div>
         </div>

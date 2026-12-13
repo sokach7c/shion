@@ -36,10 +36,15 @@ async def classify(listener, secure_port, scope, send):
             host = host.encode("idna").decode().lower()
         except UnicodeError:
             host = None
-    master = urlsplit(listener.public_url)
-    master_host = master.hostname.encode("idna").decode().lower() if master.hostname else None
-    sub = urlsplit(listener.subscription_url or listener.public_url)
-    sub_host = sub.hostname.encode("idna").decode().lower() if sub.hostname else None
+    try:
+        master = urlsplit(listener.public_url)
+        master_host = master.hostname.encode("idna").decode().lower() if master.hostname else None
+        sub = urlsplit(listener.subscription_url or listener.public_url)
+        sub_host = sub.hostname.encode("idna").decode().lower() if sub.hostname else None
+        _ = master.port, sub.port
+    except ValueError:
+        await send_not_found(scope, send)
+        return False
     distinct_sub = bool(sub_host and sub_host != master_host)
     path = scope["path"]
     local = host in _LOOPBACK_HOSTS and (scope.get("client") or ("",))[0] in {"127.0.0.1", "::1"}
@@ -48,7 +53,7 @@ async def classify(listener, secure_port, scope, send):
     portal_header = (b"x-shion-portal", b"1") in scope.get("headers", [])
     portal_page = path in {"/portal", "/portal/"}
     portal_assets = path.startswith("/portal/assets/") or path == "/portal/favicon.svg"
-    download = (path.startswith("/s/") and len(path.split("/")) == 3) or path.startswith("/f/")
+    download = path.startswith("/s/") and len(path.split("/")) == 3
     portal = portal_page or portal_assets or portal_header or download or path.startswith("/portal/")
     on_sub = distinct_sub and host == sub_host
     scope["shion.on_sub"] = on_sub

@@ -23,9 +23,8 @@ DEFAULTS: Json = {
     "ruleOrder": [],
     "cnIpNoResolve": True,
     "experimentalCnUseCnRuleSet": True,
-    "dnsYaml": "",
     "mixedPort": 7897,
-    "allowLan": True,
+    "allowLan": False,
 }
 
 TEMPLATE_TYPES = ("minimal", "standard", "full")
@@ -105,7 +104,7 @@ def default_template_config(template: str) -> Json:
         "experimentalCnUseCnRuleSet": DEFAULTS["experimentalCnUseCnRuleSet"],
         "dialerProxyGroups": [],
         "proxyGroupNameOverrides": {},
-        "dnsYaml": DEFAULTS["dnsYaml"],
+        "dnsYaml": DEFAULT_BASE_CONFIG_YAML,
         "mixedPort": DEFAULTS["mixedPort"],
         "allowLan": DEFAULTS["allowLan"],
         "testUrl": DEFAULTS["testUrl"],

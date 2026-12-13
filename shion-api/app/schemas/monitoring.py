@@ -22,11 +22,11 @@ class MonitoringSettings(StrictModel):
     revision: ID | None = None
     groups: Groups = Field(default_factory=Groups)
     user_details: bool = True
-    speed_interval_seconds: int = Field(default=5, ge=1, le=60, strict=True)
-    report_interval_seconds: int = Field(default=10, ge=1, le=60, strict=True)
-    system_interval_seconds: int = Field(default=20, ge=3, le=300, strict=True)
-    probe_interval_seconds: int = Field(default=120, ge=10, le=300, strict=True)
-    refresh_interval_seconds: int = Field(default=10, ge=1, le=60, strict=True)
+    speed_interval_seconds: int = Field(default=3, ge=1, le=60, strict=True)
+    report_interval_seconds: int = Field(default=5, ge=1, le=60, strict=True)
+    system_interval_seconds: int = Field(default=10, ge=3, le=300, strict=True)
+    probe_interval_seconds: int = Field(default=180, ge=10, le=300, strict=True)
+    refresh_interval_seconds: int = Field(default=5, ge=1, le=60, strict=True)
 
     @model_validator(mode="after")
     def require_xray(self):

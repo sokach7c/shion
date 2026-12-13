@@ -1,6 +1,31 @@
-"""共享 HTTP(S) 地址校验。"""
+"""共享 HTTP(S) 与主机地址校验。"""
 
+import ipaddress
+import re
 from urllib.parse import urlsplit
+
+
+def valid_host(value: str) -> str:
+    value = value.strip()
+    if not value:
+        return value
+    try:
+        ipaddress.ip_address(value)
+        if "%" in value:
+            raise ValueError("不支持带作用域的 IP")
+        return value
+    except ValueError:
+        pass
+    if (
+        len(value) > 253
+        or re.fullmatch(r"[0-9.]+", value)
+        or not all(
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+            for label in value.rstrip(".").split(".")
+        )
+    ):
+        raise ValueError("请填写纯 IP 或域名，不含协议、端口、路径或空白")
+    return value
 
 
 def http_url(value: str, *, base=False, allow_fragment=False, allow_empty=True) -> str:

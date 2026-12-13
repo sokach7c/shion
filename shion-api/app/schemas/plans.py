@@ -1,10 +1,10 @@
 import ipaddress
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.plans import TrafficDirection, TrafficMode
 from app.schemas.ids import ID, canonical_id
@@ -71,19 +71,31 @@ class Limits(Model):
     connection_limit: int | None = Field(default=None, ge=0, le=1000000)
 
 
+def inbound_key(value: str) -> str:
+    canonical_id(value.split(":", 1)[0])
+    return value
+
+
+InboundKey = Annotated[
+    str, Field(pattern=r"^[1-9][0-9]*:[A-Za-z0-9_.-]+$", max_length=200), AfterValidator(inbound_key)
+]
+
+
+def milliseconds(value: datetime) -> datetime:
+    try:
+        return value.astimezone(UTC).replace(microsecond=value.microsecond // 1000 * 1000)
+    except OverflowError:
+        raise ValueError("时间超出 UTC 范围") from None
+
+
+GrantTime = Annotated[AwareDatetime, AfterValidator(milliseconds)]
+
+
 class PlanInbound(Model):
     ip_limit: int = Field(default=0, ge=0, le=1000000)
     ip_filter: IPFilter = Field(default_factory=IPFilter)
 
-    @field_validator("key")
-    @classmethod
-    def valid_key(cls, value):
-        cid, eid = value.split(":", 1)
-        if canonical_id(cid) != cid:
-            raise ValueError("客户端 ID 无效")
-        return value
-
-    key: str = Field(pattern=r"^[1-9][0-9]*:[A-Za-z0-9_.-]+$", max_length=200)
+    key: InboundKey
     traffic_limit_gb: Decimal = Field(default=Decimal(0), ge=0, le=8388607, decimal_places=2)
     speed_limit_mbps: Decimal = Field(default=Decimal(0), ge=0, le=1000000, decimal_places=2)
     connection_limit: int = Field(default=0, ge=0, le=1000000)
@@ -138,20 +150,13 @@ class PlanPatch(Model):
 
 class Assignment(Model):
     plan_id: ID
-    starts_at: datetime
-    expires_at: datetime
+    starts_at: GrantTime
+    expires_at: GrantTime
     is_reset: bool
     reset_day: int = Field(ge=1, le=31)
     limit_overrides: dict[str, Limits] = Field(default_factory=dict, max_length=1000)
     # 编辑时为读取到的 updated_at；新建为空。
     expected_updated_at: str | None = Field(default=None, min_length=1, max_length=40)
-
-    @field_validator("starts_at", "expires_at")
-    @classmethod
-    def zoned(cls, value):
-        if value.utcoffset() is None:
-            raise ValueError("时间需要包含时区")
-        return value
 
     @model_validator(mode="after")
     def ordered(self):
@@ -176,7 +181,7 @@ class Renew(Model):
 
 
 class Reset(Model):
-    key: str = Field(max_length=200, pattern=r"^[1-9][0-9]*:[A-Za-z0-9_.-]+$")
+    key: InboundKey
 
 
 class ReleaseSource(Reset):
@@ -186,19 +191,15 @@ class ReleaseSource(Reset):
 class DirectInbound(PlanInbound):
     expected_updated_at: str | None = Field(default=None, min_length=1, max_length=40)
     enabled: bool = True
-    starts_at: datetime
-    expires_at: datetime
+    starts_at: GrantTime
+    expires_at: GrantTime
     is_reset: bool = False
     reset_day: int = Field(default=1, ge=1, le=31)
     traffic_mode: TrafficMode = TrafficMode.ONEWAY
 
     @model_validator(mode="after")
     def period(self):
-        if (
-            self.starts_at.utcoffset() is None
-            or self.expires_at.utcoffset() is None
-            or self.expires_at <= self.starts_at
-        ):
+        if self.expires_at <= self.starts_at:
             raise ValueError("有效期必须包含时区，且到期时间晚于生效时间")
         return self
 

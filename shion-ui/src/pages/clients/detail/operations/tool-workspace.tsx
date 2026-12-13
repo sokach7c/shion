@@ -219,7 +219,7 @@ export function ToolWorkspace({ server, tool }: { server: Client; tool: ToolDefi
   });
 
   const historyItems = historyQuery.data?.items ?? [];
-  const runningExec = historyItems.find((item) => item.status === 'running') ?? null;
+  const runningExec = historyItems.find((item) => item.status === 'running' || item.status === 'unknown') ?? null;
   if (runningExec && activeExecId === null) {
     setActiveExecId(runningExec.id);
   }
@@ -453,7 +453,18 @@ export function ToolWorkspace({ server, tool }: { server: Client; tool: ToolDefi
               </span>
             </div>
             <div className="flex items-center gap-1.5">
-              {isRunning && (
+              {currentExec.status === 'unknown' && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={executionQuery.isFetching}
+                  onClick={() => void executionQuery.refetch()}
+                >
+                  核对执行
+                </Button>
+              )}
+              {(isRunning || currentExec.status === 'unknown') && (
                 <Button
                   size="xs"
                   variant="outline"

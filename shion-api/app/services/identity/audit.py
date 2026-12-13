@@ -8,7 +8,7 @@ from app.models import Log
 from app.models.base import new_id
 
 ACTIONS = {
-    ("PUT", "/settings/fake-sites"): "settings.fake_sites.update",
+    ("PUT", "/settings/cdn"): "settings.cdn.update",
     ("POST", "/fake-sites/sync"): "fake_sites.sync.create",
     ("POST", "/clients/{client_id}/fake-site/operations"): "clients.fake_site.operation",
     ("POST", "/clients/{client_id}/fake-site/reconcile"): "clients.fake_site.reconcile",
@@ -46,10 +46,6 @@ ACTIONS = {
     ("POST", "/alerts/rules"): "alerts.rules.create",
     ("PUT", "/alerts/rules/{rule_id}"): "alerts.rules.update",
     ("DELETE", "/alerts/rules/{rule_id}"): "alerts.rules.delete",
-    ("POST", "/shared-files"): "shared_files.create",
-    ("PATCH", "/shared-files/{file_id}"): "shared_files.update",
-    ("DELETE", "/shared-files/{file_id}"): "shared_files.delete",
-    ("PATCH", "/shared-files/directory"): "shared_files.directory.update",
     ("POST", "/auth/login"): "auth.login",
     ("POST", "/auth/logout"): "auth.logout",
     ("POST", "/setup/initialize"): "setup.initialize",

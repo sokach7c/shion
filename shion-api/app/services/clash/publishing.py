@@ -49,13 +49,15 @@ async def _generate_public_yaml(
     providers = build_proxy_providers(data["config"], test_url, test_interval)
     if not data["nodes"] and not providers:
         return None
-    yaml_text = "" if head else await asyncio.to_thread(render_yaml, data["config"], data["nodes"])
+    yaml_text = await asyncio.to_thread(render_yaml, data["config"], data["nodes"])
     # 生成期间 Token 被重置或订阅被删除时，不再交付旧配置。
     if not await runtime_state.repository.touch_accessed(row["id"], token):
         return None
-    return yaml_text, response_headers(
+    headers = response_headers(
         row["name"], data["subscriptionInfo"], row["auto_update_interval"], attachment=attachment
     )
+    headers["content-length"] = str(len(yaml_text.encode()))
+    return "" if head else yaml_text, headers
 
 
 async def generate_public_delivery(
@@ -129,16 +131,17 @@ def render_singbox(config: Json, nodes: list[Json]) -> tuple[str, list[str]]:
     """sing-box 完整配置（JSON 文本）与未导出内容说明；分组与规则取自同一份 Mihomo 生成结果。"""
     port = config.get("mixedPort")
     allow_lan = config.get("allowLan")
+    skipped: list[str] = []
     try:
-        clash = generate_clash_config(build_generate_options(config, nodes))
+        clash = generate_clash_config(build_generate_options(config, nodes), singbox_warnings=skipped)
         result, warnings = to_singbox(
             clash,
             mixed_port=port if isinstance(port, int) else DEFAULTS["mixedPort"],
-            allow_lan=allow_lan if isinstance(allow_lan, bool) else DEFAULTS["allowLan"],
+            allow_lan=allow_lan is True,
         )
     except (GenerateError, ValueError) as error:
         raise ClashError(str(error), 422) from error
-    return json.dumps(result, ensure_ascii=False, indent=2), warnings
+    return json.dumps(result, ensure_ascii=False, indent=2), [*skipped, *warnings]
 
 
 def render_yaml(config: Json, nodes: list[Json]) -> str:

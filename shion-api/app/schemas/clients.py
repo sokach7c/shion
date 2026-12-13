@@ -32,6 +32,8 @@ class ClientCreate(BaseModel):
     traffic_limit_bytes: int | None = Field(default=None, gt=0, le=2**63 - 1)
     traffic_block_percent: int = Field(default=0, ge=0, le=2147483647, strict=True)
     traffic_reset_day: int = Field(default=1, ge=1, le=31)
+    # one_way：取网卡上行、下行中较大者；two_way：上下行相加（约为单向的两倍）。
+    traffic_count_mode: Literal["one_way", "two_way"] = "two_way"
     enabled: bool = True
     maintenance: bool = False
     connection_mode: ConnectionMode = ConnectionMode.AUTO
@@ -174,6 +176,7 @@ class ClientRecord(BaseModel):
     traffic_limit_bytes: str | None
     traffic_block_percent: int
     traffic_reset_day: int
+    traffic_count_mode: Literal["one_way", "two_way"]
     enabled: bool
     maintenance: bool
     connection_mode: ConnectionMode

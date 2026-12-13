@@ -24,7 +24,7 @@ from app.services.xray.service import XrayState
 MAX_EXECUTIONS_PER_CLIENT = 50
 UPGRADE_MESSAGE = "当前 Agent 版本不支持实用工具，请先升级 Agent"
 OFFLINE_MESSAGE = "客户端当前离线"
-TERMINAL_STATUSES = {"succeeded", "failed", "timed_out", "cancelled", "unknown"}
+TERMINAL_STATUSES = {"succeeded", "failed", "timed_out", "cancelled"}
 
 
 class ToolState:
@@ -228,6 +228,31 @@ async def run_tool(
         raise Conflict(OFFLINE_MESSAGE, code="agent_offline")
 
     exec_id = new_id()
+    async with state.db.session(write=True, lock_key=f"client:{client_id}") as session:
+        row = ClientToolExecution(
+            id=exec_id,
+            client_id=client_id,
+            tool_id=tool.manifest.id,
+            action=action.id,
+            status="unknown",
+            actor=actor,
+            script_sha256=script.sha256,
+            params=normalized_params,
+        )
+        session.add(row)
+        await session.flush()
+        # Keep the latest MAX_EXECUTIONS_PER_CLIENT rows per client.
+        stale_ids = list(
+            await session.scalars(
+                select(ClientToolExecution.id)
+                .where(ClientToolExecution.client_id == client_id, ClientToolExecution.finished_at.is_not(None))
+                .order_by(ClientToolExecution.id.desc())
+                .offset(MAX_EXECUTIONS_PER_CLIENT)
+            )
+        )
+        if stale_ids:
+            await session.execute(sql_delete(ClientToolExecution).where(ClientToolExecution.id.in_(stale_ids)))
+
     try:
         res = await _call_agent(
             state,
@@ -246,49 +271,20 @@ async def run_tool(
             timeout=20,
         )
     except AgentResponseError as error:
+        await _merge_agent_status(state, client_id, exec_id, {"status": "failed", "error": str(error)})
         raise _map_agent_error(error) from None
+    except Conflict as error:
+        if error.code == "agent_unconfirmed":
+            return _execution_view(row)
+        await _merge_agent_status(state, client_id, exec_id, {"status": "failed", "error": error.detail})
+        raise
     except (ConnectionError, TimeoutError, httpx.TransportError):
-        raise Conflict("Agent 未响应，无法启动工具执行", code="agent_unreachable") from None
+        return _execution_view(row)
 
     if res.get("error_code") == "tools_disabled":
+        await _merge_agent_status(state, client_id, exec_id, {"status": "failed", "error": "工具已禁用"})
         raise Conflict("该客户端已在配置中禁用实用工具执行", code="tools_disabled")
-
-    status = str(res.get("status") or "running")
-    if status not in TERMINAL_STATUSES and status != "running":
-        status = "unknown"
-
-    async with state.db.session(write=True, lock_key=f"client:{client_id}") as session:
-        row = ClientToolExecution(
-            id=exec_id,
-            client_id=client_id,
-            tool_id=tool.manifest.id,
-            action=action.id,
-            status=status,
-            actor=actor,
-            script_sha256=script.sha256,
-            params=normalized_params,
-            exit_code=res.get("exit_code"),
-            duration_ms=int(res.get("duration_ms") or 0),
-            output=str(res.get("output") or ""),
-            truncated=bool(res.get("truncated")),
-            result=_parse_structured_result(res.get("result")),
-            error_message=str(res.get("error") or ""),
-            finished_at=utc_now() if status in TERMINAL_STATUSES else None,
-        )
-        session.add(row)
-        await session.flush()
-        # Keep the latest MAX_EXECUTIONS_PER_CLIENT rows per client.
-        stale_ids = list(
-            await session.scalars(
-                select(ClientToolExecution.id)
-                .where(ClientToolExecution.client_id == client_id)
-                .order_by(ClientToolExecution.id.desc())
-                .offset(MAX_EXECUTIONS_PER_CLIENT)
-            )
-        )
-        if stale_ids:
-            await session.execute(sql_delete(ClientToolExecution).where(ClientToolExecution.id.in_(stale_ids)))
-        return _execution_view(row)
+    return await _merge_agent_status(state, client_id, exec_id, res, expected_offset=0)
 
 
 async def list_executions(
@@ -325,7 +321,7 @@ async def get_execution(
         row = await session.get(ClientToolExecution, execution_id)
         if row is None or row.client_id != client_id:
             raise NotFound("执行记录不存在")
-        if row.status != "running":
+        if row.status in TERMINAL_STATUSES:
             return _execution_view(row, log_offset=log_offset)
         current_bytes = len((row.output or "").encode("utf-8"))
 
@@ -355,7 +351,7 @@ async def cancel_execution(state: ToolState, client_id: str, execution_id: str) 
         row = await session.get(ClientToolExecution, execution_id)
         if row is None or row.client_id != client_id:
             raise NotFound("执行记录不存在")
-        if row.status != "running":
+        if row.status in TERMINAL_STATUSES:
             return _execution_view(row)
 
     try:
@@ -391,7 +387,7 @@ async def _merge_agent_status(
         row = await session.get(ClientToolExecution, execution_id)
         if row is None or row.client_id != client_id:
             raise NotFound("执行记录不存在")
-        if row.status != "running":
+        if row.status in TERMINAL_STATUSES:
             return _execution_view(row, log_offset=log_offset)
         if replace_output:
             if chunk:

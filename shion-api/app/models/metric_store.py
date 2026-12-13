@@ -28,6 +28,7 @@ class MetricSeries(EntityMixin, Base):
     tags: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), comment="稳定标签")
     label_id: Mapped[str | None] = mapped_column(SnowflakeID(), comment="最新展示标签")
     latest_value: Mapped[Decimal | None] = mapped_column(MetricDecimal(), comment="最新有效值")
+    alert_samples: Mapped[list | None] = mapped_column(JSON, comment="告警连续性评估短窗样本")
     sampled_at: Mapped[str | None] = mapped_column(UTCText(), comment="最后采样时间")
     status: Mapped[str] = mapped_column(String(24), default="pending", comment="采样状态")
     counter_epoch: Mapped[str | None] = mapped_column(String(128), comment="计数代次")
@@ -94,6 +95,7 @@ class MetricRollup(Base):
 
 class MetricIngestState(TimestampMixin, Base):
     __tablename__ = "metric_ingest_states"
+    label_window: Mapped[dict | None] = mapped_column(JSON, comment="展示标签预算窗口")
     client_id: Mapped[str] = mapped_column(SnowflakeID(), primary_key=True, autoincrement=False, comment="客户端")
     config_revision: Mapped[str] = mapped_column(SnowflakeID(), comment="目标配置修订")
     applied_revision: Mapped[str | None] = mapped_column(SnowflakeID(), comment="确认配置修订")

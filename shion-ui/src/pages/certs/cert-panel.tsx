@@ -376,7 +376,7 @@ export function CertPanel({
         badges={
           <>
             <Tag tint={meta.tint}>{meta.label}</Tag>
-            {cert.staging && (
+            {cert.version_staging && (
               <Tag tint="amber" icon={FlaskConical}>
                 测试环境
               </Tag>

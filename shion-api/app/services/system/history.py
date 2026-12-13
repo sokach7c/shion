@@ -26,6 +26,12 @@ class HistoryState:
 async def remove(policy: HistorySettings, session, model, conditions):
     ids = list(await session.scalars(select(model.id).where(*conditions).order_by(model.id).limit(policy.batch_size)))
     if ids:
+        if model is Task:
+            cancelled_logs = select(Task.log_id).where(Task.id.in_(ids), Task.error_code == "cancelled_by_admin")
+            for log in await session.scalars(
+                select(Log).where(Log.status == "interrupted", Log.id.in_(cancelled_logs))
+            ):
+                log.details = {**log.details, "cancelled_by_admin": True}
         await session.execute(delete(model).where(model.id.in_(ids)))
     return len(ids)
 
@@ -105,12 +111,18 @@ async def retire(state: HistoryState, policy: HistorySettings):
             Log,
             [
                 Log.created_at < audit,
-                Log.status.in_(["succeeded", "failed"]),
+                Log.status.in_(["succeeded", "failed"])
+                | ((Log.status == "interrupted") & Log.details["cancelled_by_admin"].as_boolean().is_(True)),
                 ~select(Task.id).where(Task.log_id == Log.id).exists(),
                 ~select(XrayPublication.id).where(XrayPublication.log_id == Log.id).exists(),
             ],
         )
     async with state.db.session(write=True, lock_key="default") as s:
+        cancelled = (
+            (Task.status == "interrupted")
+            & (Task.error_code == "cancelled_by_admin")
+            & ~select(Log.id).where(Log.id == Task.log_id, Log.status == "unknown").exists()
+        )
         counts["notifications"] = await remove(
             policy,
             s,
@@ -125,9 +137,15 @@ async def retire(state: HistoryState, policy: HistorySettings):
                     | ((AlertEvent.status == "recovered") & AlertEvent.recovery_processed.is_(False)),
                 )
                 .exists(),
-                (Notification.sent_at.is_not(None) | Notification.suppressed_reason.is_not(None)),
+                (
+                    Notification.sent_at.is_not(None)
+                    | Notification.suppressed_reason.is_not(None)
+                    | select(Task.id).where(Task.id == Notification.task_id, cancelled).exists()
+                ),
                 ~select(Task.id)
-                .where(Task.id == Notification.task_id, Task.status.in_(["pending", "running", "interrupted"]))
+                .where(
+                    Task.id == Notification.task_id, Task.status.in_(["pending", "running", "interrupted"]), ~cancelled
+                )
                 .exists(),
             ],
         )
@@ -138,8 +156,7 @@ async def retire(state: HistoryState, policy: HistorySettings):
             Task,
             [
                 Task.finished_at < events,
-                Task.status.in_(["succeeded", "failed"]),
-                Task.kind.not_in(["agent.master-url"]),
+                (Task.status.in_(["succeeded", "failed"]) & (Task.kind != "agent.master-url")) | cancelled,
                 ~select(Notification.id).where(Notification.task_id == Task.id).exists(),
                 ~select(child_tasks.c.id).where(child_tasks.c.parent_id == Task.id).exists(),
                 ~select(XrayPublication.id).where(XrayPublication.log_id == Task.log_id).exists(),

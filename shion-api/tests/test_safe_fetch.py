@@ -69,13 +69,63 @@ class SafeFetchTests(IsolatedAsyncioTestCase):
         self.assertTrue(stream.closed)
 
     async def test_redirects_are_rechecked_and_responses_closed(self):
-        redirect = httpx.Response(302, headers={"location": "http://127.0.0.1/private"})
+        redirect = httpx.Response(302, headers={"location": "https://127.0.0.1/private"})
         with patch.object(httpx.AsyncClient, "send", return_value=redirect) as send:
             with self.assertRaises(safe_fetch.FetchError) as error:
                 await safe_fetch.request_bytes("https://8.8.8.8/sub", limit=100)
         self.assertEqual(error.exception.code, "private_address_blocked")
         send.assert_awaited_once()
         self.assertTrue(redirect.is_closed)
+
+    async def test_https_downgrade_is_blocked_even_after_http_upgrade(self):
+        for start in ("https", "http"):
+            redirects = [httpx.Response(302, headers={"location": "http://8.8.4.4/plain"})]
+            if start == "http":
+                redirects.insert(0, httpx.Response(302, headers={"location": "https://8.8.8.8/secure"}))
+            with self.subTest(start=start), patch.object(httpx.AsyncClient, "send", side_effect=redirects) as send:
+                with self.assertRaises(safe_fetch.FetchError) as raised:
+                    await safe_fetch.request_bytes(f"{start}://8.8.8.8/start", limit=100, allow_private=True)
+                self.assertEqual(raised.exception.code, "redirect_downgrade")
+                self.assertEqual(send.await_count, len(redirects))
+
+    async def test_redirects_do_not_replay_cookies_on_shared_pinned_address(self):
+        requests = []
+
+        def reply(request):
+            requests.append(request)
+            if len(requests) == 3:
+                return httpx.Response(200, content=b"ok")
+            target = "/next" if len(requests) == 1 else "https://other.example/final"
+            return httpx.Response(302, headers={"location": target, "set-cookie": "secret=private; Path=/"})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+        with (
+            patch.object(safe_fetch, "checked_addresses", return_value=["8.8.8.8"]),
+            patch.object(httpx, "AsyncClient", return_value=client),
+        ):
+            await safe_fetch.request_bytes("https://first.example/start", limit=10, headers={"Authorization": "test"})
+        self.assertEqual([request.headers["host"] for request in requests], ["first.example"] * 2 + ["other.example"])
+        self.assertTrue(all("cookie" not in request.headers for request in requests))
+        self.assertNotIn("authorization", requests[-1].headers)
+
+    async def test_compressed_responses_are_rejected_before_reading(self):
+        for encoding in ("gzip", "br", "deflate", "zstd", "identity, gzip"):
+            for method in ("GET", "POST"):
+                stream = ChunkStream([b"must not be decoded"])
+                response = httpx.Response(200, headers={"content-encoding": encoding}, stream=stream)
+                with (
+                    self.subTest(encoding=encoding, method=method),
+                    patch.object(httpx.AsyncClient, "send", return_value=response) as send,
+                    self.assertRaises(safe_fetch.FetchError) as raised,
+                ):
+                    if method == "POST":
+                        await safe_fetch.post_json("https://8.8.8.8/", {}, limit=1)
+                    else:
+                        await safe_fetch.request_bytes("https://8.8.8.8/", limit=1, headers={"Accept-Encoding": "gzip"})
+                self.assertEqual(raised.exception.code, "unsupported_encoding")
+                self.assertEqual(send.call_args.args[0].headers["accept-encoding"], "identity")
+                self.assertFalse(stream.read)
+                self.assertTrue(stream.closed)
 
     async def test_sink_bounds_stream_and_declared_size_before_writing(self):
         for headers, chunks, expected, fails, read in (

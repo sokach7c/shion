@@ -1,7 +1,11 @@
 import type { Dto } from '@/apis/dto';
 import { requestClient } from '@/utils/request';
 
-/** GEO 数据库下载与同步设置（`/settings/geodata`）。 */
+/** 内置 GitHub 资源 CDN 加速设置（`/settings/cdn`）。 */
+export type CdnSettings = Dto<'CdnSettings'>;
+export type CdnSettingsView = Dto<'CdnSettingsView'>;
+
+/** GEO 数据库自动同步设置（`/settings/geodata`）；下载地址已内置。 */
 export type GeoSettings = Dto<'GeoSettings'>;
 
 export type GeoKind = 'geoip' | 'geosite' | 'geoip_city';
@@ -20,8 +24,8 @@ export type StorageUpdate = Omit<StorageSettings, 'access_key_configured' | 'sec
 };
 
 /**
- * 当前访问者在 City MMDB 中的位置（`/geodata/location`）；无法定位时 error 非空。
- * source=egress：请求来自主控所在网络（本机、内网或开发代理），按主控公网出口 IP 定位。
+ * 仪表盘全球流量起点位置（`/geodata/location`）：
+ * source=probe：按系统设置中的三网目标省份定位；source=default：未配置三网目标，默认上海。
  */
 export type ClientLocation = Dto<'GeoLocation'>;
 
@@ -73,6 +77,14 @@ export type AccessStatus = AccessDraft & {
   target_url: string;
   error: string;
 };
+
+export function getCdnSettingsApi(signal?: AbortSignal) {
+  return requestClient.get<CdnSettingsView>('/settings/cdn', undefined, { signal });
+}
+
+export function updateCdnSettingsApi(data: CdnSettings) {
+  return requestClient.put<CdnSettingsView>('/settings/cdn', data);
+}
 
 export function getGeoSettingsApi(signal?: AbortSignal) {
   return requestClient.get<GeoSettings>('/settings/geodata', undefined, { signal });
@@ -144,13 +156,13 @@ export async function saveXrayAuthorizationSettingsApi(data: XrayAuthorizationSe
   });
 }
 
-/** 主控本地备份（.tar.gz 压缩包）。 */
+/** 主控本地备份（.shionbak 加密归档）。 */
 export function listBackupsApi(signal?: AbortSignal) {
   return requestClient.get<Backup[]>('/backups', undefined, { signal });
 }
 
-export function createBackupApi() {
-  return requestClient.post<Backup>('/backups', undefined, { timeout: 360_000 });
+export function createBackupApi(data: Dto<'BackupPassword'>) {
+  return requestClient.post<Backup>('/backups', data, { timeout: 360_000 });
 }
 
 export function downloadBackupApi(id: string) {

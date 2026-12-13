@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -124,7 +125,7 @@ async def get_state(state: XrayState, cid):
             )
         )
 
-        required = requirements(target.config) if target else {}
+        required = requirements(target.config, target.editor) if target else {}
         geodata_ready = not required or _geodata_service.agent_ready(
             runtime, await _geodata_service.agent_configuration_in_session(session, cid), required
         )
@@ -146,9 +147,7 @@ async def get_state(state: XrayState, cid):
             "geodata_ready": geodata_ready,
             "diagnosis": diagnosis,
             "latest": latest.version if latest else 0,
-            "editor": editor_dto({key: value for key, value in latest.editor.items() if key != "forwards"})
-            if latest
-            else None,
+            "editor": editor_dto(latest.editor) if latest else None,
             "current_config": operations.redact(json.loads(latest.config)) if latest else None,
             "target_config": operations.redact(json.loads(target.config)) if target else None,
             "publication": record(publication) if publication else None,
@@ -184,20 +183,29 @@ async def observe(state: XrayState, cid, data):
     }
     clean["geodata_needed"] = needed_kinds(data.get("geodata_needed", []))
     clean["geodata"] = _geodata_service.agent_status(data.get("geodata"))
-    clean["core_version"] = str(data.get("core_version", ""))[:64]
-    clean["sync_status"] = (
-        data.get("sync_status")
-        if data.get("sync_status")
-        in {"unconfigured", "applying", "cached", "applied", "failed", "recovery_failed", "unknown"}
-        else "unknown"
-    )
+    version = data.get("core_version", "")
+    if (
+        not isinstance(version, str)
+        or len(version) > 64
+        or version
+        and not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+){1,3}(?:[-+][A-Za-z0-9._-]+)?", version)
+    ):
+        raise ValueError("Invalid core version")
+    clean["core_version"] = version
+    status = data.get("sync_status", "unknown")
     stage = data.get("publication_stage", "")
-    clean["publication_stage"] = (
-        stage
-        if isinstance(stage, str)
-        and stage in {"received", "waiting_resources", "applying", "applied", "cached", "failed", "unknown"}
-        else ""
-    )
+    stages = {
+        "unconfigured": {"", "retired"},
+        "applying": {"", "received", "waiting_resources", "applying"},
+        "applied": {"", "applied", "cached", "retired"},
+        "cached": {"", "applied", "cached", "retired"},
+        "failed": {"", "failed", "applied", "cached", "retired"},
+        "recovery_failed": {"", "failed", "applied", "cached", "retired"},
+        "unknown": {"", "unknown"},
+    }
+    if not isinstance(status, str) or not isinstance(stage, str) or stage not in stages.get(status, set()):
+        raise ValueError("Invalid publication stage")
+    clean["sync_status"], clean["publication_stage"] = status, stage
     received_hash = data.get("received_hash", "")
     clean["received_hash"] = (
         received_hash
@@ -220,7 +228,19 @@ async def observe(state: XrayState, cid, data):
         else {}
     )
     clean["offline_protection"] = data.get("offline_protection") is True
-    clean["authorization_until"] = data.get("authorization_until")
+    until = data.get("authorization_until")
+    if until is not None:
+        if not isinstance(until, str) or not re.fullmatch(
+            r"[0-9]{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", until
+        ):
+            raise ValueError("Invalid authorization timestamp")
+        try:
+            until = (
+                datetime.fromisoformat(until).astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            )
+        except OverflowError:
+            raise ValueError("Invalid authorization timestamp") from None
+    clean["authorization_until"] = until
     raw_error = data.get("last_error")
     error_code = (
         raw_error
@@ -313,10 +333,15 @@ async def _observed_publication(db, cid, clean, data):
         return None
     if clean["desired_revision"] != p.id or p.status == "superseded":
         return p, p.status, {**p.report, "runtime": clean}
+    if clean["publication_stage"] == "retired":
+        if int(clean["retired_revision"] or "0") < int(p.id):
+            raise ValueError("Invalid retirement watermark")
+        status = "superseded" if p.status in {"pending", "applying", "unknown"} else p.status
+        return p, status, {**p.report, "runtime": clean, "delivery_retired": True}
     v = await queries.version(db, cid, p.version)
     snapshot = clean["sync_status"]
-    if (
-        clean["publication_stage"] in {"received", "waiting_resources", "applying", "unknown"}
+    if snapshot == "unconfigured" or (
+        (snapshot in {"applying", "failed", "recovery_failed", "unknown"} or data.get("received_hash"))
         and clean["received_hash"] != v.digest
     ):
         raise ValueError("Invalid publication receipt")
@@ -330,7 +355,7 @@ async def _observed_publication(db, cid, clean, data):
         or p.status in {"applied", "cached"}
         or (p.status in {"failed", "recovery_failed"} and p.report.get("publication_stage") == "failed")
     )
-    if p.status == "cached" and snapshot == "applied":
+    if p.status in {"cached", "failed", "recovery_failed"} and snapshot == "applied":
         terminal = False
     report = p.report if terminal else preserved_report(p.report, clean)
     return p, p.status if terminal else snapshot, {**report, "runtime": clean}

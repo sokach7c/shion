@@ -13,15 +13,17 @@ from app.parsers.util import Json
 def parse_subscription(content: str, *, deduplicate: bool = True) -> Json:
     """返回 {nodes, errors, totalParsed, totalFailed}。"""
     candidate = content.strip()
-    json_result = _parse_client_json(candidate)
+    json_result = _parse_client_json(candidate, nodes_only=True)
     if json_result is None and (decoded := _decode_base64_text(candidate)):
-        json_result = _parse_client_json(decoded)
+        json_result = _parse_client_json(decoded, nodes_only=True)
     if json_result is not None:
         nodes, errors, _, failed = json_result
         result = normalize_parse_result(nodes, errors, deduplicate=deduplicate)
         result["totalFailed"] = failed + max(0, len(result["errors"]) - len(errors))
         return result
     text, errors = preprocess(content)
+    if isinstance(text, list):
+        return normalize_parse_result(text, errors, deduplicate=deduplicate)
     text = text.strip()
     if not text:
         return normalize_parse_result([], errors)

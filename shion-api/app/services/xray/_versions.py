@@ -17,9 +17,10 @@ from app.common.errors import Conflict, Invalid, NotFound
 from app.models import Client, InboundIdentity, Log, XrayPublication, XrayVersion
 from app.schemas.xray_dto import editor_dto
 from app.schemas.xray_editor import Editor
+from app.services.fleet.transport import LIMIT, pack
 from app.services.system.tasks import record
 from app.services.xray import queries
-from app.services.xray.config import generate, validate_user_inbound
+from app.services.xray.config import CONFIG_LIMIT, RESERVED_PREFIXES, generate, validate_user_inbound
 from app.services.xray.references import protect_publications, validate_drafts
 from app.services.xray.resources import requested, resolve, target_key
 
@@ -35,7 +36,10 @@ async def save(
     description,
     actor,
 ):
-    async with state.db.session(write=True, lock_key=("resources", "plans", f"client:{cid}")) as session:
+    async with (
+        _clients_service.operation_lock(state.clients, cid),
+        state.db.session(write=True, lock_key=("resources", "plans", f"client:{cid}")) as session,
+    ):
         return await save_in_session(
             state,
             session,
@@ -67,11 +71,37 @@ async def save_in_session(
         if not isinstance(editor, Editor):
             editor = Editor.model_validate(editor_dto(editor))
         editor = editor.model_dump(by_alias=True)
-    except ValidationError:
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False):
+            if "ip_filter" in error["loc"]:
+                message = error["msg"].removeprefix("Value error, ")
+                if error["type"] == "too_long":
+                    message = "来源名单最多 256 条"
+                raise Invalid(f"入站来源 IP 名单：{message}") from None
         raise Invalid("配置字段无效，请检查路由及资源选择") from None
-    if any(i["tag"].startswith("shion-auto-") for scope in ("inbounds", "outbounds") for i in editor[scope]):
+    await validate_drafts(session, {cid: editor})
+    candidate = await compile_candidate(state, session, cid, current, editor)
+    row = persist_candidate(session, cid, current, candidate, description, actor)
+    return {
+        "version": row.version,
+        "editor": editor_dto(editor),
+        "config": redact(candidate["config"]),
+    }
+
+
+def check_payload(text, digest):
+    if len(text.encode()) > CONFIG_LIMIT:
+        raise Invalid("配置超过 2 MiB")
+    body = {"revision": "9" * 19, "config_hash": digest, "config": text}
+    reply = {"request_id": "9" * 128, "status": 200, "data": {"publication": body}}
+    if len(pack({"type": "xray_sync_reply", "payload": reply})) + 25 > LIMIT:
+        raise Invalid("发布载荷超过加密通道限制，请精简配置")
+
+
+async def compile_candidate(state, session, cid, current, editor, sources=None):
+    if any(i["tag"].startswith(RESERVED_PREFIXES) for scope in ("inbounds", "outbounds") for i in editor[scope]):
         raise Invalid("自动生成配置仅可通过路由进行管理")
-    if any(r["name"].startswith("shion-auto-") for r in editor["rules"]):
+    if any(r["name"].startswith(RESERVED_PREFIXES) for r in editor["rules"]):
         raise Invalid("自动生成规则前缀不可用于手工规则")
     active_keys = {mode + ":" + target_key(ref) for mode, ref in requested(editor)}
     if current:
@@ -83,12 +113,11 @@ async def save_in_session(
                 if before != after:
                     raise Conflict("此出站由路由引用控制，请先解除资源引用")
 
-    await validate_drafts(session, {cid: editor})
-    resolved = await resolve(state.resources, session, cid, editor)
+    resolved = await resolve(state.resources, session, cid, editor, sources=sources)
     editor, config = generate(editor, resolved)
     from app.services.xray.warp import resolve_profiles
 
-    await resolve_profiles(session, cid, config)
+    await resolve_profiles(session, cid, config, editor)
 
     identities = {
         row.editor_id: row
@@ -98,6 +127,8 @@ async def save_in_session(
     for item in editor["inbounds"]:
         identity = identities.get(item["id"])
         if identity is None:
+            if sources is not None:
+                raise Conflict("入站身份缺失，请先重新保存并发布客户端配置")
             identity = InboundIdentity(client_id=cid, editor_id=item["id"])
             session.add(identity)
             await session.flush()
@@ -105,22 +136,39 @@ async def save_in_session(
             mapping["inbound"][item["tag"]] = identity.id
     config.setdefault("_shion", {})["metrics"] = mapping
     text = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    if len(text.encode()) > 2 * 1024**2:
-        raise Invalid("配置超过 2 MiB")
     digest = hashlib.sha256(text.encode()).hexdigest()
+    check_payload(text, digest)
+    return {"editor": editor, "config": config, "text": text, "digest": digest}
+
+
+def persist_candidate(session, cid, current, candidate, description, actor):
+    editor, digest = candidate["editor"], candidate["digest"]
     if current and current.editor == editor and current.digest == digest:
-        return {"version": current.version, "editor": editor_dto(editor), "config": redact(config)}
+        return current
     row = XrayVersion(
         client_id=cid,
-        version=base + 1,
+        version=current.version + 1 if current else 1,
         editor=editor,
-        config=text,
+        config=candidate["text"],
         digest=digest,
         actor=actor,
         description=description,
     )
     session.add(row)
-    return {"version": row.version, "editor": editor_dto(editor), "config": redact(config)}
+    return row
+
+
+async def validate_snapshot(state, session, cid, target):
+    from app.services.xray.warp import resolve_profiles
+
+    check_payload(target.config, target.digest)
+    config = json.loads(target.config)
+    await resolve_profiles(session, cid, config, target.editor)
+    for item in target.editor["inbounds"]:
+        validate_user_inbound(item)
+    resolved = await resolve(state.resources, session, cid, target.editor)
+    if resolved["hashes"] != config.get("_shion", {}).get("resource_hashes", {}):
+        raise Conflict("引用的入站、外部节点或用户已变化，请重新保存配置后发布")
 
 
 async def publish(state: XrayState, cid, number, expected, retry, log_id):
@@ -128,41 +176,49 @@ async def publish(state: XrayState, cid, number, expected, retry, log_id):
 
     async with (
         operations.lock(state, cid),
-        state.db.session(write=True, lock_key=("resources", f"client:{cid}")) as session,
+        state.db.session(write=True, lock_key=("resources", "plans", f"client:{cid}")) as session,
     ):
-        if await session.get(Client, cid) is None:
-            raise NotFound("客户端不存在")
-        if await operations.busy(session, cid):
-            raise Conflict("请等待 Agent 更新或 Xray 操作结束")
+        return await publish_in_session(state, session, cid, number, expected, retry, log_id)
 
-        target = await queries.version(session, cid, number)
 
-        await protect_publications(session, state.resources, cid, target.editor)
-        for item in target.editor["inbounds"]:
-            validate_user_inbound(item)
-        resolved = await resolve(state.resources, session, cid, target.editor)
-        if resolved["hashes"] != json.loads(target.config).get("_shion", {}).get("resource_hashes", {}):
-            raise Conflict("引用的入站、外部节点或用户已变化，请重新保存配置后发布")
-        previous = await queries.latest(session, XrayPublication, cid)
-        if expected != (previous.id if previous else "0"):
-            raise Conflict("发布目标已变化，请刷新后重试")
-        if previous and previous.version == number and not retry:
-            raise Conflict("该版本已发布；失败后请重试发布")
-        if previous and previous.status in {"pending", "applying", "unknown"}:
-            previous.status = "superseded"
-            old_log = await session.get(Log, previous.log_id) if previous.log_id else None
-            if old_log:
-                old_log.status = "unknown"
-        row = XrayPublication(
-            client_id=cid,
-            version=number,
-            status="pending",
-            log_id=log_id,
-            report={"runtime": previous.report.get("runtime", previous.report)} if previous else {},
-        )
-        session.add(row)
-        await session.flush()
-        return record(row)
+async def publish_in_session(state, session, cid, number, expected, retry, log_id):
+    """Caller holds the client operation lock and resource/client write locks."""
+    from app.services.xray import service as operations
+
+    client = await session.get(Client, cid)
+    if client is None:
+        raise NotFound("客户端不存在")
+    if not client.enabled:
+        raise Conflict("客户端已停用，无法发布配置")
+    if await operations.busy(session, cid):
+        raise Conflict("请等待 Agent 更新或 Xray 操作结束")
+
+    target = await queries.version(session, cid, number)
+    await protect_publications(session, state.resources, cid, target.editor)
+    await validate_snapshot(state, session, cid, target)
+    previous = await queries.latest(session, XrayPublication, cid)
+    if expected != (previous.id if previous else "0"):
+        raise Conflict("发布目标已变化，请刷新后重试")
+    if previous and previous.version == number and not retry:
+        raise Conflict("该版本已发布；失败后请重试发布")
+    from app.services.plans.authorization import check_payloads
+
+    await check_payloads(session, [cid], target=target)
+    if previous and previous.status in {"pending", "applying", "unknown"}:
+        previous.status = "superseded"
+        old_log = await session.get(Log, previous.log_id) if previous.log_id else None
+        if old_log:
+            old_log.status = "unknown"
+    row = XrayPublication(
+        client_id=cid,
+        version=number,
+        status="pending",
+        log_id=log_id,
+        report={"runtime": previous.report.get("runtime", previous.report)} if previous else {},
+    )
+    session.add(row)
+    await session.flush()
+    return record(row)
 
 
 async def history(state: XrayState, cid, offset):
@@ -187,7 +243,7 @@ async def get_detail(state: XrayState, cid, number):
         v = await queries.version(session, cid, number)
         return {
             "version": v.version,
-            "editor": editor_dto({key: value for key, value in v.editor.items() if key != "forwards"}),
+            "editor": editor_dto(v.editor),
             "config": redact(json.loads(v.config)),
         }
 

@@ -27,6 +27,7 @@ from app.models.base import utc_now
 from app.models.plans import ClientAuthorization, Plan, PlanUsage, UserPlan
 from app.models.storage_types import utc_timestamp
 from app.parsers.links import parse_node_link
+from app.parsers.util import UnsupportedTransport
 from app.services.clash.publishing import response_headers
 from app.services.fleet.clients import ClientState
 from app.services.plans.access import grants as access_grants
@@ -81,6 +82,10 @@ async def account(session: AsyncSession, uid, assignment_id=None):
     return user, assignment
 
 
+def _link_expiry(minutes: int) -> str | None:
+    return utc_timestamp(datetime.now(UTC) + timedelta(minutes=minutes)) if minutes > 0 else None
+
+
 async def ensure_link(runtime_state: SubscriptionResources, uid, rotate=False, *, assignment_id=None):
     config = await _subscription_settings.get(runtime_state.db)
     async with runtime_state.db.session(write=True, lock_key=("plans", f"user:{uid}")) as session:
@@ -92,7 +97,7 @@ async def ensure_link(runtime_state: SubscriptionResources, uid, rotate=False, *
             if rotate:
                 raise Conflict("尚未关联入站，无法刷新订阅地址")
             return
-        expires = utc_timestamp(datetime.now(UTC) + timedelta(minutes=config["link_minutes"]))
+        expires = _link_expiry(config["link_minutes"])
         if row is None:
             await short_links.issue(session, "personal", uid, expires)
         else:
@@ -108,7 +113,7 @@ async def renew_link(runtime_state: SubscriptionResources, uid, *, assignment_id
         row = await link_row(session, uid)
         if row is None:
             raise Conflict("订阅地址不存在，请刷新外链")
-        short_links.renew(row, utc_timestamp(datetime.now(UTC) + timedelta(minutes=config["link_minutes"])))
+        short_links.renew(row, _link_expiry(config["link_minutes"]))
 
 
 async def resolve(runtime_state: SubscriptionResources, token):
@@ -406,6 +411,7 @@ async def download_by_user(
     headers = response_headers("Shion", info, None, attachment=attachment, extension=extension)
     if attachment and target == "base64":
         headers["content-disposition"] = 'attachment; filename="shion-base64.txt"'
+    headers["content-length"] = str(len(content))
     return b"" if head else content, ctype, headers
 
 
@@ -435,14 +441,19 @@ async def download_info(session, uid, assignment):
 
 def generate_proxies(result):
     try:
-        proxies = [parse_node_link(n["link"]) for n in result["nodes"]]
+        proxies = []
         # Mihomo uses Vision for the UDP/443-capable mode; retain the suffix in raw URI/Base64 exports.
-        for proxy in proxies:
+        for node in result["nodes"]:
+            try:
+                proxy = parse_node_link(node["link"])
+            except UnsupportedTransport:
+                continue
             if proxy is None:
                 raise ValueError("Unsupported link")
             if proxy["type"] == "vless" and proxy.get("flow") == "xtls-rprx-vision-udp443":
                 proxy["flow"] = "xtls-rprx-vision"
-        return [proxy for proxy in proxies if proxy is not None]
+            proxies.append(proxy)
+        return proxies
     except (ValueError, TypeError, KeyError) as exc:
         logger.warning("个人订阅节点解析失败：异常={}", type(exc).__name__)
         raise Invalid(

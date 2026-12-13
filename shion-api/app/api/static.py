@@ -1,6 +1,7 @@
 """Serve the unified Console/Portal SPA and locate the standalone camouflage page."""
 
 import html
+import json
 import os
 import re
 from pathlib import Path
@@ -44,8 +45,23 @@ def _render_spa_html(index: Path, asset_prefix: str, *, base_meta: str | None = 
 
 
 def mount_portal(app):
-    index = frontend_index()
-    root = index.parent
+    root = frontend_index().parent / "portal"
+    index = root / "index.html"
+    manifest = root / "manifest.json"
+    allowed = set()
+    if manifest.is_file():
+        chunks = json.loads(manifest.read_text(encoding="utf-8"))
+        pending = ["index.html"]
+        visited = set()
+        while pending:
+            key = pending.pop()
+            if key in visited:
+                continue
+            visited.add(key)
+            chunk = chunks[key]
+            allowed.update([chunk["file"], *chunk.get("css", []), *chunk.get("assets", [])])
+            pending.extend(chunk.get("imports", []))
+            pending.extend(chunk.get("dynamicImports", []))
     portal_html: list[str] = []
 
     async def _require_portal_session(request: Request) -> bool:
@@ -109,13 +125,13 @@ def mount_portal(app):
             return PlainTextResponse("Not Found", status_code=404, headers=_PORTAL_HEADERS)
         rel = f"assets/{asset_path}"
         parts = rel.split("/")
-        if "\\" in asset_path or any(not part or part.startswith(".") for part in parts):
+        if rel not in allowed or "\\" in asset_path or any(not part or part.startswith(".") for part in parts):
             return PlainTextResponse("Not Found", status_code=404, headers=_PORTAL_HEADERS)
         candidate = (root / rel).resolve()
         if not candidate.is_relative_to(root) or not candidate.is_file():
             return PlainTextResponse("Not Found", status_code=404, headers=_PORTAL_HEADERS)
         request.scope["shion.static"] = True
-        cache = "public, max-age=31536000, immutable" if HASHED_ASSET.fullmatch(rel) else "no-cache"
+        cache = "private, max-age=31536000, immutable" if HASHED_ASSET.fullmatch(rel) else "no-cache"
         return FileResponse(
             candidate,
             headers={

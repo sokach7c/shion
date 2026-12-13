@@ -6,6 +6,24 @@ import { formatGiB } from '@/utils/format';
  * 入站引用服务器页的 Xray 入站（`${serverId}:${inboundId}`），服务端持久化。
  */
 export type IPFilter = { mode: 'allow' | 'deny' | 'off'; entries: string[] };
+
+export const disabledFilter: IPFilter = { mode: 'off', entries: [] };
+
+/** 提交前去掉编辑名单时留下的空行。 */
+export function cleanFilter(filter: IPFilter): IPFilter {
+  if (filter.mode === 'off') return disabledFilter;
+  return { ...filter, entries: filter.entries.map((entry) => entry.trim()).filter(Boolean) };
+}
+
+/** 与后端一致的来源 IP 校验；单条地址格式由后端按行报告。 */
+export function sourceIPError(limit: number, filter: IPFilter) {
+  if (!Number.isInteger(limit) || limit < 0 || limit > 1000000) return '历史 IP 上限需为 0–1000000 的整数。';
+  const { entries } = cleanFilter(filter);
+  if (entries.length > 256) return '来源名单最多 256 条。';
+  if (filter.mode === 'allow' && !entries.length) return '白名单至少需要一个地址。';
+  return null;
+}
+
 export type TrafficMode = 'oneway' | 'twoway';
 
 /** 套餐内单个入站的授权规则：额度、倍率与限速均按「每位用户 × 每个入站」独立计算。 */

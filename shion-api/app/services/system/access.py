@@ -31,7 +31,7 @@ FIELDS = (
 )
 
 
-def _host(url: str) -> str:
+def normalized_host(url: str) -> str:
     host = urlsplit(url).hostname
     return host.encode("idna").decode().lower() if host else ""
 
@@ -66,7 +66,7 @@ def _covers(tls, host: str) -> bool:
 
 def certificate_overlap(tls_map, public_url: str, subscription_url: str) -> bool:
     """订阅域名证书覆盖主控域名（或反之）时，握手证书会把两个域名关联起来。"""
-    master, sub = _host(public_url), _host(subscription_url)
+    master, sub = normalized_host(public_url), normalized_host(subscription_url)
     if not master or not sub or master == sub:
         return False
     master_tls, sub_tls = tls_map.get(master), tls_map.get(sub)
@@ -77,7 +77,7 @@ def isolation_warnings(value, tls_map) -> list[str]:
     """独立订阅域名仍可能与主控关联或明文传输的风险提示（基于已生效配置与当前证书）。"""
     sub_url = _effective_sub_url(value)
     public = value.get("public_url", "")
-    master, sub = _host(public), _host(sub_url)
+    master, sub = normalized_host(public), normalized_host(sub_url)
     if not master or not sub:
         return []
     warnings = []
@@ -141,17 +141,30 @@ class AccessState:
         self.db, self.listener, self.certificates = db, listener, certificates
 
 
-async def materials(certificates, value, *, pinned=False):
+async def materials(certificates, value, *, restoring=False, renewing=None):
     result = {}
     if value["https_enabled"]:
         for prefix in ("", "subscription_"):
             url = _effective_sub_url(value) if prefix else value["public_url"]
-            if not url:
+            if prefix and not url:
+                continue
+            cid = value[prefix + "certificate_id"]
+            if renewing is not None and cid != renewing:
                 continue
             key = prefix + "version_id"
-            vid, tls = await material(
-                certificates, value[prefix + "certificate_id"], url, value.get(key) if pinned else None
-            )
+            try:
+                vid, tls = await material(
+                    certificates,
+                    cid,
+                    url,
+                    value.get(key) if restoring else None,
+                    allow_expired=restoring and not prefix,
+                )
+            except Exception as error:
+                if not restoring or not prefix:
+                    raise
+                logger.warning("独立订阅证书不可用，已停用该 SNI 路由：证书={}，异常={}", cid, type(error).__name__)
+                continue
             value[key] = vid
             result[tls.hostname] = tls
     return result
@@ -161,7 +174,7 @@ async def restore(state: AccessState):
     value = await stored(state.db)
     state.listener.public_url = value.get("public_url", "")
     state.listener.subscription_url = _effective_sub_url(value)
-    state.listener.tls_map = await materials(state.certificates, value, pinned=True)
+    state.listener.tls_map = await materials(state.certificates, value, restoring=True)
     if state.listener.config.server.route_prefix and value.get("public_url") and not value.get("https_enabled"):
         logger.warning(
             "已启用主控路由后缀但未开启 HTTPS：后缀会以明文出现在请求路径中；若已由前置代理或 CDN 提供 HTTPS 可忽略"
@@ -173,6 +186,21 @@ async def restore(state: AccessState):
         await persist(state.db, value, "unknown")
 
 
+def validate_addresses(data):
+    scheme = "https" if data.https_enabled else "http"
+    if data.public_url and urlsplit(data.public_url).scheme != scheme:
+        raise Conflict("公共地址协议必须与 HTTPS 开关一致")
+    if data.https_enabled and not data.public_url:
+        raise Conflict("开启 HTTPS 前请填写公共地址")
+    if data.subscription_enabled:
+        if not data.subscription_url:
+            raise Conflict("开启独立订阅域名请填写订阅地址")
+        if urlsplit(data.subscription_url).scheme != scheme:
+            raise Conflict("订阅地址协议必须与 HTTPS 开关一致")
+        if data.public_url and normalized_host(data.subscription_url) == normalized_host(data.public_url):
+            raise Conflict("独立订阅地址不能与主控公共地址使用相同域名")
+
+
 async def prepare(state: AccessState, data, audit_id):
     listener = state.listener
     async with listener.lock:
@@ -181,18 +209,7 @@ async def prepare(state: AccessState, data, audit_id):
         previous = await stored(state.db)
         if previous.get("revision", "") != data.revision:
             raise Conflict("访问设置已变化，请刷新后重试")
-        scheme = "https" if data.https_enabled else "http"
-        if data.public_url and urlsplit(data.public_url).scheme != scheme:
-            raise Conflict("公共地址协议必须与 HTTPS 开关一致")
-        if data.https_enabled and not data.public_url:
-            raise Conflict("开启 HTTPS 前请填写公共地址")
-        if data.subscription_enabled:
-            if not data.subscription_url:
-                raise Conflict("开启独立订阅域名请填写订阅地址")
-            if urlsplit(data.subscription_url).scheme != scheme:
-                raise Conflict("订阅地址协议必须与 HTTPS 开关一致")
-            if data.public_url and _host(data.subscription_url) == _host(data.public_url):
-                raise Conflict("独立订阅地址不能与主控公共地址使用相同域名")
+        validate_addresses(data)
         desired = data.model_dump(exclude={"revision"})
         desired["version_id"] = None
         desired["subscription_version_id"] = None
@@ -224,6 +241,21 @@ async def launch(state: AccessState, intent, tls):
 async def apply(state: AccessState, intent, tls):
     listener = state.listener
     async with listener.lock:
+        try:
+            current = await stored(state.db)
+        except BaseException:
+            listener.switching = False
+            listener.changed.set()
+            raise
+        if (
+            current["status"] != "pending"
+            or current["operation_id"] != intent["operation_id"]
+            or current["revision"] != intent["revision"]
+        ):
+            if current["status"] != "pending":
+                listener.switching = False
+                listener.changed.set()
+            return current
         old_tls = listener.tls_map
         old_url = listener.public_url
         old_sub_url = listener.subscription_url
@@ -302,7 +334,9 @@ async def renew_certificate(state: AccessState, cid):
         )
         try:
             desired = {key: previous[key] for key in FIELDS}
-            tls = await materials(state.certificates, desired)
+            tls = listener.tls_map | await materials(state.certificates, desired, renewing=cid)
+            if certificate_overlap(tls, desired["public_url"], _effective_sub_url(desired)):
+                raise Conflict(CERTIFICATE_OVERLAP, code="subscription_certificate_overlap")
         except Exception as error:
             logger.opt(exception=error).error("主控续签证书校验失败：证书={}", cid)
             await persist(
@@ -313,7 +347,9 @@ async def renew_certificate(state: AccessState, cid):
                     "revision": new_id(),
                     "operation_id": new_id(),
                     "status": "failed",
-                    "error": "续签证书校验失败，保留原证书；请人工核对后重新应用",
+                    "error": str(error)
+                    if isinstance(error, Conflict)
+                    else "续签证书校验失败，保留原证书；请人工核对后重新应用",
                 },
                 "failed",
             )

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
 from app.parsers.singbox import UnsupportedProxy, to_outbound
@@ -105,16 +106,54 @@ class _Translator:
         groups = [g for g in self.clash.get("proxy-groups") or [] if is_record(g) and isinstance(g.get("name"), str)]
         # 默认（首个成员）为 REJECT 的分组只用于拦截，翻译为规则动作而非出站。
         self.reject_groups = {g["name"] for g in groups if (g.get("proxies") or [None])[0] == _REJECT}
-        available = {p["tag"] for p in proxies} | {g["name"] for g in groups} - self.reject_groups | {DIRECT}
+        tags = [DIRECT, _REJECT, *(proxy["tag"] for proxy in proxies), *(group["name"] for group in groups)]
+        if len(tags) != len(set(tags)):
+            raise ValueError("sing-box 出站 tag 重复或与保留策略冲突")
+        dependencies = {proxy["tag"]: [proxy["detour"]] if "detour" in proxy else [] for proxy in proxies}
+        group_names = {group["name"] for group in groups} - self.reject_groups
+        for group in groups:
+            if group["name"] in group_names:
+                dependencies[group["name"]] = [name for name in group.get("proxies") or [] if isinstance(name, str)]
+        available = {DIRECT}
+        resolved_members: dict[str, list[str]] = {}
+        try:
+            for name in TopologicalSorter(dependencies).static_order():
+                if name not in dependencies:
+                    continue
+                targets = dependencies[name]
+                if name in group_names:
+                    members = list(dict.fromkeys(target for target in targets if target in available))
+                    if members and members[0] == DIRECT and targets[0] != DIRECT:
+                        members = members[1:]
+                        if members:
+                            members.append(DIRECT)
+                    if not members:
+                        self.warn(f"分组「{name}」没有可用成员，未导出")
+                        continue
+                    resolved_members[name] = members
+                elif targets and targets[0] not in available:
+                    self.warn(f"节点「{name}」中转「{targets[0]}」不可用，未导出")
+                    continue
+                available.add(name)
+        except CycleError as error:
+            raise ValueError(f"sing-box 中转或分组循环：{' → '.join(reversed(error.args[1]))}") from error
+        proxies = [proxy for proxy in proxies if proxy["tag"] in available]
+        self.removed = (
+            group_names
+            | {
+                proxy["name"]
+                for proxy in self.clash.get("proxies") or []
+                if is_record(proxy) and isinstance(proxy.get("name"), str)
+            }
+        ) - available
         selectors: list[Json] = []
         for group in groups:
-            if group["name"] in self.reject_groups:
+            if group["name"] not in available:
                 continue
             for option in ("use", "filter", "include-all", "include-all-proxies"):
                 if group.get(option):
                     self.warn(f"分组「{group['name']}」的 {option} 选项未导出")
-            members = [m for m in group.get("proxies") or [] if isinstance(m, str) and m in available]
-            members = list(dict.fromkeys(members)) or [DIRECT]
+            members = resolved_members[group["name"]]
             if group.get("type") == "select":
                 selectors.append(
                     {
@@ -215,6 +254,8 @@ class _Translator:
             return {"action": "reject"}
         if target in available:
             return {"action": "route", "outbound": target}
+        if target in self.removed:
+            raise ValueError(f"规则目标「{target}」转换后不可用，无法保留原策略")
         self.warn(f"规则目标「{target}」不存在，相关规则未导出")
         return None
 
@@ -229,6 +270,8 @@ class _Translator:
             kind = parts[0].upper()
             if kind == "MATCH" and len(parts) >= 2:
                 action = self.action(parts[1], available)
+                if not action:
+                    raise ValueError("最终规则目标不可用，无法保留原策略")
                 if action and action["action"] == "route":
                     final = action["outbound"]
                 elif action:
@@ -254,7 +297,7 @@ class _Translator:
         return rules, final
 
 
-def to_singbox(clash: Json, *, mixed_port: int = 7897, allow_lan: bool = True) -> tuple[Json, list[str]]:
+def to_singbox(clash: Json, *, mixed_port: int = 7897, allow_lan: bool = False) -> tuple[Json, list[str]]:
     """返回 (sing-box 配置, 未导出内容的说明)。没有任何可用节点时抛出 ValueError。"""
     translator = _Translator(clash)
     groups, proxies, available = translator.outbounds()

@@ -68,15 +68,29 @@ def resolve_window(range_name, start=None, end=None, *, now_ms=None, storage=Non
         if span > MAX_RANGE_MS:
             raise Invalid("时间范围最多 7 天")
         step = choose_step(span)
-        if storage is not None:
-            age = now - start_ms
-            if storage_resolution(step) == 60000 and age > storage.minute_retention_minutes * 60000:
-                step = 300000
-            if storage_resolution(step) == 300000 and age > storage.five_minute_retention_minutes * 60000:
-                step = HOUR
-        return start_ms // step * step, end_ms, step, "custom"
-    span, step = RANGES[range_name]
-    return now // step * step - span + step, now, step, range_name
+        range_name = "custom"
+    else:
+        span, step = RANGES[range_name]
+        start_ms, end_ms = now - span, now
+    if storage is not None:
+        age = now - start_ms
+        if age > storage.minute_retention_minutes * 60000:
+            step = max(step, 300000)
+        if age > storage.five_minute_retention_minutes * 60000:
+            step = max(step, HOUR)
+        if age > storage.hour_retention_hours * HOUR:
+            step = DAY
+    if range_name != "custom":
+        return now // step * step - max(0, span - step), now, step, range_name
+    start_ms = start_ms // step * step
+    end_ms = aligned_end(end_ms, now, storage_resolution(step))
+    if end_ms <= start_ms:
+        raise Invalid("所选范围未覆盖完整的历史桶，请扩大时间范围")
+    return start_ms, end_ms, step, range_name
+
+
+def aligned_end(end, now, resolution):
+    return end if end >= now - 30000 else end // resolution * resolution
 
 
 def numeric(value):

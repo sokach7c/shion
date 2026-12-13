@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from app.parsers.mihomo import ech_opts_from_share_value
+from app.parsers.mihomo import ech_opts_from_share_value, normalize_certificate_fingerprint
 from app.parsers.util import (
     Json,
     ParseError,
@@ -39,6 +39,8 @@ def _split_authority(value: str) -> tuple[str, str, str]:
     if host_port.startswith("[") and "]" in host_port:
         end = host_port.index("]")
         rest = host_port[end + 1 :]
+        if rest and not rest.startswith(":"):
+            raise ParseError("无效的端口号")
         return user_info, host_port[1:end], rest[1:].rstrip("/") if rest.startswith(":") else ""
     if ":" not in host_port:
         return user_info, host_port, ""
@@ -68,20 +70,12 @@ def parse_hysteria2(uri: str) -> Json:
     if not password or not server:
         raise ParseError("Hysteria2 配置缺少必要字段")
     query_ports = (params.get("ports") or params.get("mport") or "").strip()
-    authority_ports = port_spec if port_spec and not port_spec.isdigit() else ""
-    ports = (
-        normalize_ports_spec(query_ports)
-        if query_ports
-        else normalize_ports_spec(authority_ports)
-        if authority_ports
-        else None
-    )
-    if port_spec and port_spec.isdigit():
-        port = int(port_spec)
-        if not 0 < port <= 65535:
-            raise ParseError("无效的端口号")
-    else:
-        port = pick_stable_port_from_ports(ports) if ports else 443
+    if authority.rstrip("/").endswith(":") or ((params.has("ports") or params.has("mport")) and not query_ports):
+        raise ParseError("端口跳跃范围为空")
+    port = pick_stable_port_from_ports(port_spec or "443")
+    ports = normalize_ports_spec(query_ports or (port_spec if not port_spec.isdigit() else ""))
+    if query_ports:
+        port = pick_stable_port_from_ports(ports)
     node: Json = {
         "name": safe_decode_form(fragment) or "Hysteria2 节点",
         "type": "hysteria2",
@@ -114,7 +108,12 @@ def parse_hysteria2(uri: str) -> Json:
         node["ech-opts"] = ech_opts_from_share_value(params.get("ech"))
     if alpn := [s.strip() for s in (params.get("alpn") or "").strip().split(",") if s.strip()]:
         node["alpn"] = alpn
-    if fingerprint := (params.get("fp") or params.get("fingerprint") or params.get("pinSHA256") or "").strip():
+    if params.has("pinSHA256"):
+        fingerprint = normalize_certificate_fingerprint(params.get("pinSHA256"))
+        if not fingerprint:
+            raise ParseError("pinSHA256 无效")
+        node["fingerprint"] = fingerprint
+    elif fingerprint := (params.get("fp") or params.get("fingerprint") or "").strip():
         node["fingerprint"] = fingerprint
     if up := params.get("up") or params.get("upmbps"):
         node["up"] = _bandwidth(up)

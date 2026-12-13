@@ -80,7 +80,7 @@ async def installation(state: ClientState, storage, server_id: str, origin: str)
         raise Conflict("服务器接入已停用，请先启用再生成安装命令")
     url = origin + SCRIPT_PATH
     token = clients_service.agent_token(state, row)
-    args = shlex.join(["-I", "--token", token])
+    args = shlex.join(["-I", f"--token={token}"])
     return {"command": f"curl -fsSL {shlex.quote(url)} | bash -s -- {args}", "script_url": url}
 
 

@@ -1,3 +1,4 @@
+import type { IPFilter } from '@/services/plans/model';
 import type {
   ALPNS,
   FINGERPRINTS,
@@ -71,6 +72,8 @@ export type Account = { key: string; user: string; pass: string };
 
 export type XrayInbound = {
   id: string;
+  routeGeneration?: number;
+  ipFilter?: IPFilter;
   tag: string;
   remark: string;
   enable: boolean;

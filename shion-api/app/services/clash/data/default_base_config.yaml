@@ -1,6 +1,6 @@
 # 基础配置
 mixed-port: 7897
-allow-lan: true
+allow-lan: false
 mode: rule
 log-level: info
 unified-delay: true

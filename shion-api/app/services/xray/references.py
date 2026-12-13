@@ -2,12 +2,12 @@
 
 from types import SimpleNamespace
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.errors import Conflict, Invalid, NotFound
 from app.core.database import Database
-from app.models import Client, InboundIdentity, XrayPublication, XrayVersion
+from app.models import Client, ExternalInbound, InboundIdentity, XrayPublication, XrayVersion
 from app.models.plans import UserInbound
 from app.services.plans.grants import inbound_plan_usages
 from app.services.xray import queries
@@ -66,12 +66,20 @@ async def current_drafts(db: AsyncSession):
     return await queries.latest_many(db, XrayVersion, client_ids)
 
 
-async def validate_drafts(db: AsyncSession, replacements):
-
-    previous = await current_drafts(db)
+async def validate_drafts(db: AsyncSession, replacements, *, previous=None, published=None):
+    external = {
+        ref["resourceId"] for editor in replacements.values() for ref in references(editor) if ref["kind"] == "external"
+    }
+    if external and external != set(
+        await db.scalars(select(ExternalInbound.id).where(ExternalInbound.id.in_(external)))
+    ):
+        raise Conflict("引用的外部节点不存在，请先解除引用")
+    if previous is None:
+        previous = await current_drafts(db)
     editors = {cid: version.editor for cid, version in previous.items()}
     editors.update(replacements)
-    published, _ = await published_versions(db)
+    if published is None:
+        published, _ = await published_versions(db)
     for cid, editor in replacements.items():
         before = previous[cid].editor if cid in previous else {}
         validate_local(editor)
@@ -128,6 +136,10 @@ async def validate_drafts(db: AsyncSession, replacements):
                 raise Conflict(f"客户端 {cid} 的 {resource_name(owner)} 引用的目标不存在，请先解除引用")
             if resource_enabled(scope, owner) and not resource_enabled(target_scope, item):
                 raise Conflict(f"客户端 {cid} 的 {resource_name(owner)} 仍在使用目标，请先停用依赖或解除引用")
+    validate_proxy_cycles({cid: [editor] for cid, editor in editors.items()}, replacements)
+
+
+def validate_proxy_cycles(editors, replacements):
     visiting, visited = set(), set()
 
     def visit(cid):
@@ -136,10 +148,11 @@ async def validate_drafts(db: AsyncSession, replacements):
         if cid in visited:
             return
         visiting.add(cid)
-        for _, ref in requested(editors[cid]):
-            target = ref.get("clientId")
-            if target in editors:
-                visit(target)
+        for editor in editors[cid]:
+            for mode, ref in requested(editor):
+                target = ref.get("clientId")
+                if mode == "proxy" and target in editors:
+                    visit(target)
         visiting.remove(cid)
         visited.add(cid)
 
@@ -147,16 +160,15 @@ async def validate_drafts(db: AsyncSession, replacements):
         visit(cid)
 
 
-async def published_versions(db: AsyncSession):
-    client_ids = list(await db.scalars(select(Client.id)))
-    applied = await queries.latest_many(db, XrayPublication, client_ids, statuses={"applied"})
-    pairs = {(p.client_id, p.version) for p in await queries.protected_publications(db)}
+async def published_versions(db: AsyncSession, *, targets=None, applied=None):
+    if applied is None:
+        applied = await queries.latest_many(db, XrayPublication, statuses={"applied"})
+    pairs = {
+        (p.client_id, p.version) for p in await queries.protected_publications(db, targets=targets, applied=applied)
+    }
     result = {}
-    if pairs:
-        for row in await db.scalars(
-            select(XrayVersion).where(tuple_(XrayVersion.client_id, XrayVersion.version).in_(pairs))
-        ):
-            result.setdefault(row.client_id, []).append(row)
+    for row in (await queries.versions_by_pair(db, pairs)).values():
+        result.setdefault(row.client_id, []).append(row)
     return result, applied
 
 
@@ -166,6 +178,9 @@ async def affected_publication_callers(db: AsyncSession, resources, cid, editor)
 
     source = (client, SimpleNamespace(editor=editor))
     versions, applied = await published_versions(db)
+    editors = {caller: [snapshot.editor for snapshot in snapshots] for caller, snapshots in versions.items()}
+    editors[cid] = [editor]
+    validate_proxy_cycles(editors, [cid])
     previous = applied.get(cid)
     original = await queries.version(db, cid, previous.version) if previous else None
     affected = set()
@@ -258,8 +273,6 @@ async def resource_usage(db: Database, cid, scope, resource_id):
             drafts = await current_drafts(session)
             published, _ = await published_versions(session)
             for caller in sorted(set(drafts) | set(published)):
-                if caller == cid:
-                    continue
                 versions = [("draft", drafts[caller])] if caller in drafts else []
                 versions.extend(("published", v) for v in published.get(caller, []))
                 for stage, version in versions:
@@ -275,3 +288,24 @@ async def resource_usage(db: Database, cid, scope, resource_id):
             "resources": usages,
             "plans": plans_used,
         }
+
+
+async def protected_versions(db):
+    """Both saved drafts and every publication that can still run/cache/execute."""
+    latest = await queries.latest_many(db, XrayVersion)
+    versions = {v.id: v for v in latest.values()}
+    published, _ = await published_versions(db)
+    for snapshots in published.values():
+        versions.update({version.id: version for version in snapshots})
+    return list(versions.values())
+
+
+async def protect_certificate_paths(db, removed):
+    if not removed:
+        return
+    for version in await protected_versions(db):
+        for item in version.editor.get("inbounds", []):
+            if item.get("security") == "tls" and any(
+                (version.client_id, item["tls"][key]) in removed for key in ("certFile", "keyFile")
+            ):
+                raise Conflict(f"客户端 {version.client_id} 的 Xray 入站仍引用证书部署路径，请先解除引用并发布")

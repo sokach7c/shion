@@ -9,7 +9,7 @@ from app.parsers.canonical import canonicalize_node
 from app.parsers.config_line import clean_none, parse_config_line_raw
 from app.parsers.mihomo import split_ws_path_early_data
 from app.parsers.peg import parse_loon, parse_qx, parse_surge
-from app.parsers.util import Json, ParseError, is_number, is_record, js_number, js_parse_int
+from app.parsers.util import MAX_FIELD_LENGTH, Json, ParseError, is_number, is_record, js_number, js_parse_int
 
 
 def _str(value: Any) -> str:
@@ -114,9 +114,10 @@ def _search(pattern: str, text: str, group: int = 2) -> str | None:
 
 
 def _loon_wireguard(line: str) -> Json | None:
-    name = _search(r"(^.*?)\s*?=\s*?wireguard\s*?,.+?\s*?=\s*?.+?", line, 1)
-    name = name.strip() if name else None
-    if not name:
+    name, _, body = line.partition("=")
+    kind, _, fields = body.partition(",")
+    name = name.strip()
+    if not name or kind.strip().lower() != "wireguard" or "=" not in fields:
         return None
     peers = _search(r",\s*?peers\s*?=\s*?\[\s*?\{\s*?(.+?)\s*?\}\s*?\]", line, 1)
     if not peers:
@@ -221,15 +222,8 @@ def _normalize_in_place(proxy: Json) -> None:
     if keystore := _str(proxy.get("keystore-private-key")):
         proxy["private-key"] = keystore
         proxy.pop("keystore-private-key", None)
-    if tls_fp := _str(proxy.get("tls-fingerprint")):
-        kind = _str(proxy.get("type")).lower()
-        if kind in ("vmess", "vless", "trojan", "anytls") and not _str(proxy.get("client-fingerprint")):
-            proxy["client-fingerprint"] = tls_fp
-        if kind == "hysteria2" and not _str(proxy.get("fingerprint")):
-            proxy["fingerprint"] = tls_fp
-        if kind == "ssh" and not _str(proxy.get("server-fingerprint")):
-            proxy["server-fingerprint"] = tls_fp
-        proxy.pop("tls-fingerprint", None)
+    if _str(proxy.get("tls-fingerprint")):
+        proxy["fingerprint"] = proxy.pop("tls-fingerprint")
     kind = _str(proxy.get("type")).lower()
     if (sni := _str(proxy.get("sni"))) and kind in ("vmess", "vless") and not _str(proxy.get("servername")):
         proxy["servername"] = sni
@@ -259,6 +253,8 @@ def _ensure_core(proxy: Json, kind: str) -> None:
 
 
 def parse_platform_proxy_line(line: str, sections: dict[str, list[str]] | None = None) -> Json | None:
+    if len(line) > MAX_FIELD_LENGTH:
+        raise ParseError("代理行过长")
     text = line.strip()
     if not text:
         return None
@@ -322,8 +318,15 @@ def looks_like_platform_config(content: str) -> bool:
     )
 
 
-def format_segment_error(segment: str, error: Exception, width: int = 50) -> str:
-    return f"解析失败: {segment[:width]}... - {error or '未知错误'}"
+def format_segment_error(segment: str, error: Exception, index: int) -> str:
+    match = re.match(
+        r"^(ssr?|vmess1?|vless|trojan|socks[45]?|https?|hy2?|hysteria2?|tuic|anytls|wg|wireguard|snell|ssh|tg)://",
+        segment,
+        re.I,
+    )
+    protocol = match[1] if match else "代理"
+    reason = "端口无效" if "端口" in str(error) else "协议或字段无效"
+    return f"第 {index} 行 {protocol} 解析失败：{reason}"
 
 
 def parse_platform_config(content: str) -> tuple[list[Json], list[str]]:
@@ -333,14 +336,14 @@ def parse_platform_config(content: str) -> tuple[list[Json], list[str]]:
     for name, lines in sections.items():
         if not re.fullmatch(r"proxy|server_local|server_remote", name.strip(), re.IGNORECASE):
             continue
-        for raw in lines:
+        for index, raw in enumerate(lines, 1):
             line = raw.strip()
             if not line or line.startswith(("#", ";")) or re.match(r"^[^=]+=\s*direct\s*$", line, re.IGNORECASE):
                 continue
             try:
                 node = parse_platform_proxy_line(line, sections)
             except ValueError as error:
-                errors.append(format_segment_error(line, error, 80))
+                errors.append(format_segment_error(line, error, index))
                 continue
             if node:
                 nodes.append(node)
@@ -348,5 +351,5 @@ def parse_platform_config(content: str) -> tuple[list[Json], list[str]]:
             try:
                 nodes.append(parse_config_line(line))
             except ValueError as error:
-                errors.append(format_segment_error(line, error, 80))
+                errors.append(format_segment_error(line, error, index))
     return nodes, errors

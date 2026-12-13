@@ -12,6 +12,7 @@ from app.parsers.util import (
     NeutralUrl,
     ParseError,
     SearchParams,
+    UnsupportedTransport,
     decode_base64,
     is_record,
     js_number_text,
@@ -139,6 +140,7 @@ def _shadowrocket(uri: str) -> Json:
     if not match:
         raise ParseError("无效的 Shadowrocket VMess 基础信息")
     cipher, uuid, server, port = match.groups()
+    server = server.removeprefix("[").removesuffix("]")
     params = SearchParams(raw[index + 1 :])
     obfs = (pick_query(params, "obfs") or "").lower()
     network = "ws" if obfs == "websocket" else pick_query(params, "network", "type", "net") or "tcp"
@@ -187,6 +189,7 @@ def _standard_parts(value: str) -> Json | None:
     if host_port.rfind(":") <= 0:
         return None
     server, port = host_port.rsplit(":", 1)
+    server = server.removeprefix("[").removesuffix("]")
     if not server or not (port.isdigit() and port.isascii()):
         return None
     return {
@@ -248,11 +251,8 @@ def _kitsunebi(uri: str) -> Json:
     uuid, host_port = base.split("@", 1)
     if host_port.find(":") <= 0:
         raise ParseError("无效的 Kitsunebi VMess 链接")
-    server, port = host_port.split(":", 1)
-    path = ""
-    if "/" in port:
-        index = port.index("/")
-        port, path = port[:index], port[index:]
+    url = NeutralUrl(uri)
+    server, port, path = url.hostname, url.port, url.pathname
     params = SearchParams(addition)
     config: Json = {
         "ps": remarks or f"{server}:{port}",
@@ -365,7 +365,7 @@ def _normalize_transport(raw_net: str) -> tuple[str, bool]:
     if normalized == "httpupgrade":
         return "ws", True
     if normalized not in ("tcp", "ws", "grpc", "h2", "http"):
-        raise ParseError(f"不支持的 VMess 传输层: net={raw_net or '(empty)'}（仅支持 tcp/ws/http/h2/grpc/httpupgrade）")
+        raise UnsupportedTransport("不支持的 VMess 传输层")
     return normalized, False
 
 
@@ -380,7 +380,10 @@ def build_node_from_config(config: Json) -> Json:
     alter_id = js_parse_int(_text(config.get("aid")) or "0") or 0
     cipher = _text(config.get("scy")) or _text(config.get("encryption")) or "auto"
     transport_raw, is_http_upgrade = _normalize_transport(pick_string(_text(config.get("net")) or "tcp") or "tcp")
-    tls = config.get("tls") == "tls"
+    raw_tls = config.get("tls")
+    tls = True if raw_tls == "tls" else False if raw_tls in (None, "", "none") else parse_boolish(raw_tls)
+    if tls is None:
+        raise ParseError("VMess TLS 字段无效")
     host_text = _text(config.get("host"))
     sni = _text(config.get("sni")) or (host_text.split(",")[0].strip() if host_text else "")
     fronting = bool(tls and sni and sni != server)
@@ -437,7 +440,7 @@ def build_node_from_config(config: Json) -> Json:
             headers["Edge"] = edge
         if ua:
             headers["User-Agent"] = ua
-        if ws_path != "/" or headers or early is not None:
+        if is_http_upgrade or ws_path != "/" or headers or early is not None:
             opts: Json = {"path": ws_path}
             if headers:
                 opts["headers"] = headers

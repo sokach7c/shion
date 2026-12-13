@@ -14,12 +14,13 @@ from app.models.base import utc_now
 from app.models.clash import ClashSubscription, ClashTemplate
 from app.models.storage_types import utc_timestamp
 from app.parsers.util import Json
-from app.services.clash.builder.validation import CACHE_TTL_SECONDS, require_unique_name, storage_id
+from app.services.clash.builder.validation import CACHE_TTL_SECONDS, ClashError, require_unique_name, storage_id
 from app.services.clash.sources.refresh import (
     empty_auto_update_state,
 )
 from app.services.clash.sources.userinfo import (
     normalize_response_info,
+    normalize_user_info,
 )
 from app.services.subscription import short_links
 
@@ -71,7 +72,7 @@ class ClashRepository:
             await session.refresh(row)
             return self._public(row)
 
-    async def update_template(self, template_id: str, fields: Json) -> Json | None:
+    async def update_template(self, template_id: str, fields: Json, expected_version: int) -> Json | None:
         template_id = storage_id(template_id)
         columns = {
             "name": fields.get("name"),
@@ -79,9 +80,12 @@ class ClashRepository:
             "config": fields["config"] if "config" in fields else None,
         }
         async with self.database.session(write=True, lock_key="clash") as session:
-            row = await session.scalar(select(ClashTemplate).where(ClashTemplate.id == template_id))
+            row = await session.scalar(select(ClashTemplate).where(ClashTemplate.id == template_id).with_for_update())
             if row is None:
                 return None
+            if row.version != expected_version:
+                raise ClashError("模板已被修改，请刷新后重试", 409)
+            row.version += 1
             if columns["name"] is not None:
                 await require_unique_name(session, ClashTemplate, columns["name"], template_id)
             for key, value in columns.items():
@@ -245,10 +249,19 @@ def _state_from_row(row: Json) -> Json:
 
 
 def decode_subscription_secrets(row: Json) -> Json:
+    config = row["config"]
+    if isinstance(config.get("sources"), list):
+        sources = [
+            {**source, "subscriptionUserInfo": normalize_user_info(source["subscriptionUserInfo"])}
+            if isinstance(source, dict) and "subscriptionUserInfo" in source
+            else source
+            for source in config["sources"]
+        ]
+        config = {**config, "sources": sources}
     return {
         "urls": row.get("urls", []),
         "nodes": row["nodes"],
-        "config": row["config"],
+        "config": config,
         "subscriptionInfo": normalize_response_info(row["subscription_info"]) or {},
     }
 

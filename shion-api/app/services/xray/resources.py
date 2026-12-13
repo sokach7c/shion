@@ -15,17 +15,26 @@ import hashlib
 import ipaddress
 import json
 import re
+from types import SimpleNamespace
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.services.xray.external_nodes as _nodes_service
 from app.common.errors import Conflict, Invalid, NotFound, ServiceError
 from app.core.vault import derive_key
-from app.models import Client, ExternalInbound, XrayPublication, XrayVersion
+from app.models import Client, ExternalInbound, XrayPublication
 from app.schemas.xray_dto import editor_dto
 from app.services.xray import queries
-from app.services.xray.config import USER_PROTOCOLS, listening_networks, outbound, target_key, validate_item
+from app.services.xray.config import (
+    CONFIG_LIMIT,
+    USER_PROTOCOLS,
+    config_size,
+    listening_networks,
+    outbound,
+    target_key,
+    validate_item,
+)
 from app.services.xray.policies import route_credential
 
 
@@ -39,12 +48,14 @@ def requested(editor):
     for item in editor.get("outbounds", []):
         if item["enabled"] and item.get("target"):
             yield "proxy", item["target"]
-    for item in editor["rules"]:
+    for item in editor.get("rules", []):
         if item["enabled"] and item.get("outboundTarget"):
             yield "proxy", item["outboundTarget"]
 
 
 def external_proxy(node):
+    if node.get("skip-cert-verify") or config_size(node) > 65536:
+        raise ValueError("unsupported external options")
     string_fields = {
         "type",
         "server",
@@ -120,7 +131,6 @@ def external_proxy(node):
         stream["security"] = "tls"
         stream["tlsSettings"] = {
             "serverName": node.get("servername") or node.get("sni") or node["server"],
-            "allowInsecure": bool(node.get("skip-cert-verify", False)),
             "fingerprint": node.get("client-fingerprint", "chrome"),
         }
         if node.get("alpn"):
@@ -134,7 +144,7 @@ def external_proxy(node):
         ):
             raise ValueError("invalid reality parameter")
         key = opts["public-key"]
-        if len(base64.b64decode(key + "=" * (-len(key) % 4), altchars=b"-_", validate=True)) != 32:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
             raise ValueError("invalid reality key")
         stream.pop("tlsSettings", None)
         stream["security"] = "reality"
@@ -167,9 +177,9 @@ def external_proxy(node):
         user.update(
             {"encryption": "none", "flow": node.get("flow", "")}
             if kind == "vless"
-            else {"security": node.get("cipher", "auto"), "alterId": node.get("alterId", 0)}
+            else {"security": node.get("cipher", "auto")}
         )
-        settings = {"vnext": [{**host, "users": [user]}]}
+        settings = {**host, **user}
     elif kind in {"trojan", "ss"} and node.get("password"):
         server = {**host, "password": node["password"]}
         if kind == "ss":
@@ -188,12 +198,11 @@ def external_proxy(node):
             ):
                 raise ValueError("invalid Shadowsocks key")
             server["method"] = method
-        settings = {"servers": [server]}
+        settings = server
     elif kind in {"http", "socks5"}:
-        server = dict(host)
+        settings = dict(host)
         if node.get("username"):
-            server["users"] = [{"user": node["username"], "pass": node.get("password", "")}]
-        settings = {"servers": [server]}
+            settings.update({"user": node["username"], "pass": node.get("password", "")})
     else:
         raise ValueError("unsupported external protocol")
     return {
@@ -254,8 +263,6 @@ class ResourceState:
 
 
 async def choices(state: ResourceState, cid, configurations):
-    from types import SimpleNamespace
-
     sources = {}
     async with state.db.session() as session:
         client_ids = {item.client_id for item in configurations}
@@ -284,7 +291,7 @@ async def target(state: ResourceState, session: AsyncSession, cid, ref, proxy, s
             except (ValueError, KeyError, TypeError):
                 raise Invalid("此外部节点不能无损转换为 Xray 出站") from None
         return result
-    if ref["clientId"] == cid:
+    if ref["clientId"] == cid and proxy:
         raise Invalid("请选择其他客户端的入站，避免本机路由循环")
     if source is None:
         client = await session.get(Client, ref["clientId"])
@@ -296,14 +303,16 @@ async def target(state: ResourceState, session: AsyncSession, cid, ref, proxy, s
         client, version = source
     item = next((i for i in version.editor["inbounds"] if i["id"] == ref["resourceId"] and i["enable"]), None)
     address = client.domain or client.runtime.ipv4 or (client.runtime.ipv6 if client.show_ipv6 else "")
-    if not item or not address:
+    if not item or not address and ref["clientId"] != cid:
         raise Invalid("目标入站不存在、停用或缺少可用地址")
     try:
         loopback = ipaddress.ip_address(item["listen"]).is_loopback
     except ValueError:
         loopback = item["listen"].lower() == "localhost"
-    if loopback:
+    if loopback and ref["clientId"] != cid:
         raise Invalid("目标入站仅监听回环地址，不能跨客户端访问")
+    if ref["clientId"] == cid:
+        address = item["listen"] if item["listen"] not in {"", "::", "0.0.0.0"} else "127.0.0.1"
     networks = sorted(listening_networks(item))
     result = {
         "address": address,
@@ -312,7 +321,7 @@ async def target(state: ResourceState, session: AsyncSession, cid, ref, proxy, s
         "networks": networks,
     }
     if proxy:
-        credential = route_credential(state.credential_key, item)
+        credential = route_credential(state.credential_key, client.id, item)
         try:
             result["proxy"] = inbound_proxy(item, address, credential)
         except (ValueError, KeyError, TypeError):
@@ -321,6 +330,9 @@ async def target(state: ResourceState, session: AsyncSession, cid, ref, proxy, s
 
 
 async def resolve(state: ResourceState, session, cid, editor, sources=None):
+    sources = dict(sources or {})
+    sources[cid] = (await session.get(Client, cid), SimpleNamespace(editor=editor))
+    remaining = CONFIG_LIMIT
     result = {
         "targets": {},
         "users": {},
@@ -330,8 +342,17 @@ async def resolve(state: ResourceState, session, cid, editor, sources=None):
         key = mode + ":" + target_key(ref)
         if key not in result["targets"]:
             value = await target(
-                state, session, cid, ref, mode == "proxy", source=(sources or {}).get(ref.get("clientId"))
+                state,
+                session,
+                cid,
+                ref,
+                mode == "proxy",
+                source=sources.get(ref.get("clientId")),
             )
+            if mode == "proxy":
+                remaining -= config_size(value["proxy"])
+                if remaining < 0:
+                    raise Invalid("配置超过 2 MiB")
             result["targets"][key] = value
             result["hashes"][key] = fingerprint({k: v for k, v in value.items() if k != "label"})
     ids = {uid for rule in editor["rules"] if rule["enabled"] for uid in rule.get("userIds", [])}
@@ -358,16 +379,7 @@ async def directory(state: ResourceState, cid, sources=None):
             and publication.status == "applied"
             and client.id not in (sources or {})
         }
-        versions = (
-            {
-                (version.client_id, version.version): version
-                for version in await s.scalars(
-                    select(XrayVersion).where(tuple_(XrayVersion.client_id, XrayVersion.version).in_(keys))
-                )
-            }
-            if keys
-            else {}
-        )
+        versions = await queries.versions_by_pair(s, keys)
         for client in clients:
             if sources and client.id in sources:
                 version = sources[client.id][1]
@@ -389,7 +401,9 @@ async def directory(state: ResourceState, cid, sources=None):
                 if item["protocol"] in USER_PROTOCOLS:
                     reason = ""
                     try:
-                        inbound_proxy(item, endpoint["address"], route_credential(state.credential_key, item))
+                        inbound_proxy(
+                            item, endpoint["address"], route_credential(state.credential_key, client.id, item)
+                        )
                     except (ValueError, KeyError, TypeError, ServiceError):
                         reason = "目标入站缺少可用的客户端连接参数"
                     result.append({**ref, **endpoint, "proxy_available": not reason, "proxy_reason": reason})

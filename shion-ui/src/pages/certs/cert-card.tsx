@@ -234,7 +234,7 @@ export function CertCard({
                 <p className="mt-0.5 truncate text-12 text-fg-3">
                   {cert.name !== primary ? `${cert.name} · ` : ''}
                   {source.label}
-                  {cert.staging && ' · 测试环境'}
+                  {cert.version_staging && ' · 测试环境'}
                 </p>
                 {names.length > 1 && (
                   <div className="mt-2 flex flex-wrap items-center gap-1">

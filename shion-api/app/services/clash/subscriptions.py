@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from app.models.storage_types import utc_timestamp
 from app.parsers.util import Json
+from app.services.clash.builder.subscription_config import build_proxy_providers, effective_test_options
 from app.services.clash.sources.refresh import (
     empty_auto_update_state,
     manual_refresh_failure,
@@ -27,9 +28,10 @@ if TYPE_CHECKING:
 from app.services.clash.builder.validation import (
     MAX_NODES_PER_SUBSCRIPTION,
     ClashError,
-    assert_filter_keeps_output,
     normalize_subscription_config,
     normalize_url_list,
+    read_cdn_config,
+    validate_delivery,
     validate_node_list,
 )
 from app.services.clash.editor_api import _fetch_source_nodes, fetch_source_userinfo
@@ -46,6 +48,7 @@ def format_subscription(row: Json, detail: bool = False) -> Json:
     sources = data["config"].get("sources")
     summary = {
         "id": row["id"],
+        "version": row["version"],
         "name": row["name"],
         "token": row["token"],
         "path": short_path(row["token"]),
@@ -53,6 +56,7 @@ def format_subscription(row: Json, detail: bool = False) -> Json:
         "sourceCount": len(sources) if isinstance(sources, list) else 0,
         "autoUpdateInterval": row["auto_update_interval"],
         "smartNodeMatchingEnabled": smart_matching_enabled(data["config"]),
+        "cdn": read_cdn_config(data["config"]).model_dump(),
         "subscriptionInfo": data["subscriptionInfo"],
         "cacheExpiresAt": row["cache_expires_at"],
         "lastAccessedAt": row["last_accessed_at"],
@@ -87,7 +91,7 @@ async def create_subscription(runtime_state: ClashState, body: Json) -> Json:
     config = normalize_subscription_config(body)
     if not urls and not nodes and not config.get("sources"):
         raise ClashError("至少需要一个订阅链接或节点")
-    assert_filter_keeps_output(nodes, config)
+    await asyncio.to_thread(validate_delivery, nodes, config, allow_draft=True)
     subscription_id = await runtime_state.repository.insert_subscription(
         {
             "name": name,
@@ -105,6 +109,8 @@ async def update_subscription(runtime_state: ClashState, subscription_id: str, b
     row = await runtime_state.repository.get_subscription(subscription_id)
     if row is None:
         raise ClashError("订阅不存在", 404)
+    if body.get("expectedVersion") != row["version"]:
+        raise ClashError("订阅已被修改，请刷新后重试", 409)
     current = decode_subscription_secrets(row)
     fields: Json = {}
     if "name" in body:
@@ -113,7 +119,7 @@ async def update_subscription(runtime_state: ClashState, subscription_id: str, b
         fields["urls"] = normalize_url_list(body["urls"])
     if "nodes" in body:
         fields["nodes"] = validate_node_list(body["nodes"])
-    if "config" in body or "smartNodeMatchingEnabled" in body:
+    if "config" in body or "smartNodeMatchingEnabled" in body or "cdn" in body:
         fields["config"] = normalize_subscription_config(body, current["config"])
     if "subscriptionInfo" in body:
         fields["subscriptionInfo"] = normalize_response_info(body["subscriptionInfo"]) or {}
@@ -123,7 +129,10 @@ async def update_subscription(runtime_state: ClashState, subscription_id: str, b
         config = fields.get("config", current["config"])
         if not urls and not nodes and not config.get("sources"):
             raise ClashError("至少需要一个订阅链接或节点")
-        assert_filter_keeps_output(nodes, config)
+        allow_draft = not current["nodes"] and not build_proxy_providers(
+            current["config"], *effective_test_options(current["config"])
+        )
+        await asyncio.to_thread(validate_delivery, nodes, config, allow_draft=allow_draft)
     state = None
     if "autoUpdateInterval" in body:
         interval = body["autoUpdateInterval"]

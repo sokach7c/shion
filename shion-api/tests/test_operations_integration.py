@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from sqlalchemy import select, text
 from support import SQLiteCase
+from test_xray_editor import inbound_payload
 
 from app.common.errors import Conflict, Invalid, NotFound, Unauthorized
 from app.lifecycle import build_resources
@@ -138,6 +139,9 @@ def warp_report():
     }
 
 
+PASSPHRASE = "Backup-Integration-42"
+
+
 class OperationsIntegrationTests(SQLiteCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -196,6 +200,13 @@ class OperationsIntegrationTests(SQLiteCase):
             self.assertNotIn("SecretToken", raw)
             self.assertTrue(raw.startswith("shion:v1:"))
         await certs.provider(self.certs, pid, cert_dto.Provider(name="renamed", type=cert_dto.DnsProvider.CLOUDFLARE))
+        await certs.provider(self.certs, pid, cert_dto.Provider(name="renamed", token="Rotated"))
+        async with self.db.session() as session:
+            provider = await session.get(CertificateDnsCredential, pid)
+            assert provider
+            self.assertEqual(provider.secret, {"token": "Rotated"})
+        with self.assertRaises(Invalid):
+            await certs.provider(self.certs, pid, cert_dto.Provider(name="renamed", secret_id="wrong"))
         cid = (
             await certs.acme(
                 self.certs,
@@ -225,6 +236,12 @@ class OperationsIntegrationTests(SQLiteCase):
                 privateKey=archive.read("privkey.pem").decode(),
             )
         mid = (await certs.manual(self.certs, data))["id"]
+        for chain in (data.fullchain + data.privateKey, data.privateKey + data.fullchain):
+            with self.assertRaises(Invalid):
+                issuer.parse_material(chain, data.privateKey)
+        normalized = issuer.parse_material("header\n" + data.fullchain, data.privateKey + data.fullchain)
+        self.assertEqual(normalized["fullchain"], data.fullchain + "\n")
+        self.assertEqual(normalized["private_key"], data.privateKey + "\n")
         await certs.flags(self.certs, mid, cert_dto.Flags(auto_deploy=True))
         with self.assertRaises(Invalid):
             await certs.flags(self.certs, mid, cert_dto.Flags(auto_renew=True))
@@ -265,6 +282,19 @@ class OperationsIntegrationTests(SQLiteCase):
             with self.assertRaises(TaskFailure):
                 await certs.run_issue(self.certs, {"certificate_id": cid})
         self.assertEqual(await certs.download(self.certs, cid, "fullchain"), before)
+        config = cert_dto.Acme(
+            name="ACME", domains=["example.com"], email="a@example.com", dns_provider_id=pid, staging=True
+        )
+        vid, _ = await issuer.material(self.certs, cid, "https://example.com")
+        await certs.acme(self.certs, config, cid)
+        self.assertTrue((await certs.list_items(self.certs))["certs"][0]["needs_reissue"])
+        await issuer.material(self.certs, cid, "https://example.com", vid)
+        with patch.object(issuer, "issue", AsyncMock(return_value=material)):
+            await certs.run_issue(self.certs, {"certificate_id": cid})
+        await certs.acme(self.certs, config.model_copy(update={"staging": False}), cid)
+        with self.assertRaises(Conflict):
+            await issuer.material(self.certs, cid, "https://example.com")
+        await issuer.material(self.certs, cid, "https://example.com", vid)
 
     async def prepare_deploy(self, cid):
         await certs.get_targets(
@@ -274,6 +304,29 @@ class OperationsIntegrationTests(SQLiteCase):
         )
         task = await certs.enqueue_deploy(self.certs, cid, None)
         return task, await self.job_payload(task)
+
+    async def test_certificate_deployment_is_protected_by_draft_and_runtime(self):
+        cid = await self.self_signed()
+        deployments = cert_dto.Deployments(
+            deployments=[cert_dto.Deployment(type="agent", client_id="1")], auto_deploy=False
+        )
+        await certs.get_targets(self.certs, cid, deployments)
+        cert_path, key_path = cert_dto.deployment_paths(cid)
+        payload = editor_payload()
+        item = inbound_payload(security="tls")
+        item["tls"].update(cert_file=cert_path, key_file=key_path)
+        payload["inbounds"] = [item]
+        await xray.save(self.resources.xray, "1", 0, payload, "tls", "test")
+        with self.assertRaises(Conflict):
+            await certs.remove(self.certs, cid)
+        await xray.publish(self.resources.xray, "1", 1, "0", False, None)
+        item["tls"].update(cert_file="/other.crt", key_file="/other.key")
+        await xray.save(self.resources.xray, "1", 1, payload, "new", "test")
+        deployments.deployments[0].cert_path = "/etc/shion-agent/certs/other.crt"
+        with self.assertRaises(Conflict):
+            await certs.get_targets(self.certs, cid, deployments)
+        with self.assertRaises(Conflict):
+            await certs.get_targets(self.certs, cid, cert_dto.Deployments(deployments=[], auto_deploy=False))
 
     async def test_certificate_direct_operations_and_receipt_reconciliation(self):
         cid = await self.self_signed()
@@ -330,17 +383,116 @@ class OperationsIntegrationTests(SQLiteCase):
         self.assertIsNotNone(loaded)
         self.assertEqual(intent["desired"]["version_id"], vid)
 
+    async def test_receipt_rotation_and_expiry_never_replay(self):
+        cid = await self.self_signed()
+        task, payload = await self.prepare_deploy(cid)
+        await self.finish_job(task)
+        eid = payload["execution_ids"][0]
+        async with self.db.session(write=True) as session:
+            first = await session.get(CertificateExecution, eid)
+            assert first
+            first.status = "unknown"
+            for _ in range(5):
+                session.add(
+                    CertificateExecution(
+                        version_id=first.version_id,
+                        target_id=first.target_id,
+                        client_id="1",
+                        snapshot={},
+                        status="unknown",
+                    )
+                )
+        with patch.object(certs, "reconcile", AsyncMock(side_effect=ConnectionError)) as probe:
+            await certs.reconcile_pending(self.certs)
+            await certs.reconcile_pending(self.certs)
+            execution_ids = {call.args[2] for call in probe.await_args_list}
+            self.assertEqual(len(execution_ids), 6)
+        for execution_id in execution_ids:
+            await certs.apply_result(self.certs, execution_id, {"status": "unknown", "error_code": "receipt_expired"})
+        with self.assertRaises(Conflict):
+            await certs.reconcile(self.certs, cid, eid)
+        with self.assertRaises(Conflict):
+            await certs.retry_command(self.certs, cid, eid, None)
+        self.assertEqual((await certs.history(self.certs, cid, 0))["items"][0]["error_code"], "receipt_expired")
+        await self.finish_job(await certs.enqueue_issue(self.certs, cid))
+        await certs.remove(self.certs, cid)
+
     async def make_site(self):
-        root = storage.root(self.db) / "repo"
+        root = storage.snapshot(self.db, "a" * 64)
         (root / "blog").mkdir(parents=True, exist_ok=True)
         (root / "blog" / "index.html").write_text("<h1>Shion</h1>")
         (root / "metadata.json").write_text(json.dumps({"sites": [{"id": "blog", "name": "site", "dir": "blog"}]}))
         await write_setting(
             self.db,
             repository.KEY,
-            FakeSiteRepoSetting(repo_url="https://github.com/example/sites", revision="a" * 64, site_count=1),
+            FakeSiteRepoSetting(revision="a" * 64, site_count=1),
         )
         return (await repository.listing(self.sites))[0]
+
+    async def test_cancelled_certificate_and_https_site_skip_unsent_executions(self):
+        cert_id = await self.self_signed()
+        deploy, payload = await self.prepare_deploy(cert_id)
+        await self.tasks.cancel(deploy)
+        site = await self.make_site()
+        task = await sites.enqueue(
+            self.sites,
+            "1",
+            site_dto.Operation(
+                action="deploy", site_id=site["id"], https=True, domain="example.com", certificate_id=cert_id
+            ),
+        )
+        operation = (await self.job_payload(task))["operation"]
+        await self.tasks.cancel(task)
+        async with self.db.session() as session:
+            for eid in (payload["execution_ids"][0], operation["access"]["execution_id"]):
+                execution = await session.get(CertificateExecution, eid)
+                assert execution
+                self.assertEqual((execution.status, execution.error_code), ("failed", "deployment_not_started"))
+            await sites.protect_client_removal(session, "1")
+
+    async def test_failed_deploy_does_not_change_binding_on_stop_or_allow_delete(self):
+        await self.make_site()
+        async with self.db.session(write=True) as session:
+            row = ClientFakeSite(
+                client_id="1", site_id="previous", status="confirmed", result={"applied_digest": "f" * 64}
+            )
+            session.add(row)
+            await session.flush()
+        task = await sites.enqueue(
+            self.sites, "1", site_dto.Operation(action="deploy", site_id="blog", expected_updated_at=row.updated_at)
+        )
+        await self.tasks.cancel(task)
+        for action in ("stop", "start"):
+            async with self.db.session() as session:
+                row = await sites.binding(session, "1")
+                assert row
+                self.assertIsNone(row.pending_site_id)
+                self.assertEqual(row.site_id, "previous")
+                with self.assertRaises(Conflict):
+                    await sites.protect_client_removal(session, "1")
+            task = await sites.enqueue(
+                self.sites,
+                "1",
+                site_dto.Operation.model_validate({"action": action, "expected_updated_at": row.updated_at}),
+            )
+            operation = (await self.job_payload(task))["operation"]
+            await self.finish_job(task)
+            enabled = action == "start"
+            reply = {
+                **operation,
+                "operation_id": operation["id"],
+                "status": "confirmed",
+                "running": enabled,
+                "enabled": enabled,
+            }
+            for wrong in ({"running": not enabled}, {"enabled": not enabled}, {"operation_id": "wrong"}):
+                with self.assertRaises(Conflict):
+                    await sites.accept(self.sites, "1", operation["id"], {**reply, **wrong})
+            await sites.accept(self.sites, "1", operation["id"], reply)
+        async with self.db.session() as session:
+            row = await sites.binding(session, "1")
+            assert row
+            self.assertEqual(row.site_id, "previous")
 
     async def test_site_deploy_signed_download_and_confirmation(self):
         site = await self.make_site()
@@ -360,6 +512,7 @@ class OperationsIntegrationTests(SQLiteCase):
             return {
                 "status": "confirmed",
                 "protocol": 99,
+                "operation_id": operation["id"],
                 "instance_id": operation["instance_id"],
                 "digest": operation["digest"],
                 "address": operation["address"],
@@ -386,6 +539,7 @@ class OperationsIntegrationTests(SQLiteCase):
         async def call(cid, method, path, operation, **kwargs):
             return {
                 "status": "confirmed",
+                "operation_id": operation["id"],
                 "instance_id": operation["instance_id"],
                 "digest": deployed_digest,
                 "address": operation["address"],
@@ -397,7 +551,7 @@ class OperationsIntegrationTests(SQLiteCase):
         self.call.side_effect = call
         await sites.run(self.sites, payload)
         await self.finish_job(task)
-        (storage.root(self.db) / "repo/metadata.json").write_text('{"sites": []}')
+        (storage.snapshot(self.db, "a" * 64) / "metadata.json").write_text('{"sites": []}')
         async with self.db.session() as session:
             row = await sites.binding(session, "1")
             assert row
@@ -456,6 +610,7 @@ class OperationsIntegrationTests(SQLiteCase):
                 }
             return {
                 "status": "confirmed",
+                "operation_id": operation["id"],
                 "instance_id": operation["instance_id"],
                 "digest": digest,
                 "address": operation["address"],
@@ -466,7 +621,7 @@ class OperationsIntegrationTests(SQLiteCase):
         self.call.side_effect = call
         await sites.run(self.sites, payload)
         await self.finish_job(task)
-        (storage.root(self.db) / "repo/metadata.json").write_text('{"sites": []}')
+        (storage.snapshot(self.db, "a" * 64) / "metadata.json").write_text('{"sites": []}')
         with patch.object(self.tasks, "launch") as launch, patch.object(storage, "build") as build:
             await websites.renew(self.certs, cert_id)
             build.assert_not_called()
@@ -588,7 +743,10 @@ class OperationsIntegrationTests(SQLiteCase):
         draft = await warp.build_draft(self.warp, "1", request.base, request.editor, request.outbound_template)
         self.assertIn("server_name", draft["editor"]["outbounds"][1]["tls"])
         self.assertNotIn("serverName", json.dumps(draft))
-        await xray.save(self.resources.xray, "1", 0, draft["editor"], "", "test")
+        saved = await xray.save(self.resources.xray, "1", 0, draft["editor"], "", "test")
+        for outbound in saved["config"]["outbounds"][1:]:
+            self.assertEqual(outbound["targetStrategy"], warp.STRATEGIES[outbound["tag"]])
+            self.assertNotIn("domainStrategy", outbound["settings"])
         with self.assertRaises(Conflict):
             await warp.enqueue(self.warp, "1", warp_dto.Operation(action="unregister"), None, None)
         async with self.db.session() as session:
@@ -596,6 +754,41 @@ class OperationsIntegrationTests(SQLiteCase):
                 await warp.protect_client_removal(session, "1")
             raw = await session.scalar(text("SELECT material FROM warp_profiles"))
             self.assertNotIn("secretKey", raw)
+
+    async def test_warp_unregister_blocks_concurrent_draft_and_historical_publication(self):
+        await warp.accept(self.warp, "1", warp_report())
+        editor = editor_payload()
+        request = warp_dto.Draft.model_validate(
+            {"base": 0, "editor": editor, "outbound_template": editor["outbounds"][0]}
+        )
+        draft = await warp.build_draft(self.warp, "1", 0, request.editor, request.outbound_template)
+        await xray.save(self.resources.xray, "1", 0, draft["editor"], "", "test")
+        await xray.save(self.resources.xray, "1", 1, editor, "", "test")
+        task = await warp.enqueue(self.warp, "1", warp_dto.Operation(action="unregister"), None, None)
+        with self.assertRaises(Conflict):
+            await xray.save(self.resources.xray, "1", 2, draft["editor"], "", "test")
+        self.call.return_value = {"status": "unregistered"}
+        await warp.run(self.warp, await self.job_payload(task))
+        await self.finish_job(task)
+        with self.assertRaises(Invalid):
+            await xray.publish(self.resources.xray, "1", 1, "0", False, None)
+
+    async def test_warp_rejects_malformed_material_without_leaking_keys(self):
+        for update in (
+            {"address": []},
+            {"peers": []},
+            {"peers": [{}]},
+            {"peers": [{"publicKey": "invalid", "endpoint": "bad"}]},
+            {"secretKey": None},
+        ):
+            report = warp_report()
+            report["outbounds"][0]["settings"].update(update)
+            with self.subTest(update=update), self.assertRaises(Conflict):
+                await warp.accept(self.warp, "1", report)
+        report = warp_report()
+        del report["outbounds"][0]["settings"]
+        with self.assertRaises(Conflict):
+            await warp.accept(self.warp, "1", report)
 
     async def test_warp_unknown_recovery_queries_receipt(self):
         task = await warp.enqueue(
@@ -722,6 +915,7 @@ class OperationsIntegrationTests(SQLiteCase):
         await self.finish_job(task)
         result = {
             "status": "confirmed",
+            "operation_id": operation["id"],
             "instance_id": operation["instance_id"],
             "digest": operation["digest"],
             "address": operation["address"],
@@ -752,7 +946,9 @@ class OperationsIntegrationTests(SQLiteCase):
 
         await self.make_site()
         source = (await repository.listing(self.sites))[0]
-        build = storage.build(self.db, site_dto.SiteEntry.model_validate({k: source[k] for k in ("id", "name", "dir")}))
+        build = storage.build(
+            self.db, site_dto.SiteEntry.model_validate({k: source[k] for k in ("id", "name", "dir")}), "a" * 64
+        )
         # Seed metric tables to confirm backups omit metric data while keeping live rows intact.
         async with self.db.session(write=True) as session:
             labels = MetricLabels(labels_hash="a" * 64, labels={"iface": "eth0"})
@@ -786,17 +982,22 @@ class OperationsIntegrationTests(SQLiteCase):
                     MetricMaintenanceState(job_key="rollup", cursor={}),
                 ]
             )
-        backup = await backups.create(self.resources.backups, None, None)
+        with patch.object(backups, "MAX_ENTRIES", 2), self.assertRaises(ValueError):
+            await asyncio.to_thread(backups._create, self.resources.backups, "123", PASSPHRASE, "a" * 64)
+        self.assertEqual(await backups.list_items(self.resources.backups), [])
+        backup = await backups.create(self.resources.backups, None, None, PASSPHRASE)
         path = backups.get_path(self.resources.backups, backup["id"])
-        self.assertTrue(path.name.endswith(".tar.gz"))
-        self.assertTrue(tarfile.is_tarfile(path))
+        self.assertTrue(path.name.endswith(".shionbak"))
+        self.assertFalse(tarfile.is_tarfile(path))
         self.assertEqual((await backups.list_items(self.resources.backups))[0]["id"], backup["id"])
         destination = self.root / "restored"
         with self.assertRaises(ValueError):
-            await asyncio.to_thread(backups.restore, path, destination, 0)
+            await asyncio.to_thread(backups.restore, path, destination, 0, PASSPHRASE)
         self.assertFalse(destination.exists())
-        await asyncio.to_thread(backups.restore, path, destination, 1)
-        self.assertEqual((destination / "data/fake-sites/repo/blog/index.html").read_text(), "<h1>Shion</h1>")
+        await asyncio.to_thread(backups.restore, path, destination, 1, PASSPHRASE)
+        self.assertEqual(
+            (destination / "data/fake-sites" / ("repo-" + "a" * 64) / "blog/index.html").read_text(), "<h1>Shion</h1>"
+        )
         self.assertEqual(
             (destination / f"data/fake-sites/builds/{build['digest']}.zip").read_bytes(),
             storage.build_path(self.db, build["digest"]).read_bytes(),
@@ -883,6 +1084,7 @@ class OperationsIntegrationTests(SQLiteCase):
         receipt = {
             "status": "confirmed",
             "protocol": 3,
+            "operation_id": operation["id"],
             "instance_id": operation["instance_id"],
             "digest": operation["digest"],
             "address": operation["address"],
@@ -916,6 +1118,7 @@ class OperationsIntegrationTests(SQLiteCase):
         self.call.return_value = {
             "status": "confirmed",
             "protocol": 3,
+            "operation_id": (await self.job_payload(remove_task))["operation"]["id"],
             "instance_id": operation["instance_id"],
             "removed": True,
         }
@@ -932,6 +1135,7 @@ class OperationsIntegrationTests(SQLiteCase):
             result = {
                 "status": "confirmed",
                 "protocol": 3,
+                "operation_id": operation["id"],
                 "instance_id": operation["instance_id"],
                 "digest": operation["digest"],
                 "address": operation["address"],
@@ -985,6 +1189,7 @@ class OperationsIntegrationTests(SQLiteCase):
         from app.schemas.config import DatabaseConfig
 
         config = DatabaseConfig(type="postgresql", password="not-in-argv")
+        self.resources.backups.config.database = config
         state = SimpleNamespace(
             db=SimpleNamespace(config=config, data_dir=self.db.data_dir),
             config=self.resources.backups.config,
@@ -1001,6 +1206,9 @@ class OperationsIntegrationTests(SQLiteCase):
             Path(command[command.index("--file") + 1]).write_bytes(b"PGDMPoffline-test")
 
         with patch.object(backups.subprocess, "run", side_effect=dump) as command:
-            result = await asyncio.to_thread(backups._create, cast(backups.BackupState, state), "123")
+            result = await asyncio.to_thread(backups._create, cast(backups.BackupState, state), "123", PASSPHRASE)
             command.assert_called_once()
-        self.assertTrue((state.root / f"{result['id']}.tar.gz").is_file())
+        output = self.root / "pg-output"
+        output.mkdir()
+        _, exported, _ = backups.extract_archive(state.root / f"{result['id']}.shionbak", output, PASSPHRASE)
+        self.assertNotIn("password", exported["database"])

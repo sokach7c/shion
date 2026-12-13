@@ -155,7 +155,7 @@ function AccessForm({ value, certs }: { value: AccessStatus; certs: Cert[] }) {
     onSuccess: (data) => client.setQueryData(queryKeys.access, data),
   });
   const choices = certs.filter(
-    (cert) => !cert.staging && cert.issued_at && cert.expires_at && Date.parse(cert.expires_at) > Date.now(),
+    (cert) => !cert.version_staging && cert.issued_at && cert.expires_at && Date.parse(cert.expires_at) > Date.now(),
   );
   const pending = value.status === 'pending' || mutation.isPending;
   const target = value.target_url || window.location.origin;

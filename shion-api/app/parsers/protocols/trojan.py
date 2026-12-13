@@ -7,6 +7,7 @@ from app.parsers.util import (
     Json,
     NeutralUrl,
     ParseError,
+    UnsupportedTransport,
     js_parse_int,
     safe_decode_form,
     safe_decode_uri_component,
@@ -31,7 +32,16 @@ def parse_trojan(uri: str) -> Json:
     if port is None or not 0 < port <= 65535:
         raise ParseError("无效的端口号")
     params = url.search_params
-    network = (params.get("type") or ("ws" if params.get("ws") in ("1", "true") else "tcp")).strip().lower()
+    network = (
+        (
+            params.get("type")
+            or params.get("network")
+            or params.get("net")
+            or ("ws" if params.get("ws") in ("1", "true") else "tcp")
+        )
+        .strip()
+        .lower()
+    )
     path = params.get("path") or params.get("wspath") or params.get("ws-path") or "/"
     host = params.get("host") or params.get("obfsParam") or params.get("obfs-host") or ""
     fp = (
@@ -83,6 +93,8 @@ def parse_trojan(uri: str) -> Json:
         if params.get("authority"):
             grpc["_grpcAuthority"] = params.get("authority")
         node["grpc-opts"] = grpc
-    else:
+    elif network == "tcp":
         node["network"] = "tcp"
+    else:
+        raise UnsupportedTransport("不支持的 Trojan 传输层")
     return node

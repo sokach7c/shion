@@ -11,17 +11,120 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 
 from app.common.errors import Conflict, NotFound
-from app.models import AlertEvent, AlertRule, AlertState, Client, Notification, Task
+from app.models import AlertEvent, AlertRule, AlertState, Client, Notification, Task, XrayPublication, XrayVersion
 from app.schemas.alerts import AlertTemplates, EventRecord, RuleInput, RuleRecord
 from app.services.fleet import clients
 from app.services.observability import alert_templates as templates
 from app.services.observability import alerts as service
 from app.services.observability import metrics as metric_service
 from app.services.observability import queries
+from app.services.observability import settings as monitoring_settings
 from app.services.system import notifications
 
 
 class AlertTests(MonitoringCase):
+    async def test_isolated_registration_and_bounded_titles(self):
+        async with self.db.session(write=True) as session:
+            client = await session.get(Client, "1")
+            assert client
+            client.name = "节" * 120
+        await self.rule(name="first")
+        await self.rule(name="警" * 100)
+        await self.sample("91", 0)
+        await self.evaluate()
+        original = notifications.notify
+
+        async def fail_once(*args, **kwargs):
+            if args[2].endswith("first"):
+                raise ValueError("test")
+            return await original(*args, **kwargs)
+
+        with patch.object(notifications, "notify", fail_once):
+            await service.notifications(self.alerts)
+        async with self.db.session() as session:
+            rows = list(await session.scalars(select(Notification).order_by(Notification.id)))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0].suppressed_reason, "registration_failed")
+            self.assertEqual(len(rows[1].title), 200)
+            self.assertTrue(all(await session.scalars(select(AlertEvent.trigger_processed))))
+
+    async def test_reverse_samples_between_scans_reset_both_timers(self):
+        await self.rule(duration=60, recovery=60)
+        for seconds, value in (
+            (0, "90"),
+            (50, "10"),
+            (60, "90"),
+            (120, "90"),
+            (130, "10"),
+            (165, "90"),
+            (190, "10"),
+            (250, "10"),
+        ):
+            await self.sample(value, seconds)
+            if seconds not in (50, 165):
+                await self.evaluate(seconds)
+            if seconds == 60:
+                self.assertEqual((await service.listing(self.alerts, events=True))["total"], 0)
+            if seconds == 190:
+                self.assertEqual((await service.listing(self.alerts, events=True))["items"][0]["status"], "firing")
+        self.assertEqual((await service.listing(self.alerts, events=True))["items"][0]["status"], "recovered")
+
+    async def test_alert_query_independent_of_console_and_failing_client(self):
+        await self.rule(client_ids=[])
+        await self.sample("95", 0)
+        original = queries.alert_points
+
+        async def points(db, cid, *args):
+            if cid == "2":
+                raise ValueError("offline")
+            return await original(db, cid, *args)
+
+        with patch.object(queries, "latest", side_effect=AssertionError), patch.object(queries, "alert_points", points):
+            await self.evaluate()
+        self.assertEqual((await service.listing(self.alerts, events=True))["total"], 1)
+
+    async def test_probe_change_closes_firing_without_recovery(self):
+        from app.schemas.metrics import ProbeSettings
+
+        saved = await monitoring_settings.update_probes(self.metrics, ProbeSettings(province="bj"))
+        self.revision = (await self.dispatch("sync"))["config_revision"]
+        await self.dispatch("applied", config_revision=self.revision, status="applied")
+        await self.rule(metric="probe.rtt")
+        tags = {"province": "bj", "operator": "ct", "engine": "tcp_connect", "target_revision": saved["revision"]}
+        await self.report([self.point("probe.rtt", "95", tags=tags)])
+        await self.evaluate()
+        await monitoring_settings.update_probes(self.metrics, ProbeSettings(province="bj"))
+        await self.evaluate(2)
+        row = (await service.listing(self.alerts, events=True))["items"][0]
+        self.assertEqual(row["status"], "closed")
+        self.assertTrue(row["close_reason"])
+        self.assertIsNone(row["recovery_value"])
+
+    async def test_applied_inbound_removal_closes_firing(self):
+        metric = "xray.inbound.uplink.rate"
+        await self.rule(metric=metric)
+        await self.report([self.point(metric, "95", tags={"object_id": "102"}, window_ms=3000)])
+        await self.evaluate()
+        async with self.db.session(write=True) as session:
+            session.add(
+                XrayVersion(
+                    id="105",
+                    client_id="1",
+                    version=2,
+                    editor={},
+                    config='{"_shion":{"metrics":{"inbound":{}}}}',
+                    digest="a" * 64,
+                    actor="test",
+                    description="",
+                )
+            )
+            session.add(XrayPublication(id="106", client_id="1", version=2, status="applied", report={}))
+        await self.evaluate(2)
+        row = (await service.listing(self.alerts, events=True))["items"][0]
+        self.assertEqual(row["status"], "closed")
+        self.assertTrue(row["close_reason"])
+        self.assertIsNone(row["recovery_value"])
+
     async def rule(self, **values):
         return await service.save(
             self.alerts,

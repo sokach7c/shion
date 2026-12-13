@@ -106,9 +106,21 @@ def interval_seconds(settings, name):
     )
 
 
-PROVINCES = json.loads((Path(__file__).resolve().parents[2] / "resources/network_provinces.json").read_text())[
+_PROVINCE_ENTRIES = json.loads((Path(__file__).resolve().parents[2] / "resources/network_provinces.json").read_text())[
     "provinces"
 ]
+PROVINCES = [{"code": item["code"], "name": item["name"]} for item in _PROVINCE_ENTRIES]
+PROVINCE_LOCATIONS = {
+    item["code"]: {
+        "province": item["code"],
+        "province_name": item["name"],
+        "country": "中国",
+        "city": item["city"],
+        "latitude": item["latitude"],
+        "longitude": item["longitude"],
+    }
+    for item in _PROVINCE_ENTRIES
+}
 CATALOG = tuple(METRICS)
 
 

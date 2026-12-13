@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from ipaddress import ip_address
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
+import idna
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 from app.common.urls import http_url
@@ -19,7 +21,19 @@ def normalize_public_origin(value: str, *, allow_empty: bool = False) -> str:
         raise ValueError("请填写有效的公共访问地址")
     if urlsplit(cleaned).path or "?" in cleaned or "#" in cleaned or "\\" in cleaned:
         raise ValueError("公共地址不能包含路径、查询参数或片段")
-    return cleaned
+    parsed = urlsplit(cleaned)
+    host = parsed.hostname or ""
+    try:
+        address = ip_address(host)
+    except ValueError:
+        try:
+            host = idna.encode(host, uts46=True).decode().rstrip(".")
+        except idna.IDNAError:
+            raise ValueError("公共地址域名无效") from None
+    else:
+        host = f"[{address}]" if address.version == 6 else str(address)
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{host}{port}"
 
 
 def _contact(value: str) -> str:
@@ -39,6 +53,7 @@ class SetupStatus(BaseModel):
 class SetupInitializeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    setup_token: str = Field(min_length=1, max_length=128, repr=False)
     public_url: str = Field(min_length=1, max_length=2048)
     username: str = Field(default="admin", min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     password: Password

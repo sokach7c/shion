@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.schemas.ids import ID, canonical_id
+from app.schemas.plans import IPFilter
 
 
 class Model(BaseModel):
@@ -77,6 +78,7 @@ class Sniffing(Model):
 
 class Inbound(Model):
     id: str = Field(min_length=1, max_length=120)
+    route_generation: int = Field(default=1, ge=1, le=2**31 - 1, serialization_alias="routeGeneration")
     tag: str = Field(pattern=r"^[\w.@-]+$", max_length=120)
     remark: str
     enable: bool
@@ -93,6 +95,13 @@ class Inbound(Model):
     tls: TLS
     reality: RealityServer
     sniffing: Sniffing
+    ip_filter: IPFilter = Field(default_factory=IPFilter, serialization_alias="ipFilter")
+
+    @model_validator(mode="after")
+    def supported_security(self):
+        if self.protocol in {"http", "mixed", "shadowsocks"} and self.security != "none":
+            raise ValueError("此入站协议不支持 TLS/REALITY")
+        return self
 
 
 class Mux(Model):

@@ -108,6 +108,7 @@ class TaskHandler:
     check: Callable[[Any, dict], Awaitable[None]] | None = None
     # 登记后关联业务记录，参数为 (session, task)。
     attach: Callable[[Any, Task], Awaitable[None]] | None = None
+    started: Callable[[Any, Task], Awaitable[None]] | None = None
     # 结束时补充默认文案并返回结果是否未知，参数为 (session, task, status, explicit_message)。
     settle: Callable[[Any, Task, str, bool], Awaitable[bool]] | None = None
     # 业务结果是否算作成功（默认处理器正常返回即成功），参数为 (payload, result)。
@@ -233,7 +234,7 @@ class TaskState:
         if source == "retry" and parent is None:
             raise Invalid("重试必须关联原任务")
         if await session.scalar(select(Task.id).where(Task.lock_key == lock, Task.status.in_(ACTIVE))):
-            raise Conflict("同一任务正在等待或执行")
+            raise Conflict("同一任务正在等待或执行", code="task_active")
         row = Task(
             kind=kind,
             source=source,
@@ -312,7 +313,9 @@ class TaskState:
                     row.status = "running"
                     row.started_at = utc_now()
                     kind, payload = row.kind, row.payload
-                handler = self.handlers.get(kind)
+                    handler = self.handlers.get(kind)
+                    if handler and handler.started:
+                        await handler.started(session, row)
                 if handler is None:
                     logger.error("后台任务处理器不存在：id={}，类型={}", task_id, kind)
                     await self.finish(
@@ -400,16 +403,14 @@ class TaskState:
             row.error_message = error_message or (
                 "执行中断，结果待确认" if status == "interrupted" else "执行失败，请按任务 ID 检查日志后重试"
             )
-        uncertain = status == "interrupted"
+        uncertain = status == "interrupted" and row.error_code != "cancelled_by_admin"
         handler = self.handlers.get(row.kind)
         if handler and handler.settle:
             uncertain |= await handler.settle(session, row, status, error_message is not None)
         if row.log_id:
             log = await session.get(Log, row.log_id)
             if log:
-                log.status = (
-                    "interrupted" if row.error_code == "cancelled_by_admin" else "unknown" if uncertain else status
-                )
+                log.status = "unknown" if uncertain else status
             else:
                 logger.error("任务关联审计记录缺失：task={}，log={}", row.id, row.log_id)
 

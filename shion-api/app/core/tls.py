@@ -7,6 +7,7 @@ import os
 import ssl
 import tempfile
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
 
 from cryptography import x509
@@ -18,9 +19,11 @@ class TLSMaterial:
     context: ssl.SSLContext
     fullchain: str
     hostname: str
+    expired: bool = False
+    ip_san: bool = False
 
 
-def load_tls(fullchain: str, private_key: str, hostname: str) -> TLSMaterial:
+def load_tls(fullchain: str, private_key: str, hostname: str, *, expired: bool = False) -> TLSMaterial:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     # A private temporary directory plus exclusive 0600 files; never persist decrypted keys.
@@ -31,7 +34,15 @@ def load_tls(fullchain: str, private_key: str, hostname: str) -> TLSMaterial:
             with os.fdopen(fd, "w") as stream:
                 stream.write(value)
         context.load_cert_chain(paths[0], paths[1])
-    return TLSMaterial(context, fullchain, hostname.encode("idna").decode().lower())
+    try:
+        address = ip_address(hostname)
+    except ValueError:
+        ip_san = False
+    else:
+        leaf = x509.load_pem_x509_certificate(fullchain.encode())
+        san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        ip_san = address in san.get_values_for_type(x509.IPAddress)
+    return TLSMaterial(context, fullchain, hostname.encode("idna").decode().lower(), expired, ip_san)
 
 
 def client_context(fullchain: str) -> ssl.SSLContext:
@@ -45,11 +56,15 @@ def client_context(fullchain: str) -> ssl.SSLContext:
 
 
 async def probe(host: str, port: int, tls: TLSMaterial | None = None):
+    context = client_context(tls.fullchain) if tls else None
+    if tls and tls.expired and context:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
     async with asyncio.timeout(4):
         reader, writer = await asyncio.open_connection(
             host,
             port,
-            ssl=client_context(tls.fullchain) if tls else None,
+            ssl=context,
             server_hostname=tls.hostname if tls else None,
         )
         try:

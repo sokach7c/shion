@@ -131,10 +131,18 @@ def extract_archive(archive_path, destination):
         raise Invalid("仓库 ZIP 文件无效") from None
 
 
-def build(db, site):
-    directory = local_path(root(db) / "repo", site.dir)
+def snapshot(db, revision: str):
+    if not re.fullmatch(r"[a-f0-9]{64}", revision):
+        raise Invalid("仓库版本无效")
+    return root(db) / f"repo-{revision}"
+
+
+def build(db, site, revision):
+    directory = local_path(snapshot(db, revision), site.dir)
     paths = sorted((p for p in directory.rglob("*") if p.is_file()), key=lambda p: p.relative_to(directory).as_posix())
     paths = [p for p in paths if p.relative_to(directory).as_posix() != site.cover]
+    if len(paths) > 10_000:
+        raise Invalid("单个网站部署包不能超过 10,000 个文件")
     if directory / "index.html" not in paths:
         raise Invalid("站点排除封面后必须保留 index.html")
     builds = root(db) / "builds"

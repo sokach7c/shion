@@ -33,6 +33,7 @@ SUPPRESSION_LABELS = {
     "channel_unconfigured": "Bark 设备密钥未配置",
     "event_closed": "规则或资源变更，告警已关闭",
     "trigger_suppressed": "触发通知已跳过，不单独发送恢复通知",
+    "registration_failed": "告警通知渲染或登记失败",
     "recovery_dispatched": "恢复通知已开始投递，不补发过期的触发通知",
 }
 
@@ -181,9 +182,11 @@ async def notify(
 ):
     title, body = message_text(title, 200), message_text(body, 10000)
     category = "test" if test else category
-    config = await settings(state)
-    reason = suppressed or suppression_reason(config, category)
     async with state.db.session(write=True) as session:
+        config = await settings_service.read_in_session(session, "notifications.config", NotificationConfig)
+        reason = suppressed or suppression_reason(config.model_dump(), category)
+        if test and reason:
+            raise Invalid("请先启用并配置 Bark")
         key = f"{event}:bark:global"
         row = await session.scalar(select(Notification).where(Notification.dedupe_key == key))
         if row is None:
@@ -246,11 +249,11 @@ async def send_bark(state: NotificationState, payload):
 
 
 async def send_test(state: NotificationState, actor, log):
-    config = await settings(state)
-    if not config["bark_enabled"] or not config["bark_key_configured"]:
-        raise Invalid("请先启用并配置 Bark")
     ids = await notify(state, new_uuid(), "Shion 测试通知", "通知渠道连接测试。", test=True)
-    return (await deliver(state, ids, actor=actor, log=log))[0]
+    deliveries = await deliver(state, ids, actor=actor, log=log)
+    if not deliveries:
+        raise Invalid("未创建 Bark 测试投递，请核对通知配置")
+    return deliveries[0]
 
 
 async def deliver(state: NotificationState, ids, actor=None, log=None):

@@ -39,7 +39,7 @@ async def source_ips(
     user_id: ID,
     database: DatabaseDep,
     xray: XrayStateDep,
-    key: str = Query(pattern=r"^[1-9][0-9]*:[A-Za-z0-9_.-]+$", max_length=200),
+    key: dto.InboundKey,
     after: str = Query(default="", max_length=45),
 ):
     return ok(await direct.source_bindings(database, xray, user_id, key, after=after))

@@ -40,7 +40,7 @@ function Legend() {
         <span aria-hidden className="relative h-px w-5 bg-fg-3">
           <span className="absolute top-1/2 right-0 h-0.5 w-2 -translate-y-1/2 rounded-full bg-accent" />
         </span>
-        飞线 · 访问位置到节点城市
+        飞线 · 起点到节点城市
       </span>
       <span className={row}>
         <span aria-hidden className="flex w-5 justify-center">
@@ -65,9 +65,9 @@ function Legend() {
 }
 
 /**
- * 仪表盘：KPI 条 → 点阵地球（访问位置到各节点城市的飞线、城市详情与今日时间轴）
+ * 仪表盘：KPI 条 → 点阵地球（三网目标起点到各节点城市的飞线、城市详情与今日时间轴）
  * → 全网流量与三网质量。告警在页头显示总数，并在地球与城市面板中标注到所在城市。
- * 数据复用各管理页的查询缓存；飞线起点由后端按请求 IP 查询 City MMDB。
+ * 数据复用各管理页的查询缓存；飞线起点按系统设置中的三网目标省份定位，未配置时默认上海。
  */
 export default function DashboardPage() {
   const live = useLiveClientsState();

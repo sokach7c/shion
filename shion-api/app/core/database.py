@@ -12,6 +12,7 @@ from loguru import logger
 from sqlalchemy import URL, Connection, Table, event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
+from app.common.errors import Unavailable
 from app.core.config import API_ROOT, ConfigError
 from app.core.database_errors import SchemaMismatchError, startup_error_reason
 from app.core.timezone import runtime_timezone
@@ -36,6 +37,10 @@ class Database:
         self.data_dir = (directory if directory.is_absolute() else API_ROOT / directory).resolve()
         self.sqlite_path: Path | None = None
         self._write_lock = asyncio.Lock()
+        self._owner: asyncio.Task | None = None
+        self._sessions = 0
+        self._drained = asyncio.Event()
+        self._drained.set()
         if config.type == "sqlite":
             path = Path(config.path).expanduser()
             self.sqlite_path = (path if path.is_absolute() else self.data_dir / path).resolve()
@@ -119,6 +124,34 @@ class Database:
             logger.opt(exception=True).error("数据库{}失败：原因={}", stage, reason)
             raise ConfigError(f"数据库{stage}失败，异常={type(error).__name__}，原因={reason}") from None
 
+    @property
+    def maintenance(self) -> bool:
+        return self._owner is not None
+
+    @asynccontextmanager
+    async def exclusive(self):
+        if self.maintenance:
+            raise Unavailable("数据库正在维护")
+        self._owner = asyncio.current_task()
+        try:
+            await self._drained.wait()
+            yield
+        finally:
+            self._owner = None
+
+    @asynccontextmanager
+    async def _admit(self):
+        if self.maintenance and self._owner is not asyncio.current_task():
+            raise Unavailable("数据库正在维护")
+        self._sessions += 1
+        self._drained.clear()
+        try:
+            yield
+        finally:
+            self._sessions -= 1
+            if not self._sessions:
+                self._drained.set()
+
     @asynccontextmanager
     async def session(
         self, *, write: bool = False, lock_key: str | tuple[str, ...] = "default"
@@ -130,6 +163,7 @@ class Database:
         keys = write_lock_keys(lock_key) if write else []
         sqlite = self.config.type == "sqlite"
         async with (
+            self._admit(),
             self.sqlite_writer() if sqlite and write else nullcontext(),
             self.engine.connect() as connection,
         ):
@@ -218,6 +252,7 @@ def verify_schema(connection: Connection) -> None:
         existing = set(inspector.get_table_names())
         missing_tables: list[str] = []
         missing_columns: list[str] = []
+        missing_indexes: list[str] = []
         for name, table in sorted(expected_tables().items()):
             if name not in existing:
                 missing_tables.append(name)
@@ -226,8 +261,20 @@ def verify_schema(connection: Connection) -> None:
             for column in table.columns:
                 if column.name not in columns:
                     missing_columns.append(f"{name}.{column.name}")
-        if missing_tables or missing_columns:
-            raise SchemaMismatchError(missing_tables, missing_columns)
+            required = {index.name for index in table.indexes if index.unique and index.name}
+            if not required:
+                continue
+            if connection.dialect.name == "sqlite":
+                indexes = set(
+                    connection.scalars(
+                        text('SELECT name FROM pragma_index_list(:name) WHERE "unique" = 1'), {"name": name}
+                    )
+                )
+            else:
+                indexes = {index["name"] for index in inspector.get_indexes(name) if index["unique"]}
+            missing_indexes.extend(sorted(required - indexes))
+        if missing_tables or missing_columns or missing_indexes:
+            raise SchemaMismatchError(missing_tables, missing_columns, tuple(missing_indexes))
     finally:
         if connection.in_transaction():
             connection.rollback()

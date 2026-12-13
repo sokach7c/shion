@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import yaml
+from alembic import command
 from psycopg.errors import InvalidPassword, LockNotAvailable
 from pydantic import ValidationError
 from sqlalchemy import inspect, select, text
@@ -80,6 +81,25 @@ class ConfigurationTests(TestCase):
 
 
 class SQLiteMigrationTests(SQLiteCase):
+    async def test_client_unique_index_survives_downgrade_and_upgrade(self):
+        def roundtrip(connection):
+            config = database.migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "base")
+            self.assertEqual(set(inspect(connection).get_table_names()), {"alembic_version"})
+            command.upgrade(config, "head")
+            ddl = connection.scalar(text("SELECT sql FROM sqlite_schema WHERE name='uq_clients_name_ci'"))
+            self.assertIn("UNIQUE INDEX", ddl)
+            self.assertIn("lower(name)", ddl)
+            database.verify_schema(connection)
+
+        async with self.db.engine.connect() as connection:
+            await connection.run_sync(roundtrip)
+        async with self.db.session(write=True) as session:
+            await session.execute(text("DROP INDEX uq_clients_name_ci"))
+        with self.assertRaisesRegex(ConfigError, "缺少唯一索引：uq_clients_name_ci"):
+            await self.db.initialize()
+
     async def test_real_migrations_are_idempotent_and_parents_private(self):
         await self.seed_setting()
         await self.db.initialize()
@@ -98,18 +118,18 @@ class SQLiteMigrationTests(SQLiteCase):
 
     async def test_initialize_rejects_schema_missing_table_or_column(self):
         async with self.db.session(write=True) as session:
-            await session.execute(text("ALTER TABLE shared_files DROP COLUMN description"))
+            await session.execute(text("ALTER TABLE schedules DROP COLUMN last_run_at"))
         with self.assertRaises(ConfigError) as missing_col:
             await self.db.initialize()
         self.assertIn("数据库结构与当前迁移基线不一致", str(missing_col.exception))
-        self.assertIn("shared_files.description", str(missing_col.exception))
+        self.assertIn("schedules.last_run_at", str(missing_col.exception))
 
         async with self.db.session(write=True) as session:
-            await session.execute(text("DROP TABLE shared_files"))
+            await session.execute(text("DROP TABLE schedules"))
         with self.assertRaises(ConfigError) as missing_table:
             await self.db.initialize()
         self.assertIn("数据库结构与当前迁移基线不一致", str(missing_table.exception))
-        self.assertIn("shared_files", str(missing_table.exception))
+        self.assertIn("schedules", str(missing_table.exception))
 
     async def test_absolute_sqlite_path_and_all_new_ancestors(self):
         other = Database(DatabaseConfig(path=str(self.root / "outside/a/b/absolute.db")), str(self.root / "other-data"))
@@ -414,12 +434,13 @@ class PostgreSQLTests(IsolatedAsyncioTestCase):
             patch.object(database, "AsyncSession", return_value=orm),
         ):
             db = Database(DatabaseConfig(type="postgresql"), "data")
-            async with db.session(write=True, lock_key=("client:2", "default", "client:2")) as session:
+            async with db.session(write=True, lock_key=("client:2", "portal", "default", "client:2")) as session:
                 self.assertIs(session, orm)
             calls = connection.execute.await_args_list
             self.assertEqual(str(calls[0].args[0]), "SET LOCAL lock_timeout = '5s'")
             self.assertEqual(
-                [call.args[1]["key"] for call in calls[1:]], sorted({database.WRITE_LOCK, advisory_key("client:2")})
+                [call.args[1]["key"] for call in calls[1:]],
+                sorted({database.WRITE_LOCK, advisory_key("portal"), advisory_key("client:2")}),
             )
             self.assertTrue(all(str(call.args[0]) == "SELECT pg_advisory_xact_lock(:key)" for call in calls[1:]))
             connection.commit.assert_awaited_once()

@@ -24,13 +24,15 @@ from support import SQLiteCase
 
 from app.common.errors import Conflict, Invalid, NotFound
 from app.models import Schedule, Task
-from app.schemas.fake_sites import DEFAULT_FAKE_SITE_REPO_URL, FakeSiteRepoSettings, SiteEntry, SiteManifest
+from app.schemas.fake_sites import BUILTIN_FAKE_SITE_REPO_REF, BUILTIN_FAKE_SITE_REPO_URL, SiteEntry, SiteManifest
+from app.schemas.system_settings import CdnSettings
 from app.services.fleet import fake_site_repo as repository
 from app.services.fleet import fake_site_storage as storage
+from app.services.system import cdn
 from app.services.system.tasks import TaskState
 
 SITE = {"id": "blog", "name": "极简博客", "dir": "blog"}
-URL = "https://github.com/example/sites"
+URL = BUILTIN_FAKE_SITE_REPO_URL
 
 
 def archive_bytes(*, sites=None, extra=None, prefix="sites-main/"):
@@ -58,7 +60,16 @@ class RepoFormatTests(TestCase):
         archive.write_bytes(data)
         return storage.extract_archive(archive, self.root / "content")
 
-    def test_archive_urls_and_settings(self):
+    def test_build_file_limit_after_excluding_cover(self):
+        db = SimpleNamespace(data_dir=self.root)
+        directory = storage.snapshot(db, "a" * 64) / "blog"
+        directory.mkdir(parents=True)
+        index = directory / "index.html"
+        index.write_text("page")
+        with patch.object(Path, "rglob", return_value=[index] * 10001), self.assertRaisesRegex(Invalid, "10,000"):
+            storage.build(db, SiteEntry.model_validate(SITE), "a" * 64)
+
+    def test_archive_urls(self):
         for url, ref, expected in (
             (URL + ".git/", "main", URL + "/archive/main.zip"),
             (URL, "release/v1", URL + "/archive/release%2Fv1.zip"),
@@ -73,18 +84,11 @@ class RepoFormatTests(TestCase):
             ("https://example.com/repo.zip?download=1", "unused", "https://example.com/repo.zip?download=1"),
         ):
             with self.subTest(url=url):
-                config = FakeSiteRepoSettings(repo_url=url, ref=ref)
-                self.assertEqual(repository.archive_url(config.repo_url, config.ref), expected)
-        self.assertEqual(FakeSiteRepoSettings().model_dump(), {"repo_url": DEFAULT_FAKE_SITE_REPO_URL, "ref": "main"})
-        for data in (
-            {"ref": "../main"},
-            {"ref": "/main"},
-            {"ref": "a b"},
-            {"repo_url": "http://example.com/repo"},
-            {"repo_url": "https://user:secret@example.com/repo"},
-        ):
-            with self.subTest(data=data), self.assertRaises(ValidationError):
-                FakeSiteRepoSettings.model_validate(data)
+                self.assertEqual(repository.archive_url(url, ref), expected)
+        self.assertEqual(
+            repository.BUILTIN_ARCHIVE_URL,
+            f"{BUILTIN_FAKE_SITE_REPO_URL}/archive/{BUILTIN_FAKE_SITE_REPO_REF}.zip",
+        )
 
     def test_metadata_strict_version_ids_and_lengths(self):
         self.assertEqual(SiteManifest.model_validate({"sites": [SITE]}).version, 1)
@@ -113,12 +117,12 @@ class RepoFormatTests(TestCase):
         self.assertEqual(media, "image/png")
         db = SimpleNamespace(data_dir=self.root)
         storage.root(db).mkdir()
-        os.replace(directory, storage.root(db) / "repo")
-        first = storage.build(db, catalog.sites[0])
-        html = storage.root(db) / "repo/blog/index.html"
+        os.replace(directory, storage.snapshot(db, "a" * 64))
+        first = storage.build(db, catalog.sites[0], "a" * 64)
+        html = storage.snapshot(db, "a" * 64) / "blog/index.html"
         os.utime(html, (123456789, 123456789))
         html.chmod(0o600)
-        self.assertEqual(first, storage.build(db, catalog.sites[0]))
+        self.assertEqual(first, storage.build(db, catalog.sites[0], "a" * 64))
         archive = storage.build_path(db, first["digest"])
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), first["digest"])
         self.assertEqual(archive.stat().st_size, first["size"])
@@ -129,7 +133,7 @@ class RepoFormatTests(TestCase):
                 self.assertEqual(stat.S_IMODE(info.external_attr >> 16), 0o644)
                 self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
         with self.assertRaises(Invalid):
-            storage.build(db, SiteEntry(**{**site, "cover": "index.html"}))
+            storage.build(db, SiteEntry(**{**site, "cover": "index.html"}), "a" * 64)
 
     def test_optional_cover_and_unwrapped_archive(self):
         directory, catalog = self.extract(archive_bytes(prefix=""))
@@ -217,11 +221,10 @@ class RepoSyncTests(SQLiteCase):
         self.addAsyncCleanup(self.tasks.close)
         self.state: Any = SimpleNamespace(db=self.db, tasks=self.tasks, repo_lock=asyncio.Lock())
         self.tasks.register("fake_sites.sync", partial(repository.run, self.state), settle=repository.settle)
-        await repository.update(self.state, FakeSiteRepoSettings(repo_url=URL))
 
-    async def sync(self, content):
+    async def sync(self, content, *, expected_url=None):
         async def fetch(url, *, sink, limit, timeout):
-            self.assertEqual(url, URL + "/archive/main.zip")
+            self.assertEqual(url, expected_url or repository.BUILTIN_ARCHIVE_URL)
             self.assertEqual(limit, 200 * 1024 * 1024)
             self.assertEqual(timeout, 180)
             sink.write(content)
@@ -261,22 +264,29 @@ class RepoSyncTests(SQLiteCase):
         self.assertEqual(await repository.listing(self.state), [])
         self.assertEqual((await repository.status(self.state))["last_error"], "")
 
-    async def test_busy_settings_rejected_and_clear_disables_catalog(self):
+    async def test_busy_sync_rejected_and_cdn_rewrites_archive_url(self):
         await self.sync(archive_bytes())
         task = await repository.enqueue(self.state, None, None)
         self.assertTrue((await repository.status(self.state))["syncing"])
         with self.assertRaises(Conflict):
             await repository.enqueue(self.state, None, None)
-        with self.assertRaises(Conflict):
-            await repository.update(self.state, FakeSiteRepoSettings())
         await self.tasks.finish(task, "interrupted", {})
         self.assertIn("中断", (await repository.status(self.state))["last_error"])
-        cleared = await repository.update(self.state, FakeSiteRepoSettings(repo_url=""))
-        self.assertFalse(cleared["configured"])
-        self.assertEqual(cleared["repo_url"], "")
-        self.assertEqual(await repository.listing(self.state), [])
-        with self.assertRaises(Conflict):
-            await repository.enqueue(self.state, None, None)
+
+        await cdn.update(self.db, CdnSettings(enabled=True, base_url="https://gh-proxy.org/"))
+        await self.sync(archive_bytes(), expected_url="https://gh-proxy.org/" + repository.BUILTIN_ARCHIVE_URL)
+        self.assertEqual((await repository.status(self.state))["last_error"], "")
+
+    async def test_recovery_keeps_only_committed_revision(self):
+        await self.sync(archive_bytes())
+        before = await repository.listing(self.state)
+        orphan = storage.snapshot(self.db, "0" * 64)
+        staging = storage.root(self.db) / ".staging-orphan"
+        orphan.mkdir()
+        staging.mkdir()
+        await repository.recover(self.state)
+        self.assertEqual(await repository.listing(self.state), before)
+        self.assertFalse(orphan.exists() or staging.exists())
 
     async def test_database_failure_restores_previous_directory(self):
         await self.sync(archive_bytes())
@@ -290,9 +300,9 @@ class RepoSyncTests(SQLiteCase):
             patch.object(repository, "write_in_session", AsyncMock(side_effect=RuntimeError("write failed"))),
         ):
             with self.assertRaisesRegex(RuntimeError, "write failed"):
-                await repository.run(self.state, {"repo_url": URL, "ref": "main"})
+                await repository.run(self.state, {})
         self.assertEqual(await repository.listing(self.state), before)
-        self.assertTrue((storage.root(self.db) / "repo/blog/index.html").is_file())
+        self.assertTrue((storage.snapshot(self.db, before[0]["revision"]) / "blog/index.html").is_file())
 
     async def test_cancel_waits_for_extraction_before_cleanup(self):
         started, release = threading.Event(), threading.Event()
@@ -310,7 +320,7 @@ class RepoSyncTests(SQLiteCase):
             patch.object(repository, "fetch", side_effect=fetch),
             patch.object(storage, "extract_archive", side_effect=extract),
         ):
-            task = asyncio.create_task(repository.run(self.state, {"repo_url": URL, "ref": "main"}))
+            task = asyncio.create_task(repository.run(self.state, {}))
             self.assertTrue(await asyncio.to_thread(started.wait, 5))
             task.cancel()
             await asyncio.sleep(0)

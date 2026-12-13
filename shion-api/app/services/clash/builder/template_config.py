@@ -26,6 +26,7 @@ from app.services.clash.builder.rules import (
     normalize_rule_model,
     normalize_rule_set_path,
     supports_no_resolve,
+    validate_rule_ids_and_targets,
 )
 
 REMOVED_TEMPLATE_FIELDS = (
@@ -272,6 +273,7 @@ def parse_custom_rules(value: Any) -> list[Json]:
         if no_resolve is not None:
             rule["noResolve"] = no_resolve and supports_no_resolve(rule_type)
         out.append(ensure_custom_rule_id(rule, index))
+    validate_rule_ids_and_targets(out, [])
     return out
 
 

@@ -14,7 +14,7 @@ from app.common.errors import Conflict
 from app.models import Certificate, CertificateExecution, CertificateTarget, CertificateVersion, ClientFakeSite
 from app.schemas.fake_sites import Operation
 from app.services.certificates._execution import apply_result
-from app.services.certificates.issuer import matches_hostname
+from app.services.certificates.issuer import matches_hostname, parse_material
 from app.services.xray import service as xray_service
 
 if TYPE_CHECKING:
@@ -28,7 +28,7 @@ async def prepare(session: AsyncSession, state, row, access):
     )
     if cert is None or version is None:
         raise Conflict("请选择已签发的有效证书")
-    material = version.material
+    material = parse_material(version.material["fullchain"], version.material["private_key"])
     leaf = x509.load_pem_x509_certificate(material["fullchain"].encode())
     if not leaf.not_valid_before_utc <= datetime.now(UTC) < leaf.not_valid_after_utc:
         raise Conflict("证书未生效或已过期")
@@ -78,7 +78,7 @@ async def prepare(session: AsyncSession, state, row, access):
         "fingerprint": version.fingerprint,
         "certificate_name": cert.name,
         "expires_at": version.expires_at,
-        "untrusted": cert.staging or cert.source == "self_signed",
+        "untrusted": version.staging or cert.source == "self_signed",
         "execution_id": execution.id,
     }
 
@@ -90,6 +90,8 @@ async def installation(state: CertificateState, access, *, reconcile=False):
         execution = await session.get(CertificateExecution, eid)
         if not execution or execution.version_id != access["version_id"]:
             raise Conflict("网站证书安装快照已变化")
+        if execution.error_code == "receipt_expired":
+            raise Conflict("证书回执已淘汰，请创建新部署", code="receipt_expired")
         cid = execution.client_id
         snapshot = execution.snapshot
         execution.status = "unknown"

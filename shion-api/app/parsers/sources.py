@@ -7,18 +7,24 @@ import re
 from typing import Any
 
 from app.parsers.canonical import canonicalize_node, normalize_parse_result
-from app.parsers.clash_yaml import _quote_short_id, _repair_inline_list, _repair_root_flow_list
+from app.parsers.clash_yaml import _repair_inline_list, _repair_root_flow_list
 from app.parsers.content import is_clash_yaml_content, parse_content
+from app.parsers.mihomo import is_reality_public_key, is_supported_node
 from app.parsers.preprocess import _try_decode_base64, preprocess
 from app.parsers.util import (
+    MAX_ENTRIES,
+    MAX_OUTPUT_BYTES,
     Json,
     ParseError,
     as_dict,
     decode_base64,
     is_int,
     is_record,
+    parse_boolish,
     parse_date_like_seconds,
     parse_port_number,
+    pick_stable_port_from_ports,
+    validate_tree,
 )
 from app.parsers.yaml_io import YamlParseError, load_subscription_yaml
 
@@ -29,7 +35,7 @@ def extract_ssd_userinfo(content: str) -> Json:
         return {}
     try:
         parsed = json.loads(decode_base64(text[6:]))
-    except (ParseError, ValueError):
+    except (ValueError, RecursionError):
         return {}
     if not is_record(parsed):
         return {}
@@ -39,12 +45,12 @@ def extract_ssd_userinfo(content: str) -> Json:
         raw_total = parsed.get("traffic_total")
         used = float(raw_used) if raw_used is not None else None
         total = float(raw_total) if raw_total is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         used = total = None
-    if used is not None and used >= 0:
+    if used is not None and 0 <= used < 2**33:
         info["upload"] = 0
         info["download"] = round(used * (1024**3))
-    if total is not None and total > 0:
+    if total is not None and 0 < total < 2**33:
         info["total"] = round(total * (1024**3))
     if isinstance(parsed.get("expiry"), str) and parsed["expiry"].strip():
         expire = parse_date_like_seconds(parsed["expiry"])
@@ -56,7 +62,7 @@ def extract_ssd_userinfo(content: str) -> Json:
 def _load_repaired_clash_yaml(text: str) -> Json | None:
     if not is_clash_yaml_content(text):
         return None
-    normalized = _quote_short_id(text.replace("\t", "  "))
+    normalized = text.replace("\t", "  ")
     try:
         document = load_subscription_yaml(normalized)
     except YamlParseError:
@@ -69,6 +75,10 @@ def _load_repaired_clash_yaml(text: str) -> Json | None:
         or isinstance(document.get("proxy-groups"), list)
         or isinstance(document.get("rules"), list)
     ):
+        try:
+            validate_tree(document)
+        except ValueError:
+            return None
         return document
     return None
 
@@ -77,7 +87,7 @@ def _parse_duration_seconds(value: Any, default: int = 300) -> int:
     if is_int(value) and value > 0:
         return value
     text = str(value or "").strip().lower()
-    if match := re.fullmatch(r"(\d+)\s*([smh]?)", text):
+    if match := re.fullmatch(r"([0-9]{1,9})\s*([smh]?)", text):
         num = int(match[1])
         unit = match[2] or "s"
         scale = {"s": 1, "m": 60, "h": 3600}[unit]
@@ -85,9 +95,43 @@ def _parse_duration_seconds(value: Any, default: int = 300) -> int:
     return default
 
 
+def _boolean(value: Any) -> bool:
+    parsed = parse_boolish(value)
+    if parsed is None:
+        raise ParseError("布尔字段无效")
+    return parsed
+
+
 def _singbox_outbound_to_clash(item: Json) -> Json | None:
+    validate_tree(item)
+    for field in ("tls", "transport", "multiplex"):
+        if field in item and not is_record(item[field]):
+            raise ParseError("出站配置必须是对象")
+    for section in (item, item.get("tls", {})):
+        for key in (
+            "enabled",
+            "insecure",
+            "disable_sni",
+            "tcp_fast_open",
+            "global_padding",
+            "authenticated_length",
+            "zero_rtt_handshake",
+        ):
+            if key in section:
+                section[key] = _boolean(section[key])
+    tls_options = item.get("tls", {})
+    for key in ("utls", "reality", "ech"):
+        if key in tls_options and not is_record(tls_options[key]):
+            raise ParseError("TLS 扩展必须是对象")
+        options = tls_options.get(key, {})
+        if "enabled" in options:
+            options["enabled"] = _boolean(options["enabled"])
+    if tls_options.get("reality", {}).get("enabled") and not tls_options.get("enabled"):
+        raise ParseError("Reality 需要 TLS")
+    if tls_options.get("certificate_public_key_sha256"):
+        raise ParseError("无法等价转换公钥固定")
     kind = str(item.get("type") or "").lower()
-    tag = str(item.get("tag") or "").strip()
+    tag = item["tag"].strip() if isinstance(item.get("tag"), str) else ""
     if not tag or kind in ("direct", "block", "dns", "selector", "urltest"):
         return None
 
@@ -96,6 +140,8 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
         addresses = item.get("address") or []
         if isinstance(addresses, str):
             addresses = [addresses]
+        if not isinstance(addresses, list) or not all(isinstance(address, str) for address in addresses):
+            return None
         for addr in addresses:
             text = str(addr).strip()
             if ":" in text and "ipv6" not in node:
@@ -155,16 +201,17 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
     server = item.get("server")
     port = parse_port_number(item.get("server_port"))
     ports_spec = None
-    if port is None and kind == "hysteria2" and isinstance(item.get("server_ports"), list) and item["server_ports"]:
+    if kind in ("hysteria", "hysteria2") and "server_ports" in item:
+        if not isinstance(item["server_ports"], list) or not item["server_ports"]:
+            return None
         converted_ports = []
         for entry in item["server_ports"]:
             parts = str(entry).split(":")
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                converted_ports.append(parts[0] if parts[0] == parts[1] else f"{parts[0]}-{parts[1]}")
-                if port is None:
-                    port = parse_port_number(parts[0])
-        if converted_ports:
-            ports_spec = ",".join(converted_ports)
+            if len(parts) != 2 or not all(parse_port_number(part) for part in parts):
+                return None
+            converted_ports.append(parts[0] if parts[0] == parts[1] else f"{parts[0]}-{parts[1]}")
+        ports_spec = ",".join(converted_ports)
+        port = pick_stable_port_from_ports(ports_spec)
     if not isinstance(server, str) or not server.strip() or port is None:
         return None
 
@@ -184,10 +231,12 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
     ):
         return None
     node = {"name": tag, "type": clash_type, "server": server, "port": port}
+    if ports_spec:
+        node["ports"] = ports_spec
     if item.get("detour"):
         node["dialer-proxy"] = item["detour"]
     if item.get("tcp_fast_open") is not None:
-        node["tfo"] = bool(item["tcp_fast_open"])
+        node["tfo"] = item["tcp_fast_open"]
     if item.get("network") == "tcp":
         node["udp"] = False
 
@@ -201,9 +250,9 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
             node["cipher"] = item.get("security") or "auto"
             node["alterId"] = item.get("alter_id", 0)
             if item.get("global_padding") is not None:
-                node["global-padding"] = bool(item["global_padding"])
+                node["global-padding"] = item["global_padding"]
             if item.get("authenticated_length") is not None:
-                node["authenticated-length"] = bool(item["authenticated_length"])
+                node["authenticated-length"] = item["authenticated_length"]
     elif clash_type == "ss":
         node["cipher"] = item.get("method") or "aes-256-gcm"
         node["password"] = item.get("password") or ""
@@ -213,7 +262,7 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
             if opts := parse_ss_plugin_opts(plugin, item.get("plugin_opts")):
                 node["plugin-opts"] = opts
         if isinstance(uot := item.get("udp_over_tcp"), dict):
-            node["udp-over-tcp"] = bool(uot.get("enabled"))
+            node["udp-over-tcp"] = _boolean(uot.get("enabled", False))
             if is_int(uot.get("version")):
                 node["udp-over-tcp-version"] = uot["version"]
         elif isinstance(uot, bool):
@@ -231,8 +280,6 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
                     node[new] = _parse_duration_seconds(item[old])
     elif clash_type == "hysteria2":
         node["password"] = item.get("password") or ""
-        if ports_spec:
-            node["ports"] = ports_spec
         if item.get("hop_interval") is not None:
             node["hop-interval"] = _parse_duration_seconds(item["hop_interval"])
         if is_int(item.get("up_mbps")):
@@ -244,6 +291,10 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
             if obfs.get("password"):
                 node["obfs-password"] = obfs["password"]
     elif clash_type == "hysteria":
+        if (item.get("auth_str") and item.get("auth")) or any(
+            key in item and not isinstance(item[key], str) for key in ("auth", "auth_str")
+        ):
+            return None
         if item.get("auth_str"):
             node["auth-str"] = item["auth_str"]
         elif item.get("auth"):
@@ -287,7 +338,7 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
                 tls_cfg["server_name"]
             )
         if tls_cfg.get("insecure") is not None:
-            node["skip-cert-verify"] = bool(tls_cfg["insecure"])
+            node["skip-cert-verify"] = tls_cfg["insecure"]
         if tls_cfg.get("alpn"):
             node["alpn"] = tls_cfg["alpn"] if isinstance(tls_cfg["alpn"], list) else [tls_cfg["alpn"]]
         if tls_cfg.get("disable_sni"):
@@ -296,7 +347,9 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
             node["tls13"] = True
         if isinstance(utls := tls_cfg.get("utls"), dict) and utls.get("enabled") and utls.get("fingerprint"):
             node["client-fingerprint"] = utls["fingerprint"]
-        if isinstance(reality := tls_cfg.get("reality"), dict) and reality.get("enabled") and reality.get("public_key"):
+        if isinstance(reality := tls_cfg.get("reality"), dict) and reality.get("enabled"):
+            if clash_type != "vless" or not is_reality_public_key(reality.get("public_key")):
+                return None
             node["reality-opts"] = {
                 "public-key": reality["public_key"],
                 **({"short-id": reality["short_id"]} if reality.get("short_id") else {}),
@@ -314,6 +367,8 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
 
     if isinstance(tr := item.get("transport"), dict) and tr.get("type"):
         tr_type = str(tr["type"]).lower()
+        if tr_type not in ("ws", "httpupgrade", "grpc", "http") or ("headers" in tr and not is_record(tr["headers"])):
+            return None
         if tr_type in ("ws", "httpupgrade"):
             node["network"] = "ws"
             ws_opts: Json = {"path": tr.get("path") or "/"}
@@ -351,7 +406,7 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
                     http_opts["headers"] = headers
                 node["http-opts"] = http_opts
 
-    if isinstance(mux := item.get("multiplex"), dict) and mux.get("enabled"):
+    if isinstance(mux := item.get("multiplex"), dict) and _boolean(mux.get("enabled", False)):
         smux: Json = {"enabled": True}
         for old, new in (
             ("protocol", "protocol"),
@@ -366,7 +421,7 @@ def _singbox_outbound_to_clash(item: Json) -> Json | None:
     return canonicalize_node(node)
 
 
-def _parse_singbox_json(doc: Json) -> tuple[list[Json], list[str], Json | None, int] | None:
+def _parse_singbox_json(doc: Json, nodes_only: bool) -> tuple[list[Json], list[str], Json | None, int] | None:
     outbounds = doc.get("outbounds")
     endpoints = doc.get("endpoints")
     if not isinstance(outbounds, list) and not isinstance(endpoints, list):
@@ -378,12 +433,20 @@ def _parse_singbox_json(doc: Json) -> tuple[list[Json], list[str], Json | None, 
     nodes: list[Json] = []
     groups: list[Json] = []
     failed = 0
+    if len(items) > MAX_ENTRIES:
+        return [], ["出站数量超出限制"], None, len(items)
     for item in items:
         if not is_record(item):
+            failed += 1
             continue
         kind = str(item.get("type") or "").lower()
         if kind in ("selector", "urltest") and isinstance(item.get("tag"), str):
-            members = [str(m) for m in (item.get("outbounds") or []) if isinstance(m, str)]
+            if not isinstance(item.get("outbounds"), list):
+                failed += 1
+                continue
+            if nodes_only:
+                continue
+            members = [member for member in item["outbounds"] if isinstance(member, str)]
             group: Json = {
                 "name": item["tag"],
                 "type": "url-test" if kind == "urltest" else "select",
@@ -399,19 +462,23 @@ def _parse_singbox_json(doc: Json) -> tuple[list[Json], list[str], Json | None, 
             continue
         if kind in ("direct", "block", "dns"):
             continue
-        converted = _singbox_outbound_to_clash(item)
-        if converted:
+        try:
+            converted = _singbox_outbound_to_clash(item)
+            if not converted or not is_supported_node(converted):
+                raise ParseError("出站字段无效")
             nodes.append(converted)
-        else:
+        except (TypeError, ValueError, OverflowError):
             failed += 1
 
     rules: list[str] = []
     rule_providers: Json = {}
-    if isinstance(route := doc.get("route"), dict):
-        for rs in route.get("rule_set") or []:
+    size = 0
+    warnings = [f"{failed} 条 sing-box 出站无法转换为通用节点，已跳过"] if failed else []
+    if not nodes_only and isinstance(route := doc.get("route"), dict):
+        for rs in route["rule_set"] if isinstance(route.get("rule_set"), list) else []:
             if is_record(rs) and isinstance(rs.get("tag"), str) and isinstance(rs.get("url"), str):
                 rule_providers[rs["tag"]] = {"type": "http", "url": rs["url"], "behavior": "classical"}
-        for rule in route.get("rules") or []:
+        for rule in route["rules"] if isinstance(route.get("rules"), list) else []:
             if not is_record(rule):
                 continue
             action = str(rule.get("action") or "route").lower()
@@ -420,6 +487,8 @@ def _parse_singbox_json(doc: Json) -> tuple[list[Json], list[str], Json | None, 
             target = "REJECT" if action == "reject" else rule.get("outbound")
             if not isinstance(target, str) or not target:
                 continue
+            if len(target) > 1024:
+                return nodes, [*warnings, "规则目标过长，已跳过路由"], None, failed
             for sb_key, clash_key in (
                 ("domain", "DOMAIN"),
                 ("domain_suffix", "DOMAIN-SUFFIX"),
@@ -436,8 +505,14 @@ def _parse_singbox_json(doc: Json) -> tuple[list[Json], list[str], Json | None, 
                 if values is None:
                     continue
                 for val in values if isinstance(values, list) else [values]:
+                    if not isinstance(val, str):
+                        continue
                     ck = "IP-CIDR6" if clash_key == "IP-CIDR" and ":" in str(val) else clash_key
-                    rules.append(f"{ck},{val},{target}")
+                    line = f"{ck},{val},{target}"
+                    size += len(line.encode())
+                    if size > MAX_OUTPUT_BYTES or len(rules) >= MAX_ENTRIES:
+                        return nodes, [*warnings, "路由规则展开超出限制"], None, failed
+                    rules.append(line)
         if isinstance(route.get("final"), str) and route["final"]:
             rules.append(f"MATCH,{route['final']}")
 
@@ -446,23 +521,28 @@ def _parse_singbox_json(doc: Json) -> tuple[list[Json], list[str], Json | None, 
         if (groups or rules)
         else None
     )
-    warnings = [f"{failed} 条 sing-box 出站无法转换为通用节点，已跳过"] if failed else []
     return nodes, warnings, config, failed
 
 
-def _parse_client_json(text: str) -> tuple[list[Json], list[str], Json | None, int] | None:
+def _parse_client_json(text: str, *, nodes_only: bool = False) -> tuple[list[Json], list[str], Json | None, int] | None:
     stripped = text.strip()
     if not stripped.startswith("{"):
         return None
     try:
         doc = json.loads(stripped)
-    except ValueError:
+    except json.JSONDecodeError:
         return None
+    except (ValueError, RecursionError):
+        return [], ["JSON 嵌套或数值超出限制"], None, 1
     if not is_record(doc):
         return None
+    try:
+        validate_tree(doc, finite=False)
+    except ValueError:
+        return [], ["JSON 字段或展开规模超出限制"], None, 1
 
     # 1. sing-box JSON
-    if singbox := _parse_singbox_json(doc):
+    if singbox := _parse_singbox_json(doc, nodes_only):
         return singbox
 
     nodes: list[Json] = []
@@ -478,7 +558,7 @@ def _parse_client_json(text: str) -> tuple[list[Json], list[str], Json | None, i
             port = parse_port_number(item.get("server_port") or item.get("port"))
             method = item.get("method") or item.get("encryption")
             password = item.get("password")
-            if not server or port is None or not method or password is None:
+            if port is None or not all(isinstance(value, str) and value for value in (server, method, password)):
                 failed += 1
                 continue
             node: Json = {
@@ -509,7 +589,7 @@ def _parse_client_json(text: str) -> tuple[list[Json], list[str], Json | None, i
             port = parse_port_number(item.get("server_port"))
             method = item.get("method")
             password = item.get("password")
-            if not server or port is None or not method or password is None:
+            if port is None or not all(isinstance(value, str) and value for value in (server, method, password)):
                 failed += 1
                 continue
             is_ssr = bool(item.get("protocol") or item.get("obfs"))
@@ -535,12 +615,16 @@ def _parse_client_json(text: str) -> tuple[list[Json], list[str], Json | None, i
 
     # 4. V2Ray / v2rayN JSON config: {"outbounds": [{"protocol": "vmess"|"vless", "settings": {"vnext": [...]}}]}
     if isinstance(doc.get("outbounds"), list):
+        size = 0
         for idx, ob in enumerate(doc["outbounds"], 1):
             if not is_record(ob):
                 continue
             proto = str(ob.get("protocol") or "").lower()
             settings = as_dict(ob.get("settings"))
             stream = as_dict(ob.get("streamSettings"))
+            if "streamSettings" in ob and not is_record(ob["streamSettings"]):
+                failed += 1
+                continue
             if proto in ("vmess", "vless") and isinstance(settings.get("vnext"), list):
                 for vnext in settings["vnext"]:
                     if not is_record(vnext):
@@ -551,7 +635,7 @@ def _parse_client_json(text: str) -> tuple[list[Json], list[str], Json | None, i
                     users = raw_users if isinstance(raw_users, list) else []
                     user = as_dict(users[0]) if users else {}
                     uid = user.get("id")
-                    if not server or port is None or not uid:
+                    if not isinstance(server, str) or not server or port is None or not isinstance(uid, str) or not uid:
                         failed += 1
                         continue
                     node = {
@@ -564,18 +648,43 @@ def _parse_client_json(text: str) -> tuple[list[Json], list[str], Json | None, i
                     }
                     if proto == "vmess":
                         node["cipher"] = str(user.get("security") or "auto")
-                        node["alterId"] = int(user.get("alterId") or 0)
+                        alter = user.get("alterId", 0)
+                        if not re.fullmatch(r"[0-9]{1,5}", str(alter)) or int(alter) > 65535:
+                            failed += 1
+                            continue
+                        node["alterId"] = int(alter)
                     elif user.get("flow"):
                         node["flow"] = str(user["flow"])
-                    security = str(stream.get("security") or "").lower()
+                    security = str(stream.get("security", "none")).lower()
+                    if security not in ("none", "tls", "reality"):
+                        failed += 1
+                        continue
                     if security in ("tls", "reality"):
                         node["tls"] = True
-                        tls_s = as_dict(stream.get("tlsSettings"))
+                        tls_s = stream.get(f"{security}Settings", {})
+                        if not is_record(tls_s):
+                            failed += 1
+                            continue
+                        if security == "reality":
+                            public_key = tls_s.get("publicKey") or tls_s.get("password")
+                            if proto != "vless" or not is_reality_public_key(public_key):
+                                failed += 1
+                                continue
+                            node["reality-opts"] = {"public-key": public_key, "short-id": tls_s.get("shortId", "")}
+                        if tls_s.get("fingerprint"):
+                            node["client-fingerprint"] = tls_s["fingerprint"]
                         if tls_s.get("serverName"):
                             node["servername"] = str(tls_s["serverName"])
-                        if tls_s.get("allowInsecure") is not None:
-                            node["skip-cert-verify"] = bool(tls_s["allowInsecure"])
+                        if "allowInsecure" in tls_s:
+                            insecure = parse_boolish(tls_s["allowInsecure"])
+                            if insecure is None:
+                                failed += 1
+                                continue
+                            node["skip-cert-verify"] = insecure
                     net = str(stream.get("network") or "tcp").lower()
+                    if net not in ("tcp", "ws", "grpc"):
+                        failed += 1
+                        continue
                     node["network"] = net
                     if net == "ws" and (ws_s := as_dict(stream.get("wsSettings"))):
                         node["ws-opts"] = {
@@ -584,7 +693,17 @@ def _parse_client_json(text: str) -> tuple[list[Json], list[str], Json | None, i
                         }
                     elif net == "grpc" and (grpc_s := as_dict(stream.get("grpcSettings"))):
                         node["grpc-opts"] = {"grpc-service-name": grpc_s.get("serviceName") or ""}
-                    nodes.append(canonicalize_node(node))
+                    try:
+                        validate_tree(node)
+                        size += len(json.dumps(node, ensure_ascii=False).encode())
+                        if size > MAX_OUTPUT_BYTES or len(nodes) >= MAX_ENTRIES:
+                            return [], ["V2Ray 出站展开超出限制"], None, 1
+                        converted = canonicalize_node(node)
+                        if not is_supported_node(converted):
+                            raise ParseError("V2Ray 出站字段无效")
+                        nodes.append(converted)
+                    except (ValueError, TypeError, OverflowError):
+                        failed += 1
         if nodes or failed:
             warnings = [f"{failed} 条 V2Ray JSON 出站无法解析，已跳过"] if failed else []
             return nodes, warnings, None, failed
@@ -694,6 +813,8 @@ def parse_source_text(content: str) -> tuple[list[Json], list[str], Json | None,
             return nodes, warnings, config, failed, ssd_info
 
     text, errors = preprocess(content)
+    if isinstance(text, list):
+        return text, errors, None, len(errors), ssd_info
     nodes, parse_errors = parse_content(text.strip()) if text.strip() else ([], [])
     parsed = normalize_parse_result(nodes, parse_errors, errors, deduplicate=False)
     nodes, failed = parsed["nodes"], parsed["totalFailed"]

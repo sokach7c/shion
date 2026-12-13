@@ -8,6 +8,7 @@ from typing import Any
 from app.parsers.canonical import canonicalize_node
 from app.parsers.mihomo import (
     STRING_SCALAR_FIELDS,
+    is_supported_node,
     node_endpoint_error,
     normalize_reality_short_id,
     split_ws_path_early_data,
@@ -15,12 +16,16 @@ from app.parsers.mihomo import (
 )
 from app.parsers.protocols.ss import normalize_ss_plugin
 from app.parsers.util import (
+    MAX_ENTRIES,
+    MAX_FIELD_LENGTH,
+    MAX_OUTPUT_BYTES,
     Json,
     ParseError,
     is_record,
     normalize_ports_spec_value,
     parse_port_number,
     pick_stable_port_from_ports,
+    validate_tree,
 )
 from app.parsers.yaml_io import YamlParseError, load_subscription_yaml
 
@@ -38,10 +43,6 @@ def _apply_ws_early_data(node: Json) -> None:
     opts["path"] = ws_path
     if opts.get("max-early-data") is None and opts.get("early-data-header-name") is None:
         opts.update({"early-data-header-name": "Sec-WebSocket-Protocol", "max-early-data": early})
-
-
-def _quote_short_id(content: str) -> str:
-    return re.sub(r"^(\s*short-id\s*:\s*)([0-9]+)(\s*(?:#.*)?)$", r'\1"\2"\3', content, flags=re.MULTILINE)
 
 
 def _leading_spaces(line: str) -> int:
@@ -90,6 +91,8 @@ def _repair_root_flow_list(text: str) -> str:
     if len(items) < 2:
         return text
     canonical = _leading_spaces(lines[items[0]])
+    if canonical > 128 or len(items) > MAX_ENTRIES or len(text.encode()) + len(items) * canonical > MAX_OUTPUT_BYTES:
+        raise YamlParseError("YAML 修复超出限制")
     if all(_leading_spaces(lines[i]) == canonical for i in items):
         return text
     for index in items:
@@ -100,11 +103,13 @@ def _repair_root_flow_list(text: str) -> str:
 def _repair_inline_list(text: str) -> str:
     """修复“- name: x 后续 key 多缩进”的不合法列表项。"""
     lines = re.split(r"\r?\n", text)
+    if len(lines) > 100000 or any(len(line) > MAX_FIELD_LENGTH for line in lines):
+        raise YamlParseError("YAML 行数或行长超出限制")
     out: list[str] = []
     index = 0
     while index < len(lines):
         line = lines[index]
-        match = re.match(r"^(\s*)-\s*(name\s*:\s*.+)$", line)
+        match = re.match(r"^([ \t]*)-[ \t]*(name[ \t]*:[ \t]*.+)$", line)
         if not match:
             out.append(line)
             index += 1
@@ -123,6 +128,8 @@ def _repair_inline_list(text: str) -> str:
             minimum = indent if minimum is None else min(minimum, indent)
             end += 1
         if minimum is not None and minimum > dash + 2:
+            if minimum > 128:
+                raise YamlParseError("YAML 缩进过深")
             out.append(" " * dash + "-")
             out.append(" " * minimum + match[2])
         else:
@@ -135,6 +142,7 @@ def _repair_inline_list(text: str) -> str:
 def normalize_yaml_node(raw: Any) -> Json | None:
     if not is_record(raw):
         return None
+    validate_tree(raw)
     type_raw = (
         raw["type"] if isinstance(raw.get("type"), str) else str(raw.get("type") if raw.get("type") is not None else "")
     )
@@ -142,6 +150,8 @@ def normalize_yaml_node(raw: Any) -> Json | None:
     if not kind:
         raise ParseError("缺少节点类型")
     name = raw.get("name") or "未命名节点"
+    if not isinstance(name, str) or ("tls" in raw and raw["tls"] is None):
+        raise ParseError("名称或 TLS 字段无效")
     proxy = dict(raw)
     for field in STRING_SCALAR_FIELDS:
         if proxy.get(field) is None:
@@ -159,8 +169,10 @@ def normalize_yaml_node(raw: Any) -> Json | None:
     ports = normalize_ports_spec_value(proxy.get("ports"))
     is_hy2, is_hy = kind in ("hysteria2", "hy2"), kind in ("hysteria", "hy")
     port = parse_port_number(proxy.get("port"))
-    if port is None and is_hy2 and ports:
-        port = pick_stable_port_from_ports(ports)
+    if (is_hy or is_hy2) and "ports" in proxy:
+        stable = pick_stable_port_from_ports(ports or "")
+        if "port" not in proxy:
+            port = stable
     base: Json = {**proxy, "name": name, "type": kind}
     if proxy.get("server") is not None:
         base["server"] = proxy["server"]
@@ -198,21 +210,22 @@ def normalize_yaml_node(raw: Any) -> Json | None:
             "obfs": proxy.get("obfs") or "plain",
         }
     if kind == "vmess":
-        try:
-            alter = int(float(proxy.get("alterId") or 0))
-        except (TypeError, ValueError):
-            alter = 0
+        alter = proxy.get("alterId", 0)
+        if not re.fullmatch(r"[0-9]{1,5}", str(alter)) or int(alter) > 65535:
+            raise ParseError("alterId 无效")
         return {
             **base,
             "type": "vmess",
             "uuid": proxy.get("uuid") or "",
-            "alterId": alter,
+            "alterId": int(alter),
             "cipher": proxy.get("cipher") or "auto",
         }
     if kind == "vless":
         node = {**base, "type": "vless", "uuid": proxy.get("uuid") or ""}
         node.pop("reality-opts", None)
         reality_raw = proxy.get("reality-opts")
+        if "reality-opts" in proxy and (not is_record(reality_raw) or not reality_raw):
+            raise ParseError("Reality 配置无效")
         if is_record(reality_raw):
             reality = dict(reality_raw)
             if isinstance(reality.get("public-key"), str):
@@ -249,7 +262,7 @@ def parse_clash_yaml(content: str) -> tuple[list[Json], list[str]]:
     nodes: list[Json] = []
     errors: list[str] = []
     try:
-        normalized = _quote_short_id(content.replace("\t", "  "))
+        normalized = content.replace("\t", "  ")
         try:
             parsed = load_subscription_yaml(normalized)
         except YamlParseError:
@@ -258,29 +271,34 @@ def parse_clash_yaml(content: str) -> tuple[list[Json], list[str]]:
         return [], [f"YAML 解析错误: {error}"]
     if not parsed:
         return [], ["空的配置文件"]
+    entries = parsed.get("proxies") if is_record(parsed) else parsed
+    if isinstance(entries, list) and len(entries) > MAX_ENTRIES:
+        return [], ["YAML 节点数量超出限制"]
 
-    def add(proxy: Any, label: bool = True) -> None:
+    def add(proxy: Any, index: int = 1) -> None:
         try:
             node = normalize_yaml_node(proxy)
             if node:
-                nodes.append(canonicalize_node(node))
-        except ValueError as error:
-            name = (proxy.get("name") if is_record(proxy) else None) or "未知"
-            errors.append(f'节点 "{name}" 解析失败: {error}' if label else f"节点解析失败: {error}")
+                node = canonicalize_node(node)
+                if not is_supported_node(node):
+                    raise ParseError("节点字段无效")
+                nodes.append(node)
+        except (ValueError, TypeError, OverflowError):
+            errors.append(f"第 {index} 个节点解析失败：协议或字段无效")
 
     if is_record(parsed):
         if isinstance(parsed.get("proxies"), list):
-            for proxy in parsed["proxies"]:
-                add(proxy)
+            for index, proxy in enumerate(parsed["proxies"], 1):
+                add(proxy, index)
         else:
-            add(parsed, label=False)
+            add(parsed)
         providers = parsed.get("proxy-providers")
         if is_record(providers) and providers:
             errors.append("检测到 proxy-providers 配置，无法直接展开其中的节点，请改用订阅链接或直接粘贴节点内容")
     elif isinstance(parsed, list):
-        for proxy in parsed:
+        for index, proxy in enumerate(parsed, 1):
             if is_record(proxy):
-                add(proxy)
+                add(proxy, index)
     else:
         errors.append("无法识别为 Clash YAML（缺少 proxies 或节点字段）")
     return nodes, errors

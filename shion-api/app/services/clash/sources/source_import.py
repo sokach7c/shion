@@ -205,7 +205,7 @@ def _attempt_failure(attempt: Json | None, fallback: str = "获取 url 失败") 
             attempt.get("publicReason"),
         )
     parsed = attempt["parsed"]
-    parse_error = parsed["errors"][0] if parsed["errors"] else "未解析到有效节点"
+    parse_error = "订阅内容解析失败" if parsed["errors"] else "未解析到有效节点"
     placeholder = CLIENT_UPDATE_PLACEHOLDER_ERROR in parsed["errors"] or _placeholder_only(parsed["nodes"])
     message = "订阅服务返回了客户端更新提示占位内容，未导入该结果" if placeholder else parse_error
     return _failure(message, create_error_info("parse", message, parse_error))
@@ -306,10 +306,10 @@ async def import_from_url(
 
 
 async def fetch_userinfo_headers(source: Json, fetch_text: FetchText) -> dict[str, str] | None:
-    if not source.get("userinfoUrl"):
+    if not source.get("userinfoUrl") and not source.get("userinfoUserAgent"):
         return None
     response = await fetch_text(
-        source["userinfoUrl"],
+        source.get("userinfoUrl") or source["content"],
         user_agent=(source.get("userinfoUserAgent") or "").strip() or IMPORT_USER_AGENTS[0],
         purpose="userinfo",
         timeout=USERINFO_TIMEOUT,

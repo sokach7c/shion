@@ -1,39 +1,17 @@
 import ipaddress
 from typing import Literal
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.common.urls import http_url
 from app.schemas.certificates import normalize_domains
 from app.schemas.ids import ID
 
 SLUG = r"^[a-z0-9][a-z0-9_-]{0,63}$"
-DEFAULT_FAKE_SITE_REPO_URL = "https://github.com/sokach7c/shion-fake-sites"
+BUILTIN_FAKE_SITE_REPO_URL = "https://github.com/sokach7c/shion-fake-sites"
+BUILTIN_FAKE_SITE_REPO_REF = "main"
 
 
-class FakeSiteRepoSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    repo_url: str = Field(default=DEFAULT_FAKE_SITE_REPO_URL, max_length=2048)
-    ref: str = Field(default="main", pattern=r"^[A-Za-z0-9._/-]{1,120}$")
-
-    @field_validator("repo_url")
-    @classmethod
-    def valid_url(cls, value):
-        if value and urlsplit(http_url(value)).scheme != "https":
-            raise ValueError("仓库地址必须为公开 HTTPS 地址")
-        return value
-
-    @field_validator("ref")
-    @classmethod
-    def valid_ref(cls, value):
-        if ".." in value or value.startswith("/"):
-            raise ValueError("分支或标签格式无效")
-        return value
-
-
-class FakeSiteRepoStatus(FakeSiteRepoSettings):
-    configured: bool
+class FakeSiteRepoStatus(BaseModel):
     synced_at: str | None
     revision: str
     site_count: int

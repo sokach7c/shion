@@ -141,6 +141,36 @@ class SubscriptionDomainsCase(IsolatedAsyncioTestCase):
         for name in (None, "evil.example"):
             self.assertEqual(self.listener.select_context(Mock(), name, None), ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME)
 
+    async def test_renewal_rejects_new_cross_domain_san(self):
+        previous = AccessSetting(
+            public_url="https://panel.example",
+            subscription_enabled=True,
+            subscription_url="https://sub.example",
+            https_enabled=True,
+            certificate_id="1",
+            subscription_certificate_id="2",
+            version_id="10",
+            subscription_version_id="20",
+        ).model_dump()
+        original: Any = tls_for("sub.example", "sub.example")
+        self.listener.active = (Mock(),)
+        self.listener.tls_map = {"sub.example": original}
+        state = access.AccessState(None, self.listener, SimpleNamespace(db=None))
+        with (
+            patch.object(access, "stored", return_value=previous),
+            patch.object(access, "persist", AsyncMock()) as persist,
+            patch("app.services.identity.audit.record_intent", return_value="20"),
+            patch.object(access, "new_id", return_value="21"),
+            patch.object(
+                access, "material", return_value=("22", tls_for("sub.example", "sub.example", "panel.example"))
+            ),
+            self.assertRaises(Conflict) as error,
+        ):
+            await access.renew_certificate(state, "2")
+        self.assertEqual(error.exception.code, "subscription_certificate_overlap")
+        self.assertIs(self.listener.tls_map["sub.example"], original)
+        self.assertEqual(persist.call_args.args[1]["subscription_version_id"], "20")
+
     async def test_renewal_updates_both_hosts_without_rebinding(self):
         previous = AccessSetting(
             public_url="https://panel.example",
@@ -156,9 +186,17 @@ class SubscriptionDomainsCase(IsolatedAsyncioTestCase):
         self.listener.active = (Mock(),)
         certs = SimpleNamespace(db=None)
         state: Any = SimpleNamespace(db=None, listener=self.listener, certificates=certs)
-        materials = [SimpleNamespace(hostname=host, context=Mock()) for host in self.listener.tls_map]
+        materials = [tls_for(host, host) for host in self.listener.tls_map]
+        for material in materials:
+            material.context = Mock()
         with (
-            patch.object(access, "stored", AsyncMock(return_value=previous)),
+            patch.object(
+                access,
+                "stored",
+                AsyncMock(
+                    side_effect=[previous, {**previous, "revision": "21", "operation_id": "22", "status": "pending"}]
+                ),
+            ),
             patch.object(access, "persist", AsyncMock()) as persist,
             patch("app.services.identity.audit.record_intent", AsyncMock(return_value="20")),
             patch(

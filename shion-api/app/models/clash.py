@@ -16,6 +16,7 @@ class ClashTemplate(EntityMixin, Base):
     )
     name: Mapped[str] = mapped_column(Text, comment="模板名称")
     description: Mapped[str] = mapped_column(Text, default="", comment="模板说明")
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"), comment="并发版本号")
     config: Mapped[dict[str, Any]] = mapped_column(EncryptedJSON("clash.config"), comment="模板配置密文")
 
 

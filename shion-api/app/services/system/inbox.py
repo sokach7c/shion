@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 from datetime import UTC, datetime
 from typing import Any
@@ -26,6 +25,7 @@ from app.services.fleet.releases import source_digest
 from app.services.system.access import KEY as ACCESS_KEY
 from app.services.system.geodata import KEY as GEODATA_KEY
 from app.services.system.geodata import KINDS as GEODATA_KINDS
+from app.services.system.geodata import source_hash as geodata_source_hash
 from app.services.system.settings import read_in_session
 from app.services.system.storage import KEY as STORAGE_KEY
 from app.services.system.storage import configured as storage_configured
@@ -189,11 +189,10 @@ async def summary(db: Database) -> dict[str, Any]:
 
         geo_cfg = await read_in_session(session, GEODATA_KEY, GeoDataSetting)
         for kind in GEODATA_KINDS:
-            url = getattr(geo_cfg, f"{kind}_url")
             file_state = geo_cfg.files.get(kind)
-            if not url or not file_state or not file_state.error:
+            if not file_state or not file_state.error:
                 continue
-            if file_state.source != hashlib.sha256(url.encode()).hexdigest():
+            if file_state.source != geodata_source_hash(kind):
                 continue
             issues.append(
                 {
@@ -208,7 +207,7 @@ async def summary(db: Database) -> dict[str, Any]:
             )
 
         fake_sites_cfg = await read_in_session(session, FAKE_SITES_REPO_KEY, FakeSiteRepoSetting)
-        if fake_sites_cfg.repo_url and fake_sites_cfg.last_error:
+        if fake_sites_cfg.last_error:
             issues.append(
                 {
                     "id": "fake_sites:repo",

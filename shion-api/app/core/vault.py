@@ -26,7 +26,7 @@ def resolve_secret_key(data_dir: Path, configured_secret: str) -> str:
     """Use the restored vault root secret from data_dir when present, else config.yml."""
     key_path = data_dir / VAULT_KEY_FILENAME
     if key_path.is_file() and not key_path.is_symlink():
-        restored = key_path.read_text(encoding="utf-8").strip()
+        restored = key_path.read_bytes().decode("utf-8")
         if len(restored) < 32:
             raise ValueError("data 目录中的恢复密钥 vault.key 无效")
         return restored
@@ -45,8 +45,8 @@ def persist_secret_key(data_dir: Path, secret: str, configured_secret: str) -> N
     data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_path = data_dir / f".{VAULT_KEY_FILENAME}.tmp"
     descriptor = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(secret)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(secret.encode("utf-8"))
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(tmp_path, key_path)

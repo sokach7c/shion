@@ -139,7 +139,7 @@ def parse_ss(uri: str) -> Json:
     if "@" in main:
         index = main.rindex("@")
         user_info = safe_decode_uri_component(main[:index])
-        server, port = _split_server_port(main[index + 1 :])
+        server, port = _split_server_port(main[index + 1 :].removesuffix("/"))
         decoded = user_info if ":" in user_info else decode_base64(user_info)
         if ":" not in decoded:
             raise ParseError("无法解析加密方式和密码")

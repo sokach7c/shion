@@ -13,7 +13,7 @@ class StrictModel(BaseModel):
 
 
 class ProbeSettings(StrictModel):
-    province: str | None = None
+    province: str | None = "sh"
     engine: Literal["tcp_connect", "icmp_echo"] = "tcp_connect"
 
     @field_validator("province")
@@ -62,8 +62,9 @@ class TrafficDisplay(StrictModel):
 
 
 class ClientTraffic(StrictModel):
-    xray_used_bytes: str | None
-    xray_incomplete: bool
+    # Agent 账本统计的本周期用量（按客户端统计方式折算），与流量阻断判断同源。
+    cycle_used_bytes: str | None
+    cycle_incomplete: bool
     start: str
     end: str
     observed: TrafficTotals

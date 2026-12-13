@@ -21,45 +21,6 @@ export function clientCoordinates(client: { longitude: number | null; latitude: 
     : null;
 }
 
-/** 无法通过 IP 定位时，按浏览器时区估算一个起点。 */
-const timeZoneCoords: Record<string, { at: LngLat; label: string }> = {
-  'Asia/Shanghai': { at: [121.47, 31.23], label: '上海' },
-  'Asia/Chongqing': { at: [106.55, 29.56], label: '重庆' },
-  'Asia/Urumqi': { at: [87.62, 43.83], label: '乌鲁木齐' },
-  'Asia/Hong_Kong': { at: [114.17, 22.32], label: '香港' },
-  'Asia/Macau': { at: [113.54, 22.2], label: '澳门' },
-  'Asia/Taipei': { at: [121.56, 25.04], label: '台北' },
-  'Asia/Tokyo': { at: [139.69, 35.69], label: '东京' },
-  'Asia/Seoul': { at: [126.98, 37.57], label: '首尔' },
-  'Asia/Singapore': { at: [103.82, 1.35], label: '新加坡' },
-  'Asia/Kuala_Lumpur': { at: [101.69, 3.14], label: '吉隆坡' },
-  'Asia/Bangkok': { at: [100.5, 13.75], label: '曼谷' },
-  'Asia/Dubai': { at: [55.27, 25.2], label: '迪拜' },
-  'Asia/Kolkata': { at: [77.21, 28.61], label: '新德里' },
-  'Australia/Sydney': { at: [151.21, -33.87], label: '悉尼' },
-  'Europe/London': { at: [-0.13, 51.51], label: '伦敦' },
-  'Europe/Paris': { at: [2.35, 48.86], label: '巴黎' },
-  'Europe/Berlin': { at: [13.4, 52.52], label: '柏林' },
-  'Europe/Amsterdam': { at: [4.9, 52.37], label: '阿姆斯特丹' },
-  'Europe/Moscow': { at: [37.62, 55.76], label: '莫斯科' },
-  'America/New_York': { at: [-74.0, 40.71], label: '纽约' },
-  'America/Chicago': { at: [-87.63, 41.88], label: '芝加哥' },
-  'America/Denver': { at: [-104.99, 39.74], label: '丹佛' },
-  'America/Los_Angeles': { at: [-118.24, 34.05], label: '洛杉矶' },
-  'America/Toronto': { at: [-79.38, 43.65], label: '多伦多' },
-  'America/Sao_Paulo': { at: [-46.63, -23.55], label: '圣保罗' },
-};
-
-export function timeZoneOrigin(): { at: LngLat; label: string } {
-  let zone = '';
-  try {
-    zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  } catch {
-    zone = '';
-  }
-  return timeZoneCoords[zone] ?? { at: [121.47, 31.23], label: '上海' };
-}
-
 const mod = (value: number, base: number) => ((value % base) + base) % base;
 
 /** 地图左边缘所在经度：大西洋切开（亚太居中）或白令海峡切开（欧美居中），均为 DOT_STEP 的偶数倍。 */

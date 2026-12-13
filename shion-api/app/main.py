@@ -6,6 +6,7 @@ from loguru import logger
 from app.api.body_limit import BodyLimitMiddleware
 from app.api.camouflage import CamouflageMiddleware
 from app.api.exceptions import register_exception_handlers
+from app.api.response import error_response
 from app.api.static import camouflage_page, mount_frontend, mount_portal
 from app.api.v1 import (
     alerts,
@@ -23,7 +24,6 @@ from app.api.v1 import (
     plans,
     profile,
     setup,
-    shared_files,
     system_settings,
     tools,
     users,
@@ -94,7 +94,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         my_subscription.router,
         plans.router,
         profile.router,
-        shared_files.router,
         users.router,
         clients.router,
         clients.remote_router,
@@ -109,10 +108,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         app.include_router(router, prefix="/api/v1")
 
     app.include_router(links.router)
-    app.include_router(shared_files.public_router)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
+        state = getattr(app.state, "resources", None)
+        if state and state.database.maintenance:
+            return error_response("系统正在恢复，请稍后重试", status_code=503, error_code="maintenance")
         response = await call_next(request)
         if not request.scope.get("shion.static"):
             response.headers["Cache-Control"] = "no-store"

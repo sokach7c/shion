@@ -2531,6 +2531,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/cdn": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Cdn Settings */
+        get: operations["cdn_settings_api_v1_settings_cdn_get"];
+        /** Save Cdn Settings */
+        put: operations["save_cdn_settings_api_v1_settings_cdn_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/clash": {
         parameters: {
             query?: never;
@@ -2558,8 +2576,7 @@ export interface paths {
         };
         /** Repo Settings */
         get: operations["repo_settings_api_v1_settings_fake_sites_get"];
-        /** Update Repo */
-        put: operations["update_repo_api_v1_settings_fake_sites_put"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -2848,60 +2865,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
-        trace?: never;
-    };
-    "/api/v1/shared-files": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Files */
-        get: operations["list_files_api_v1_shared_files_get"];
-        put?: never;
-        /** Create File */
-        post: operations["create_file_api_v1_shared_files_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/shared-files/directory": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /** Set Directory Visibility */
-        patch: operations["set_directory_visibility_api_v1_shared_files_directory_patch"];
-        trace?: never;
-    };
-    "/api/v1/shared-files/{file_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get File */
-        get: operations["get_file_api_v1_shared_files__file_id__get"];
-        put?: never;
-        post?: never;
-        /** Delete File */
-        delete: operations["delete_file_api_v1_shared_files__file_id__delete"];
-        options?: never;
-        head?: never;
-        /** Update File */
-        patch: operations["update_file_api_v1_shared_files__file_id__patch"];
         trace?: never;
     };
     "/api/v1/tasks": {
@@ -3372,6 +3335,10 @@ export interface components {
         ApiResponse_BackupView_: {
             data: components["schemas"]["BackupView"];
         };
+        /** ApiResponse[CdnSettingsView] */
+        ApiResponse_CdnSettingsView_: {
+            data: components["schemas"]["CdnSettingsView"];
+        };
         /** ApiResponse[CertificateCreated] */
         ApiResponse_CertificateCreated_: {
             data: components["schemas"]["CertificateCreated"];
@@ -3633,14 +3600,6 @@ export interface components {
         ApiResponse_SetupStatus_: {
             data: components["schemas"]["SetupStatus"];
         };
-        /** ApiResponse[SharedDirectoryResult] */
-        ApiResponse_SharedDirectoryResult_: {
-            data: components["schemas"]["SharedDirectoryResult"];
-        };
-        /** ApiResponse[SharedFileDetail] */
-        ApiResponse_SharedFileDetail_: {
-            data: components["schemas"]["SharedFileDetail"];
-        };
         /** ApiResponse[SiteReport] */
         ApiResponse_SiteReport_: {
             data: components["schemas"]["SiteReport"];
@@ -3819,11 +3778,6 @@ export interface components {
             /** Data */
             data: components["schemas"]["MaintenanceProgress"][];
         };
-        /** ApiResponse[list[SharedFileSummary]] */
-        ApiResponse_list_SharedFileSummary__: {
-            /** Data */
-            data: components["schemas"]["SharedFileSummary"][];
-        };
         /** ApiResponse[list[SiteView]] */
         ApiResponse_list_SiteView__: {
             /** Data */
@@ -3974,6 +3928,11 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /** BackupPassword */
+        BackupPassword: {
+            /** Passphrase */
+            passphrase: string;
+        };
         /** BackupView */
         BackupView: {
             /** Created At */
@@ -3988,6 +3947,43 @@ export interface components {
          * @enum {string}
          */
         BillingCycle: "month" | "quarter" | "year";
+        /** CdnPreset */
+        CdnPreset: {
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Prefix */
+            prefix: string;
+        };
+        /** CdnSettings */
+        CdnSettings: {
+            /**
+             * Base Url
+             * @default https://gh-proxy.org/
+             */
+            base_url: string;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+        };
+        /** CdnSettingsView */
+        CdnSettingsView: {
+            /**
+             * Base Url
+             * @default https://gh-proxy.org/
+             */
+            base_url: string;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /** Presets */
+            presets: components["schemas"]["CdnPreset"][];
+        };
         /** CertificateCreated */
         CertificateCreated: {
             /** Deployment */
@@ -4093,9 +4089,13 @@ export interface components {
             updated_at: string;
             /** Validity Days */
             validity_days: number | null;
+            /** Version Staging */
+            version_staging: boolean;
         };
         /** ClashMeta */
         ClashMeta: {
+            /** Cdnpresets */
+            cdnPresets: components["schemas"]["CdnPreset"][];
             /** Curatedrules */
             curatedRules: {
                 [key: string]: unknown;
@@ -4173,29 +4173,29 @@ export interface components {
             groups?: components["schemas"]["Groups"];
             /**
              * Probe Interval Seconds
-             * @default 120
+             * @default 180
              */
             probe_interval_seconds: number;
             /**
              * Refresh Interval Seconds
-             * @default 10
+             * @default 5
              */
             refresh_interval_seconds: number;
             /**
              * Report Interval Seconds
-             * @default 10
+             * @default 5
              */
             report_interval_seconds: number;
             /** Revision */
             revision?: string | null;
             /**
              * Speed Interval Seconds
-             * @default 5
+             * @default 3
              */
             speed_interval_seconds: number;
             /**
              * System Interval Seconds
-             * @default 20
+             * @default 10
              */
             system_interval_seconds: number;
             /**
@@ -4283,6 +4283,12 @@ export interface components {
              * @default 0
              */
             traffic_block_percent: number;
+            /**
+             * Traffic Count Mode
+             * @default two_way
+             * @enum {string}
+             */
+            traffic_count_mode: "one_way" | "two_way";
             /** Traffic Limit Bytes */
             traffic_limit_bytes?: number | null;
             /**
@@ -4404,6 +4410,11 @@ export interface components {
             token_conflict?: components["schemas"]["TokenConflictInfo"] | null;
             /** Traffic Block Percent */
             traffic_block_percent: number;
+            /**
+             * Traffic Count Mode
+             * @enum {string}
+             */
+            traffic_count_mode: "one_way" | "two_way";
             /** Traffic Limit Bytes */
             traffic_limit_bytes: string | null;
             /** Traffic Reset Day */
@@ -4472,6 +4483,10 @@ export interface components {
         };
         /** ClientTraffic */
         ClientTraffic: {
+            /** Cycle Incomplete */
+            cycle_incomplete: boolean;
+            /** Cycle Used Bytes */
+            cycle_used_bytes: string | null;
             /** Display */
             display: components["schemas"]["TrafficDisplay"][];
             /** End */
@@ -4483,10 +4498,6 @@ export interface components {
             resolution_ms: number;
             /** Start */
             start: string;
-            /** Xray Incomplete */
-            xray_incomplete: boolean;
-            /** Xray Used Bytes */
-            xray_used_bytes: string | null;
         };
         /**
          * ClientUpdate
@@ -4570,6 +4581,12 @@ export interface components {
              * @default 0
              */
             traffic_block_percent: number;
+            /**
+             * Traffic Count Mode
+             * @default two_way
+             * @enum {string}
+             */
+            traffic_count_mode: "one_way" | "two_way";
             /** Traffic Limit Bytes */
             traffic_limit_bytes?: number | null;
             /**
@@ -5104,6 +5121,8 @@ export interface components {
             client_id: string;
             /** Client Name */
             client_name: string;
+            /** Close Reason */
+            close_reason?: string | null;
             /** Closed At */
             closed_at: string | null;
             /** Condition */
@@ -5240,35 +5259,10 @@ export interface components {
             /** Type */
             type: string;
         };
-        /** FakeSiteRepoSettings */
-        FakeSiteRepoSettings: {
-            /**
-             * Ref
-             * @default main
-             */
-            ref: string;
-            /**
-             * Repo Url
-             * @default https://github.com/sokach7c/shion-fake-sites
-             */
-            repo_url: string;
-        };
         /** FakeSiteRepoStatus */
         FakeSiteRepoStatus: {
-            /** Configured */
-            configured: boolean;
             /** Last Error */
             last_error: string;
-            /**
-             * Ref
-             * @default main
-             */
-            ref: string;
-            /**
-             * Repo Url
-             * @default https://github.com/sokach7c/shion-fake-sites
-             */
-            repo_url: string;
             /** Revision */
             revision: string;
             /** Site Count */
@@ -5318,20 +5312,23 @@ export interface components {
             city: string;
             /** Country */
             country: string;
-            /** Error */
-            error: string;
-            /** Ip */
-            ip: string;
             /** Latitude */
-            latitude: number | null;
+            latitude: number;
             /** Longitude */
-            longitude: number | null;
+            longitude: number;
+            /** Province */
+            province?: string | null;
+            /**
+             * Province Name
+             * @default
+             */
+            province_name: string;
             /**
              * Source
-             * @default request
+             * @default default
              * @enum {string}
              */
-            source: "request" | "egress";
+            source: "probe" | "default";
         };
         /** GeoSettings */
         GeoSettings: {
@@ -5345,21 +5342,6 @@ export interface components {
              * @default 24
              */
             geo_sync_hours: number;
-            /**
-             * Geoip City Url
-             * @default https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb
-             */
-            geoip_city_url: string;
-            /**
-             * Geoip Url
-             * @default https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat
-             */
-            geoip_url: string;
-            /**
-             * Geosite Url
-             * @default https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
-             */
-            geosite_url: string;
         };
         /** GeoSyncCreated */
         GeoSyncCreated: {
@@ -5515,6 +5497,7 @@ export interface components {
             flow: "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443";
             /** Id */
             id: string;
+            ip_filter?: components["schemas"]["IPFilter"];
             /** Listen */
             listen: string;
             /** Port */
@@ -5527,6 +5510,11 @@ export interface components {
             reality: components["schemas"]["RealityServer"];
             /** Remark */
             remark: string;
+            /**
+             * Route Generation
+             * @default 1
+             */
+            route_generation: number;
             /**
              * Security
              * @enum {string}
@@ -5858,29 +5846,29 @@ export interface components {
             groups?: components["schemas"]["Groups"];
             /**
              * Probe Interval Seconds
-             * @default 120
+             * @default 180
              */
             probe_interval_seconds: number;
             /**
              * Refresh Interval Seconds
-             * @default 10
+             * @default 5
              */
             refresh_interval_seconds: number;
             /**
              * Report Interval Seconds
-             * @default 10
+             * @default 5
              */
             report_interval_seconds: number;
             /** Revision */
             revision?: string | null;
             /**
              * Speed Interval Seconds
-             * @default 5
+             * @default 3
              */
             speed_interval_seconds: number;
             /**
              * System Interval Seconds
-             * @default 20
+             * @default 10
              */
             system_interval_seconds: number;
             /**
@@ -6525,8 +6513,11 @@ export interface components {
              * @enum {string}
              */
             engine: "tcp_connect" | "icmp_echo";
-            /** Province */
-            province?: string | null;
+            /**
+             * Province
+             * @default sh
+             */
+            province: string | null;
             /** Provinces */
             provinces: components["schemas"]["Province"][];
             /** Revision */
@@ -6540,8 +6531,11 @@ export interface components {
              * @enum {string}
              */
             engine: "tcp_connect" | "icmp_echo";
-            /** Province */
-            province?: string | null;
+            /**
+             * Province
+             * @default sh
+             */
+            province: string | null;
         };
         /** ProbeSummary */
         ProbeSummary: {
@@ -7247,6 +7241,8 @@ export interface components {
             phone: string;
             /** Public Url */
             public_url: string;
+            /** Setup Token */
+            setup_token: string;
             /**
              * Username
              * @default admin
@@ -7281,126 +7277,6 @@ export interface components {
             network: "tcp" | "udp" | "tcp,udp";
             /** Password */
             password: string;
-        };
-        /** SharedDirectoryResult */
-        SharedDirectoryResult: {
-            /** Updated */
-            updated: number;
-        };
-        /** SharedDirectoryVisibility */
-        SharedDirectoryVisibility: {
-            /** Enabled */
-            enabled: boolean;
-            /** Prefix */
-            prefix: string;
-        };
-        /** SharedFileCreate */
-        SharedFileCreate: {
-            /**
-             * Content
-             * @default
-             */
-            content: string;
-            /**
-             * Description
-             * @default
-             */
-            description: string;
-            /**
-             * Enabled
-             * @default true
-             */
-            enabled: boolean;
-            /** Format */
-            format?: ("yaml" | "json" | "plaintext") | null;
-            /**
-             * Name
-             * @default
-             */
-            name: string;
-            /** Path */
-            path: string;
-        };
-        /** SharedFileDetail */
-        SharedFileDetail: {
-            /** Content */
-            content: string;
-            /** Content Sha256 */
-            content_sha256: string;
-            /** Created At */
-            created_at: string;
-            /** Description */
-            description: string;
-            /** Enabled */
-            enabled: boolean;
-            /**
-             * Format
-             * @enum {string}
-             */
-            format: "yaml" | "json" | "plaintext";
-            /** Id */
-            id: string;
-            /** Last Accessed At */
-            last_accessed_at: string | null;
-            /** Name */
-            name: string;
-            /** Path */
-            path: string;
-            /** Public Path */
-            public_path: string;
-            /** Size Bytes */
-            size_bytes: number;
-            /** Updated At */
-            updated_at: string;
-            /** Url */
-            url: string;
-        };
-        /** SharedFileSummary */
-        SharedFileSummary: {
-            /** Content Sha256 */
-            content_sha256: string;
-            /** Created At */
-            created_at: string;
-            /** Description */
-            description: string;
-            /** Enabled */
-            enabled: boolean;
-            /**
-             * Format
-             * @enum {string}
-             */
-            format: "yaml" | "json" | "plaintext";
-            /** Id */
-            id: string;
-            /** Last Accessed At */
-            last_accessed_at: string | null;
-            /** Name */
-            name: string;
-            /** Path */
-            path: string;
-            /** Public Path */
-            public_path: string;
-            /** Size Bytes */
-            size_bytes: number;
-            /** Updated At */
-            updated_at: string;
-            /** Url */
-            url: string;
-        };
-        /** SharedFileUpdate */
-        SharedFileUpdate: {
-            /** Content */
-            content?: string | null;
-            /** Description */
-            description?: string | null;
-            /** Enabled */
-            enabled?: boolean | null;
-            /** Format */
-            format?: ("yaml" | "json" | "plaintext") | null;
-            /** Name */
-            name?: string | null;
-            /** Path */
-            path?: string | null;
         };
         /** SiteAccess */
         SiteAccess: {
@@ -7647,6 +7523,24 @@ export interface components {
             /** Secret Access Key */
             secret_access_key?: string | null;
         };
+        /** SubscriptionCdnSettings */
+        SubscriptionCdnSettings: {
+            /**
+             * Baseurl
+             * @default https://gh-proxy.org/
+             */
+            baseUrl: string;
+            /**
+             * Directdownload
+             * @default false
+             */
+            directDownload: boolean;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+        };
         /** SubscriptionDetail */
         SubscriptionDetail: {
             /** Autoupdateinterval */
@@ -7654,6 +7548,7 @@ export interface components {
             autoUpdateState: components["schemas"]["AutoUpdateState"];
             /** Cacheexpiresat */
             cacheExpiresAt: string | null;
+            cdn?: components["schemas"]["SubscriptionCdnSettings"];
             /** Config */
             config: {
                 [key: string]: unknown;
@@ -7693,6 +7588,8 @@ export interface components {
             updatedAt: string;
             /** Urls */
             urls: string[];
+            /** Version */
+            version: number;
         };
         /** SubscriptionFormat */
         SubscriptionFormat: {
@@ -7764,6 +7661,7 @@ export interface components {
         SubscriptionPayload: {
             /** Autoupdateinterval */
             autoUpdateInterval?: number | null;
+            cdn?: components["schemas"]["SubscriptionCdnSettings"] | null;
             /** Config */
             config?: {
                 [key: string]: unknown;
@@ -7787,7 +7685,7 @@ export interface components {
         SubscriptionSettingsView: {
             /**
              * Link Minutes
-             * @default 5
+             * @default 30
              */
             link_minutes: number;
             /** Node Name Default Template */
@@ -7817,6 +7715,7 @@ export interface components {
             autoUpdateState: components["schemas"]["AutoUpdateState"];
             /** Cacheexpiresat */
             cacheExpiresAt: string | null;
+            cdn?: components["schemas"]["SubscriptionCdnSettings"];
             /** Createdat */
             createdAt: string;
             /** Formats */
@@ -7846,12 +7745,14 @@ export interface components {
             token: string;
             /** Updatedat */
             updatedAt: string;
+            /** Version */
+            version: number;
         };
         /** SubscriptionTemplateSettings */
         SubscriptionTemplateSettings: {
             /**
              * Link Minutes
-             * @default 5
+             * @default 30
              */
             link_minutes: number;
             /**
@@ -7865,6 +7766,32 @@ export interface components {
              * @enum {string}
              */
             template: "minimal" | "standard" | "full";
+        };
+        /** SubscriptionUpdatePayload */
+        SubscriptionUpdatePayload: {
+            /** Autoupdateinterval */
+            autoUpdateInterval?: number | null;
+            cdn?: components["schemas"]["SubscriptionCdnSettings"] | null;
+            /** Config */
+            config?: {
+                [key: string]: unknown;
+            } | null;
+            /** Expectedversion */
+            expectedVersion: number;
+            /** Name */
+            name?: string | null;
+            /** Nodes */
+            nodes?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Smartnodematchingenabled */
+            smartNodeMatchingEnabled?: boolean | null;
+            /** Subscriptioninfo */
+            subscriptionInfo?: {
+                [key: string]: unknown;
+            } | null;
+            /** Urls */
+            urls?: string[] | null;
         };
         /** SystemIssue */
         SystemIssue: {
@@ -8007,6 +7934,8 @@ export interface components {
             ruleCount: number | null;
             /** Updatedat */
             updatedAt: string | null;
+            /** Version */
+            version: number;
         };
         /** TemplateMetadata */
         TemplateMetadata: {
@@ -8066,6 +7995,25 @@ export interface components {
             ruleCount: number | null;
             /** Updatedat */
             updatedAt: string | null;
+            /** Version */
+            version: number;
+        };
+        /** TemplateUpdatePayload */
+        TemplateUpdatePayload: {
+            /** Config */
+            config?: {
+                [key: string]: unknown;
+            } | null;
+            /** Description */
+            description?: string | null;
+            /** Expectedversion */
+            expectedVersion: number;
+            /** Fromconfig */
+            fromConfig?: {
+                [key: string]: unknown;
+            } | null;
+            /** Name */
+            name?: string | null;
         };
         /** TokenConflictInfo */
         TokenConflictInfo: {
@@ -9393,7 +9341,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BackupPassword"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -9402,6 +9354,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_BackupView_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -10584,7 +10545,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["SubscriptionPayload"];
+                "application/json": components["schemas"]["SubscriptionUpdatePayload"];
             };
         };
         responses: {
@@ -10844,7 +10805,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["TemplatePayload"];
+                "application/json": components["schemas"]["TemplateUpdatePayload"];
             };
         };
         responses: {
@@ -14200,6 +14161,59 @@ export interface operations {
             };
         };
     };
+    cdn_settings_api_v1_settings_cdn_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_CdnSettingsView_"];
+                };
+            };
+        };
+    };
+    save_cdn_settings_api_v1_settings_cdn_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CdnSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_CdnSettingsView_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_clash_settings_api_v1_settings_clash_get: {
         parameters: {
             query?: never;
@@ -14269,39 +14283,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_FakeSiteRepoStatus_"];
-                };
-            };
-        };
-    };
-    update_repo_api_v1_settings_fake_sites_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["FakeSiteRepoSettings"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_FakeSiteRepoStatus_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -14980,7 +14961,10 @@ export interface operations {
             query?: {
                 public_url?: string;
             };
-            header?: never;
+            header: {
+                "X-Shion-Setup-Token": string;
+                "X-Shion-Backup-Passphrase": string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -15022,189 +15006,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_SetupStatus_"];
-                };
-            };
-        };
-    };
-    list_files_api_v1_shared_files_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_list_SharedFileSummary__"];
-                };
-            };
-        };
-    };
-    create_file_api_v1_shared_files_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SharedFileCreate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_SharedFileDetail_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    set_directory_visibility_api_v1_shared_files_directory_patch: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SharedDirectoryVisibility"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_SharedDirectoryResult_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_file_api_v1_shared_files__file_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                file_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_SharedFileDetail_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_file_api_v1_shared_files__file_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                file_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_NoneType_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_file_api_v1_shared_files__file_id__patch: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                file_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SharedFileUpdate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_SharedFileDetail_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

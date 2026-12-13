@@ -11,7 +11,6 @@ export type FakeSite = {
   has_cover: boolean;
   revision: string;
 };
-export type FakeSiteRepoSettings = Dto<'FakeSiteRepoSettings'>;
 export type FakeSiteRepoStatus = Dto<'FakeSiteRepoStatus'>;
 export type FakeSiteAccess = {
   address?: string | null;
@@ -62,9 +61,6 @@ export function listFakeSitesApi(signal?: AbortSignal) {
 }
 export function getFakeSiteRepoApi(signal?: AbortSignal) {
   return requestClient.get<FakeSiteRepoStatus>('/settings/fake-sites', undefined, { signal });
-}
-export function updateFakeSiteRepoApi(data: FakeSiteRepoSettings) {
-  return requestClient.put<FakeSiteRepoStatus>('/settings/fake-sites', data);
 }
 export function syncFakeSiteRepoApi() {
   return requestClient.post<{ syncing: boolean; task_id: string }>('/fake-sites/sync');

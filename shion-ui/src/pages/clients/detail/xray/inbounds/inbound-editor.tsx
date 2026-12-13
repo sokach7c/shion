@@ -2,6 +2,7 @@ import {
   Radar01Icon as Radar,
   RadioTowerIcon as RadioTower,
   Settings02Icon as Settings2,
+  ShieldCheckIcon as ShieldCheck,
 } from '@hugeicons/core-free-icons';
 import { useState } from 'react';
 import { ChipToggle, SelectMenu } from '@/components/form/controls';
@@ -9,8 +10,10 @@ import { NumberInput, SecretInput, TextInput } from '@/components/form/fields';
 import { EditorSheet, Row, SettingsCard, SwitchRow } from '@/components/panels/settings';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
+import { SourceFilterField } from '@/features/subscription/source-ip-fields';
 import { cn } from '@/lib/utils';
 import { ServerSecurityCard, TransportCard } from '@/pages/clients/detail/xray/stream-fields';
+import { cleanFilter, disabledFilter } from '@/services/plans/model';
 import { generateShadowsocks2022Password, randomInteger } from '@/services/xray/keys';
 import {
   createInbound,
@@ -77,7 +80,11 @@ export function InboundEditor({
 
   async function submit() {
     // 传输或安全层变化后清理不再适用的流控
-    const next = flow ? draft : { ...draft, flow: '' as const };
+    const next: XrayInbound = {
+      ...draft,
+      flow: flow ? draft.flow : '',
+      ipFilter: cleanFilter(draft.ipFilter ?? disabledFilter),
+    };
     const invalid = validateInbound(next, others);
     if (invalid) return setError(invalid);
     await onSave(next, created, base);
@@ -111,6 +118,7 @@ export function InboundEditor({
                       port: draft.port,
                       tag: draft.tag,
                       remark: draft.remark,
+                      ipFilter: draft.ipFilter,
                     },
                     others,
                     'in',
@@ -299,6 +307,24 @@ export function InboundEditor({
           onChange={(patch) => set(patch)}
         />
       )}
+
+      <SettingsCard
+        title="来源 IP 名单"
+        icon={ShieldCheck}
+        description="入站连接时按真实来源 IP 校验，先于用户 IP 限额和路由规则生效。若套餐或用户也配置了来源名单，连接需同时满足两份名单。"
+      >
+        <Row
+          stacked
+          label="可混填 IP、CIDR 和 GeoIP 分类"
+          hint="跨节点中转连接也受此限制。经过中转或反向代理时，入站看到的是上游节点或反向代理的 IP。"
+          error={fieldError('ipFilter')}
+        >
+          <SourceFilterField
+            filter={draft.ipFilter ?? disabledFilter}
+            onFilter={(ipFilter) => set({ ipFilter: ipFilter ?? disabledFilter })}
+          />
+        </Row>
+      </SettingsCard>
 
       <SettingsCard
         title="流量嗅探"

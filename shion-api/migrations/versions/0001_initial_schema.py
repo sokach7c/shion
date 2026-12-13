@@ -31,6 +31,7 @@ def upgrade():
         sa.Column("condition", sa.Text(), nullable=False, comment="触发条件快照"),
         sa.Column("status", sa.Text(), nullable=False, comment="状态"),
         sa.Column("closed_at", sa.Text(), nullable=True, comment="事件关闭时间"),
+        sa.Column("close_reason", sa.Text(), nullable=True, comment="配置变更关闭原因"),
         sa.Column("trigger_processed", sa.Boolean(), nullable=False, comment="触发通知已登记或跳过"),
         sa.Column("recovery_processed", sa.Boolean(), nullable=False, comment="恢复通知已登记或跳过"),
         sa.Column(
@@ -215,6 +216,7 @@ def upgrade():
         sa.Column("id", sa.BigInteger(), autoincrement=False, nullable=False, comment="主键"),
         sa.Column("certificate_id", sa.BigInteger(), nullable=False, comment="证书 ID"),
         sa.Column("material", sa.Text(), nullable=False, comment="加密证书及私钥"),
+        sa.Column("staging", sa.Boolean(), nullable=False, comment="签发时使用 ACME 测试环境"),
         sa.Column("fingerprint", sa.Text(), nullable=False, comment="证书 SHA256 指纹"),
         sa.Column("domains", sa.JSON(), nullable=False, comment="证书域名 SAN"),
         sa.Column("ip_addresses", sa.JSON(), nullable=False, comment="IP SAN"),
@@ -320,6 +322,7 @@ def upgrade():
         sa.Column("id", sa.BigInteger(), autoincrement=False, nullable=False, comment="主键"),
         sa.Column("name", sa.Text(), nullable=False, comment="模板名称"),
         sa.Column("description", sa.Text(), nullable=False, comment="模板说明"),
+        sa.Column("version", sa.Integer(), server_default=sa.text("1"), nullable=False, comment="并发版本号"),
         sa.Column("config", sa.Text(), nullable=False, comment="模板配置密文"),
         sa.Column("created_at", sa.Text(), nullable=False, comment="创建时间"),
         sa.Column("updated_at", sa.Text(), nullable=False, comment="更新时间"),
@@ -465,8 +468,16 @@ def upgrade():
         sa.Column("expires_at", sa.Text(), nullable=True, comment="到期时间"),
         sa.Column("auto_renew", sa.Boolean(), nullable=False, comment="自动续费标记"),
         sa.Column("traffic_limit_bytes", sa.BigInteger(), nullable=True, comment="流量额度（字节）"),
-        sa.Column("traffic_block_percent", sa.Integer(), nullable=False, comment="新入站阻断阈值（额度百分比）"),
+        sa.Column(
+            "traffic_block_percent", sa.Integer(), nullable=False, comment="新入站阻断阈值（额度百分比，可超过 100）"
+        ),
         sa.Column("traffic_reset_day", sa.SmallInteger(), nullable=False, comment="流量重置日"),
+        sa.Column(
+            "traffic_count_mode",
+            sa.String(length=16),
+            nullable=False,
+            comment="网卡流量统计方式：one_way 单向取上下行较大者，two_way 双向相加",
+        ),
         sa.Column("enabled", sa.Boolean(), nullable=False, comment="接入开关"),
         sa.Column("maintenance", sa.Boolean(), nullable=False, comment="维护标记"),
         sa.Column("connection_mode", sa.String(length=16), nullable=False, comment="连接方式"),
@@ -550,6 +561,7 @@ def upgrade():
     op.create_index("ix_logs_status_created_at", "logs", ["status", "created_at"], unique=False)
     op.create_table(
         "metric_ingest_states",
+        sa.Column("label_window", sa.JSON(), nullable=True, comment="展示标签预算窗口"),
         sa.Column("client_id", sa.BigInteger(), autoincrement=False, nullable=False, comment="客户端"),
         sa.Column("config_revision", sa.BigInteger(), nullable=False, comment="目标配置修订"),
         sa.Column("applied_revision", sa.BigInteger(), nullable=True, comment="确认配置修订"),
@@ -656,6 +668,7 @@ def upgrade():
         sa.Column("tags", sa.JSON().with_variant(postgresql.JSONB(), "postgresql"), nullable=False, comment="稳定标签"),
         sa.Column("label_id", sa.BigInteger(), nullable=True, comment="最新展示标签"),
         sa.Column("latest_value", sa.Numeric().with_variant(sa.Text(), "sqlite"), nullable=True, comment="最新有效值"),
+        sa.Column("alert_samples", sa.JSON(), nullable=True, comment="告警连续性评估短窗样本"),
         sa.Column("sampled_at", sa.Text(), nullable=True, comment="最后采样时间"),
         sa.Column("status", sa.String(length=24), nullable=False, comment="采样状态"),
         sa.Column("counter_epoch", sa.String(length=128), nullable=True, comment="计数代次"),
@@ -789,6 +802,13 @@ def upgrade():
         sa.UniqueConstraint("token_hash", name=op.f("uq_portal_credentials_token_hash")),
     )
     op.create_table(
+        "retired_ledgers",
+        sa.Column("client_id", sa.BigInteger(), nullable=False, comment="客户端 ID"),
+        sa.Column("generation", sa.String(length=32), nullable=False, comment="已退役流量账本代次"),
+        sa.PrimaryKeyConstraint("client_id", "generation", name=op.f("pk_retired_ledgers")),
+        comment="禁止旧账本代次重新绑定",
+    )
+    op.create_table(
         "schedules",
         sa.Column("id", sa.BigInteger(), autoincrement=False, nullable=False, comment="主键"),
         sa.Column("key", sa.String(length=64), nullable=False, comment="标识"),
@@ -838,26 +858,6 @@ def upgrade():
         sa.PrimaryKeyConstraint("id", name=op.f("pk_settings")),
         sa.UniqueConstraint("key", name=op.f("uq_settings_key")),
         comment="系统设置",
-    )
-    op.create_table(
-        "shared_files",
-        sa.Column("id", sa.BigInteger(), autoincrement=False, nullable=False, comment="主键"),
-        sa.Column("path", sa.String(length=255), nullable=False, comment="规范化相对路径"),
-        sa.Column("path_key", sa.String(length=255), nullable=False, comment="小写路径唯一键"),
-        sa.Column("name", sa.String(length=120), nullable=False, comment="展示名称"),
-        sa.Column("format", sa.String(length=16), nullable=False, comment="正文格式"),
-        sa.Column("description", sa.String(length=255), nullable=False, comment="备注说明"),
-        sa.Column("content_secret", sa.Text(), nullable=False, comment="加密文件正文"),
-        sa.Column("size_bytes", sa.Integer(), nullable=False, comment="正文 UTF-8 字节数"),
-        sa.Column("content_sha256", sa.String(length=64), nullable=False, comment="正文 SHA256 摘要"),
-        sa.Column("enabled", sa.Boolean(), nullable=False, comment="公开访问标记"),
-        sa.Column("last_accessed_at", sa.Text(), nullable=True, comment="最近公开访问时间"),
-        sa.Column("created_at", sa.Text(), nullable=False, comment="创建时间"),
-        sa.Column("updated_at", sa.Text(), nullable=False, comment="更新时间"),
-        sa.CheckConstraint("format IN ('yaml', 'json', 'plaintext')", name="ck_shared_files_format"),
-        sa.PrimaryKeyConstraint("id", name=op.f("pk_shared_files")),
-        sa.UniqueConstraint("path_key", name=op.f("uq_shared_files_path_key")),
-        comment="共享配置文件",
     )
     op.create_table(
         "subscription_links",
@@ -1150,10 +1150,10 @@ def downgrade():
     op.drop_table("user_credentials")
     op.drop_table("tasks")
     op.drop_table("subscription_links")
-    op.drop_table("shared_files")
     op.drop_table("settings")
     op.drop_table("sessions")
     op.drop_table("schedules")
+    op.drop_table("retired_ledgers")
     op.drop_table("portal_credentials")
     op.drop_table("plans")
     op.drop_table("plan_usage")

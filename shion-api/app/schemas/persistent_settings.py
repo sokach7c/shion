@@ -4,7 +4,6 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.schemas.fake_sites import FakeSiteRepoSettings
 from app.schemas.system_settings import AccessSettings, AgentUpdateSettings, GeoSettings, TurnstileConfig
 
 
@@ -42,6 +41,7 @@ class GeoFileStatus(BaseModel):
 
 
 class GeoDataSetting(GeoSettings):
+    model_config = ConfigDict(extra="ignore")
     revision: str = ""
     files: dict[str, GeoFileStatus] = Field(default_factory=dict)
 
@@ -61,7 +61,8 @@ class AgentReleaseSetting(AgentUpdateSettings):
     snapshot: ReleaseSnapshot = Field(default_factory=ReleaseSnapshot)
 
 
-class FakeSiteRepoSetting(FakeSiteRepoSettings):
+class FakeSiteRepoSetting(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     synced_at: str | None = None
     revision: str = ""
     site_count: int = 0

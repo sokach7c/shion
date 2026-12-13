@@ -191,7 +191,6 @@ function outboundStream(outbound: XrayOutbound): Json | undefined {
       tlsSettings: compact({
         serverName: outbound.tls.serverName,
         alpn: ['h3'],
-        allowInsecure: outbound.tls.allowInsecure || undefined,
       }),
     };
   }
@@ -206,7 +205,6 @@ function outboundStream(outbound: XrayOutbound): Json | undefined {
       serverName: outbound.tls.serverName,
       fingerprint: outbound.tls.fingerprint,
       alpn: outbound.tls.alpn,
-      allowInsecure: outbound.tls.allowInsecure || undefined,
     });
   }
   if (outbound.security === 'reality') {
@@ -224,38 +222,37 @@ function outboundSettings(outbound: XrayOutbound): Json {
     case 'blackhole':
       return {};
     case 'vless':
-      return {
-        vnext: [{ ...server, users: [compact({ id: outbound.secret, encryption: 'none', flow: outbound.flow })] }],
-      };
+      return compact({ ...server, id: outbound.secret, encryption: 'none', flow: outbound.flow });
     case 'vmess':
-      return { vnext: [{ ...server, users: [{ id: outbound.secret, security: 'auto' }] }] };
+      return { ...server, id: outbound.secret, security: 'auto' };
     case 'trojan':
-      return { servers: [{ ...server, password: outbound.secret }] };
+      return { ...server, password: outbound.secret };
     case 'shadowsocks':
-      return { servers: [{ ...server, method: outbound.method, password: outbound.secret }] };
+      return { ...server, method: outbound.method, password: outbound.secret };
     case 'hysteria':
       return { version: 2, ...server };
     case 'socks':
     case 'http':
-      return {
-        servers: [
-          { ...server, ...(outbound.username ? { users: [{ user: outbound.username, pass: outbound.secret }] } : {}) },
-        ],
-      };
+      return { ...server, ...(outbound.username ? { user: outbound.username, pass: outbound.secret } : {}) };
   }
 }
 
 export function buildOutbound(outbound: XrayOutbound, freedomStrategy = ''): Json {
+  const settings = outboundSettings(outbound);
+  if (outbound.mux.enabled && ['vless', 'vmess'].includes(outbound.protocol)) {
+    settings.multiplex = { concurrency: outbound.mux.concurrency };
+  }
   return compact({
     tag: outbound.tag,
     protocol: outbound.protocol,
     sendThrough: outbound.sendThrough || undefined,
-    settings: outboundSettings(outbound),
+    settings,
+    targetStrategy:
+      outbound.protocol === 'wireguard' ? (outbound.tag === 'warp-v4' ? 'ForceIPv4v6' : 'ForceIPv6v4') : undefined,
     streamSettings:
       outbound.protocol === 'freedom'
         ? { sockopt: { domainStrategy: freedomStrategy || outbound.domainStrategy } }
         : outboundStream(outbound),
-    mux: outbound.mux.enabled ? { enabled: true, concurrency: outbound.mux.concurrency } : undefined,
   });
 }
 
@@ -274,7 +271,7 @@ export function buildRule(rule: RoutingRule): Json {
 }
 
 /** 托管字段，高级 JSON 不允许覆盖。 */
-const MANAGED_KEYS = ['inbounds', 'outbounds', 'routing', 'api', 'metrics', '_shion'];
+const ADVANCED_KEYS = ['log', 'dns', 'policy', 'stats', 'fakeDns', 'observatory', 'burstObservatory', 'version'];
 
 /** 生成最终 Xray 配置：内置阻断 / 直连规则先于用户规则，默认出站排在首位。 */
 export function generateConfig(config: XrayConfig): GeneratedConfig {
@@ -385,8 +382,8 @@ export function generateConfig(config: XrayConfig): GeneratedConfig {
 
   const extra = parse<Json>(settings.advancedJson, {});
   for (const [key, value] of Object.entries(extra)) {
-    if (MANAGED_KEYS.includes(key)) {
-      warnings.push(`高级 JSON 中的 ${key} 由表单管理，已忽略。`);
+    if (!ADVANCED_KEYS.includes(key)) {
+      warnings.push(`高级 JSON 中的 ${key} 未知或由表单管理，无法保存。`);
       continue;
     }
     const current = json[key];

@@ -27,9 +27,10 @@ import { FormDialogBody, FormDialogContent } from '@/components/form/form-dialog
 import { Button } from '@/components/ui/button';
 import { DialogRoot } from '@/components/ui/dialog';
 import { InboundFieldRow } from '@/features/subscription/inbound-form';
-import { cleanFilter, SourceFilterField, sourceIPError } from '@/features/subscription/source-ip-fields';
+import { SourceFilterField } from '@/features/subscription/source-ip-fields';
 import { cn } from '@/lib/utils';
 import {
+  cleanFilter,
   DAY,
   digitsOnly,
   type IPFilter,
@@ -41,6 +42,7 @@ import {
   type PlanInbound,
   type ProxyPlan,
   type ProxyUser,
+  sourceIPError,
   type UserPlan,
   type UserPlanPayload,
 } from '@/services/plans/model';

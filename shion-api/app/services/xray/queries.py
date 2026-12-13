@@ -27,10 +27,19 @@ async def latest_many(db: AsyncSession, model, client_ids=None, statuses=None):
     return {row.client_id: row for row in await db.scalars(select(model).where(model.id.in_(ids)))}
 
 
-async def protected_publications(db: AsyncSession):
+async def versions_by_pair(db: AsyncSession, pairs):
+    if not pairs:
+        return {}
+    rows = await db.scalars(select(XrayVersion).where(tuple_(XrayVersion.client_id, XrayVersion.version).in_(pairs)))
+    return {(row.client_id, row.version): row for row in rows}
+
+
+async def protected_publications(db: AsyncSession, *, targets=None, applied=None):
     """引用校验与清理共用：目标、最近成功、未决执行及持久化运行/缓存指针。"""
-    targets = await latest_many(db, XrayPublication)
-    applied = await latest_many(db, XrayPublication, statuses={"applied"})
+    if targets is None:
+        targets = await latest_many(db, XrayPublication)
+    if applied is None:
+        applied = await latest_many(db, XrayPublication, statuses={"applied"})
     cached = await latest_many(db, XrayPublication, statuses={"applied", "cached"})
     rows = {p.id: p for p in [*targets.values(), *applied.values(), *cached.values()]}
     for p in await db.scalars(

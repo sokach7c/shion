@@ -21,10 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app.services.fleet.clients as _clients_service
 import app.services.fleet.releases as _agent_releases
 import app.services.system.storage as _system_storage
-from app.common.errors import Conflict
+from app.common.errors import AgentResponseError, Conflict
 from app.models import Task
 from app.services.fleet.installation import release
 from app.services.fleet.maintenance import client_task
+from app.services.fleet.transport import AgentRequestNotSent
 from app.services.fleet.upgrade_errors import REASONS, STAGES
 from app.services.system.tasks import TaskFailure, TaskState, record
 
@@ -188,9 +189,11 @@ async def perform(state: UpgradeState, payload):
     try:
         logger.debug("Agent 升级指令发送中：客户端={}，目标版本={}", client_id, target)
         result = await state.transport.call(client_id, "POST", "/api/v1/agent/upgrade", body, stream=True, timeout=360)
-    except Conflict:
+    except AgentResponseError as exc:
+        raise TaskFailure("agent_upgrade_rejected", f"Agent 拒绝升级指令（HTTP {exc.status}）") from exc
+    except AgentRequestNotSent:
         raise
-    except Exception as exc:  # noqa: BLE001 - disconnect can occur after binary replacement
+    except (ConnectionError, TimeoutError) as exc:
         logger.opt(exception=True).warning(
             "Agent 升级指令回执未确认，继续等待版本上报：客户端={}，异常={}", client_id, type(exc).__name__
         )

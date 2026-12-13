@@ -154,6 +154,13 @@ class PlanUsage(EntityMixin, Base):
     reported_at: Mapped[str | None] = mapped_column(UTCText(), comment="最近回执时间")
 
 
+class RetiredLedger(Base):
+    __tablename__ = "retired_ledgers"
+    __table_args__ = {"comment": "禁止旧账本代次重新绑定"}
+    client_id: Mapped[str] = mapped_column(SnowflakeID(), primary_key=True, comment="客户端 ID")
+    generation: Mapped[str] = mapped_column(String(32), primary_key=True, comment="已退役流量账本代次")
+
+
 class ClientAuthorization(TimestampMixin, Base):
     __tablename__ = "client_authorizations"
     __table_args__ = (

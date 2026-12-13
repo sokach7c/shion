@@ -11,19 +11,17 @@ import { TableSearch } from '@/components/table/table-toolbar';
 import { Button } from '@/components/ui/button';
 import { SegmentFilter } from '@/components/ui/segmented';
 import { InboundFieldRow } from '@/features/subscription/inbound-form';
+import { SourceFilterField } from '@/features/subscription/source-ip-fields';
+import { cn } from '@/lib/utils';
 import {
   cleanFilter,
   disabledFilter,
-  SourceFilterField,
-  sourceIPError,
-} from '@/features/subscription/source-ip-fields';
-import { cn } from '@/lib/utils';
-import {
   isPlanDecimal,
   modeFactor,
   modeLabel,
   type PlanInbound,
   type ProxyPlan,
+  sourceIPError,
   type TrafficMode,
 } from '@/services/plans/model';
 import { planActions } from '@/services/plans/queries';

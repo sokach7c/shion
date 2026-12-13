@@ -24,6 +24,7 @@ CLIENT_FIELDS = {
     "traffic_limit_bytes": "客户端流量额度（字节）",
     "traffic_block_percent": "新入站阻断阈值（%）",
     "traffic_reset_day": "流量重置日",
+    "traffic_count_mode": "流量统计方式",
     "color": "颜色",
     "is_favorite": "是否收藏",
     "enabled": "是否启用",

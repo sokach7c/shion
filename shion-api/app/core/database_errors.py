@@ -14,11 +14,14 @@ from sqlalchemy.exc import DBAPIError
 
 
 class SchemaMismatchError(RuntimeError):
-    """Database schema is missing tables or columns declared by application ORM models."""
+    """Database schema is missing tables, columns or unique indexes declared by application ORM models."""
 
-    def __init__(self, missing_tables: list[str], missing_columns: list[str]) -> None:
+    def __init__(
+        self, missing_tables: list[str], missing_columns: list[str], missing_indexes: tuple[str, ...] = ()
+    ) -> None:
         self.missing_tables = tuple(missing_tables)
         self.missing_columns = tuple(missing_columns)
+        self.missing_indexes = missing_indexes
         super().__init__(self.summary())
 
     def summary(self) -> str:
@@ -31,6 +34,8 @@ class SchemaMismatchError(RuntimeError):
             parts.append(f"缺少表：{format_items(self.missing_tables)}")
         if self.missing_columns:
             parts.append(f"缺少字段：{format_items(self.missing_columns)}")
+        if self.missing_indexes:
+            parts.append(f"缺少唯一索引：{format_items(self.missing_indexes)}")
         return "；".join(parts)
 
 

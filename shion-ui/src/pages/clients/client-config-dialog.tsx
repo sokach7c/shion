@@ -67,6 +67,7 @@ type Draft = {
   trafficLimit: string;
   blockPercent: string;
   resetDay: string;
+  countMode: ClientConfig['trafficCountMode'];
 };
 
 type Invalid = { field?: keyof Draft; message?: string };
@@ -142,9 +143,10 @@ function toDraft(config: ClientConfig): Draft {
     agentAddress: config.agentAddress,
     showIpv6: config.showIpv6,
     enabled: config.enabled,
-    trafficLimit: config.trafficLimitBytes == null ? '' : bytesToGiB(config.trafficLimitBytes),
-    blockPercent: config.trafficBlockPercent ? String(config.trafficBlockPercent) : '',
+    trafficLimit: config.trafficLimitBytes == null ? '0' : bytesToGiB(config.trafficLimitBytes),
+    blockPercent: String(config.trafficBlockPercent),
     resetDay: String(config.trafficResetDay),
+    countMode: config.trafficCountMode,
   };
 }
 
@@ -248,6 +250,7 @@ function parse(draft: Draft, initial: ClientConfig): { value?: ClientConfig } & 
       trafficLimitBytes,
       trafficBlockPercent,
       trafficResetDay: resetDay,
+      trafficCountMode: draft.countMode,
       maintenance: initial.maintenance,
       sortOrder: initial.sortOrder,
     },
@@ -570,7 +573,7 @@ function ServerConfigForm({
 
           <ComposeSection
             label="流量周期"
-            help="未设置阻断阈值时，限额只用于展示和提醒。设置后，Xray 转发流量超过阈值将拒绝该客户端所有入站的新请求，已有连接继续计量。"
+            help="按网卡流量统计（不含回环与虚拟网卡）。阈值为 0 时限额只用于展示和提醒；设置后，统计流量超过「限额 × 阈值%」将拒绝该客户端所有入站的新请求，已有连接不受影响。"
           >
             <Sentence>
               <span>每月</span>
@@ -587,28 +590,39 @@ function ServerConfigForm({
                 inputMode="decimal"
                 value={draft.trafficLimit}
                 onChange={(e) => set('trafficLimit', e.target.value)}
-                placeholder="不限"
-                aria-label="流量限额（GiB）"
+                placeholder="0"
+                aria-label="流量限额（GiB，0 为不限）"
                 aria-invalid={bad('trafficLimit')}
                 className="w-20"
               />
-              <span>GiB</span>
+              <span>GiB，按</span>
+              <SegmentFilter
+                value={draft.countMode}
+                onChange={(value) => set('countMode', value)}
+                label="流量统计方式"
+                options={[
+                  { value: 'one_way', label: '单向' },
+                  { value: 'two_way', label: '双向' },
+                ]}
+              />
+              <span>统计</span>
             </Sentence>
             <Sentence>
-              <span>超过限额的</span>
+              <span>用量达到限额的</span>
               <InlineInput
                 inputMode="numeric"
                 value={draft.blockPercent}
                 onChange={(e) => set('blockPercent', e.target.value)}
-                placeholder="不阻断"
-                aria-label="入站阻断阈值（限额百分比）"
+                placeholder="0"
+                aria-label="入站阻断阈值（限额百分比，0 为不阻断）"
                 aria-invalid={bad('blockPercent')}
                 className="w-20"
               />
               <span>% 后拒绝新请求</span>
             </Sentence>
-            <p className="text-12 text-fg-3">
-              限额留空或填 0 表示不限量，阈值留空或填 0 表示不阻断；当月不存在该日期时使用最后一天。
+            <p className="text-12 text-pretty text-fg-3">
+              限额填 0 表示不限量，阈值填 0 表示不阻断，阈值可超过 100（如 110 表示超出限额 10%
+              后阻断）。单向取上行、下行中较大的一方，双向为两者相加（约为单向的两倍）。当月不存在重置日时使用最后一天。
             </p>
           </ComposeSection>
         </div>

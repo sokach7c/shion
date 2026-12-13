@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import re
 from datetime import UTC, datetime
 from typing import Any, TypeGuard
@@ -74,6 +75,52 @@ def parse_date_like_seconds(value: str) -> int | None:
 
 class ParseError(ValueError):
     pass
+
+
+class UnsupportedTransport(ParseError):
+    pass
+
+
+MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+MAX_FIELD_LENGTH = 65536
+MAX_ENTRIES = 10000
+
+
+def validate_tree(root: Any, *, finite: bool = True) -> None:
+    count = size = 0
+    active: set[int] = set()
+
+    def visit(value: Any, depth: int) -> None:
+        nonlocal count, size
+        count += 1
+        if depth > 64 or count > 200000 or id(value) in active:
+            raise ParseError("配置嵌套、循环引用或节点数量超出限制")
+        if isinstance(value, str):
+            if len(value) > MAX_FIELD_LENGTH:
+                raise ParseError("字段过长")
+            size += len(value.encode())
+            if size > MAX_OUTPUT_BYTES:
+                raise ParseError("配置展开后超出限制")
+        elif isinstance(value, (list, dict)):
+            active.add(id(value))
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if not isinstance(key, str):
+                        raise ParseError("配置键必须是字符串")
+                    visit(key, depth + 1)
+                    visit(child, depth + 1)
+            else:
+                for child in value:
+                    visit(child, depth + 1)
+            active.remove(id(value))
+        elif finite and isinstance(value, float) and not math.isfinite(value):
+            raise ParseError("数值必须有限")
+        elif isinstance(value, int) and value.bit_length() > 256:
+            raise ParseError("整数超出限制")
+        elif value is not None and not isinstance(value, (int, float)):
+            raise ParseError("不支持的配置值类型")
+
+    visit(root, 0)
 
 
 # ---- URI 编解码 ----
@@ -193,11 +240,10 @@ def parse_json_string_map(text: str) -> dict[str, str] | None:
 
 
 def js_parse_int(value: Any) -> int | None:
-    """parseInt(x, 10)：解析前导整数，失败返回 None。"""
     if is_int(value):
         return value
-    match = re.match(r"^\s*([+-]?\d+)", str(value) if value is not None else "")
-    return int(match[1]) if match else None
+    text = str(value).strip()
+    return int(text) if re.fullmatch(r"[0-9]{1,16}", text) else None
 
 
 def js_number(value: Any) -> float | None:
@@ -248,7 +294,7 @@ def parse_boolish(value: Any, empty_true: bool = False) -> bool | None:
 
 
 def normalize_ports_spec(value: str) -> str:
-    return re.sub(r"\s+", "", re.sub(r"[;/]", ",", value.strip()))
+    return ",".join(part.strip() for part in re.split(r"[;/,]", value))
 
 
 def normalize_ports_spec_value(value: Any) -> str | None:
@@ -262,9 +308,7 @@ def normalize_ports_spec_value(value: Any) -> str | None:
 def parse_port_number(value: Any) -> int | None:
     if is_int(value):
         port = value
-    elif isinstance(value, float) and value.is_integer():
-        port = int(value)
-    elif isinstance(value, str) and value.strip().isdigit():
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]{1,5}", value.strip()):
         port = int(value.strip())
     else:
         return None
@@ -273,20 +317,16 @@ def parse_port_number(value: Any) -> int | None:
 
 def pick_stable_port_from_ports(ports: str) -> int:
     segments: list[tuple[int, int]] = []
-    for part in [p.strip() for p in normalize_ports_spec(ports).split(",") if p.strip()]:
-        if part.isdigit():
-            port = int(part)
-            if 1 <= port <= 65535:
-                segments.append((port, port))
-            continue
-        match = re.fullmatch(r"(\d+)-(\d+)", part)
-        if match:
-            low, high = int(match[1]), int(match[2])
-            if low >= 1 and high <= 65535 and low <= high:
-                segments.append((low, high))
+    for part in normalize_ports_spec(ports).split(","):
+        start, separator, end = part.partition("-")
+        low = parse_port_number(start)
+        high = parse_port_number(end) if separator else low
+        if not low or not high or low > high:
+            raise ParseError("端口跳跃范围无效")
+        segments.append((low, high))
     if any(low <= 443 <= high for low, high in segments):
         return 443
-    return segments[0][0] if segments else 443
+    return segments[0][0]
 
 
 # ---- 中立 URL 拆分 ----
@@ -327,6 +367,8 @@ class NeutralUrl:
             else:
                 self.username = user_info
         self.hostname, self.port = "", ""
+        if host_port.endswith(":"):
+            raise ParseError("无效的端口号")
         if host_port.startswith("["):
             end = host_port.find("]")
             if end == -1:

@@ -128,10 +128,12 @@ async def list_items(state: CertificateState):
                     "deployments": deployments,
                     "status": status,
                     "operation": ("issue" if task.kind.endswith("issue") else "deploy") if task else None,
+                    "version_staging": bool(v and v.staging),
                     "needs_reissue": bool(
                         v
                         and (
-                            set(v.domains) != set(c.domains)
+                            v.staging != c.staging
+                            or set(v.domains) != set(c.domains)
                             or set(v.ip_addresses) != set(c.ip_addresses)
                             or (
                                 c.source == "self_signed"
@@ -217,7 +219,9 @@ async def download(state: CertificateState, cid, kind):
         v = await session.get(CertificateVersion, c.current_version_id) if c.current_version_id else None
         if v is None:
             raise Conflict("尚未签发或导入证书")
-        material = v.material
+        from app.services.certificates.issuer import parse_material
+
+        material = parse_material(v.material["fullchain"], v.material["private_key"], allow_expired=True)
     if kind != "bundle":
         return material["fullchain" if kind == "fullchain" else "private_key"].encode()
     out = io.BytesIO()

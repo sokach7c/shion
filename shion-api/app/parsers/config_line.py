@@ -29,7 +29,22 @@ def tokenize_config_line(line: str) -> tuple[str, str, str, int, dict[str, str],
     if index <= 0:
         raise ParseError("无效的配置行格式")
     name = strip_quotes(line[:index])
-    tokens = [t.strip() for t in line[index + 1 :].split(",") if t.strip()]
+    tokens: list[str] = []
+    start = index + 1
+    quote = ""
+    for position in range(start, len(line)):
+        char = line[position]
+        if quote:
+            if char == quote and line[position - 1] != "\\":
+                quote = ""
+        elif char in "'\"" and (position == start or line[position - 1] in "= \t"):
+            quote = char
+        elif char == ",":
+            tokens.append(line[start:position].strip())
+            start = position + 1
+    if quote:
+        raise ParseError("配置行引号未闭合")
+    tokens.append(line[start:].strip())
     if len(tokens) < 3:
         raise ParseError("配置行缺少类型/地址/端口")
     kind = tokens[0].lower()
@@ -40,13 +55,18 @@ def tokenize_config_line(line: str) -> tuple[str, str, str, int, dict[str, str],
     params: dict[str, str] = {}
     extras: list[str] = []
     for token in tokens[3:]:
-        if "=" not in token:
+        if "=" not in token or token.startswith(("'", '"')):
             extras.append(strip_quotes(token))
             continue
         key, value = token.split("=", 1)
         key = key.strip().lower()
         if key:
             value = strip_quotes(value)
+            if (
+                key in ("tls", "over-tls", "tls-verification", "skip-cert-verify", "insecure")
+                and parse_boolish(value) is None
+            ):
+                raise ParseError("TLS 布尔字段无效")
             params[key] = value
             params.setdefault(key.replace("_", "-"), value)
             params.setdefault(key.replace("-", "_"), value)
@@ -96,17 +116,16 @@ def apply_common_params(node: Json, params: dict[str, str]) -> None:
     if (skip := infer_skip_cert_verify(params)) is not None:
         node["skip-cert-verify"] = skip
     fingerprint = (
-        params.get("tls-fingerprint")
-        or params.get("server-cert-fingerprint-sha256")
-        or params.get("server-fingerprint")
-        or params.get("fingerprint")
-        or params.get("fp")
+        params.get("tls-fingerprint") or params.get("server-cert-fingerprint-sha256") or params.get("tls-cert-sha256")
     )
     if fingerprint:
-        node["fingerprint" if node["type"] == "hysteria2" else "tls-fingerprint"] = fingerprint
-    for key in ("tls-cert-sha256", "tls-pubkey-sha256"):
-        if value := params.get(key) or params.get(key.replace("-", "_")):
-            node[key] = value
+        node["fingerprint"] = fingerprint
+    if params.get("tls-pubkey-sha256"):
+        raise ParseError("无法等价转换服务器公钥固定")
+    if params.get("server-fingerprint"):
+        if node["type"] != "ssh":
+            raise ParseError("主机指纹仅适用于 SSH")
+        node["server-fingerprint"] = params["server-fingerprint"]
     if (
         value := boolish(params.get("disable-sni") or params.get("disable_sni") or params.get("disablesni"))
     ) is not None:
@@ -356,7 +375,7 @@ def _vmess(name: str, host: str, port: int, params: dict[str, str], extras: list
         "tls": boolish(params.get("tls")) is True or boolish(params.get("over-tls")) is True,
         "servername": _sni(params), "skip-cert-verify": infer_skip_cert_verify(params),
     }  # fmt: skip
-    if fp := params.get("tls-fingerprint") or params.get("server-cert-fingerprint-sha256") or params.get("fp"):
+    if fp := params.get("fp"):
         node["client-fingerprint"] = fp
     apply_transport(
         node,
@@ -557,6 +576,27 @@ def clean_none(value: Any) -> Any:
 
 def parse_config_line_raw(line: str) -> Json:
     name, kind, host, port, params, extras = tokenize_config_line(line)
+    if "security" in params:
+        security = params["security"].lower()
+        if security not in ("tls", "none", "reality"):
+            raise ParseError("security 模式无效")
+        if security == "reality" and (
+            kind != "vless" or not any(params.get(key) for key in ("public-key", "publickey", "pbk"))
+        ):
+            raise ParseError("Reality 需要 VLESS 公钥")
+        if security != "none":
+            params["tls"] = "true"
+    if kind not in ("vless", "vmess", "trojan", "anytls") and any(
+        key in params for key in ("transport", "network", "ws", "ws-path", "grpc-service-name", "pbk", "reality")
+    ):
+        raise ParseError("该协议不支持指定的传输或 Reality 参数")
+    if kind in ("ss", "ssh", "snell", "wireguard", "socks4") and (
+        boolish(params.get("tls")) or boolish(params.get("over-tls"))
+    ):
+        raise ParseError("该协议不支持指定的 TLS 参数")
+    if kind in ("socks", "socks5", "socks4", "socks5+tls", "socks5-tls", "http", "https", "ssh") and len(extras) == 2:
+        params.setdefault("username", extras[0])
+        params.setdefault("password", extras[1])
     if kind in ("socks", "socks5", "socks4", "socks5+tls", "socks5-tls"):
         if kind in ("socks5+tls", "socks5-tls"):
             params = {**params, "tls": params.get("tls") or params.get("over-tls") or "true"}

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 from app.services.system.tasks import TaskFailure
 
@@ -16,10 +17,19 @@ FIELDS = {
 }
 
 
-class DnsBackend(Protocol):
-    def upsert_txt(self, fqdn: str, content: str) -> None: ...
+class DnsBackend(ABC):
+    remaining_time: Callable[[], float] | None = None
+    _timeout: float
 
-    def delete_txt(self, fqdn: str, content: str | None = None) -> None: ...
+    @property
+    def request_timeout(self) -> float:
+        return min(self._timeout, self.remaining_time()) if self.remaining_time else self._timeout
+
+    @abstractmethod
+    def upsert_txt(self, fqdn: str, content: str) -> str | None: ...
+
+    @abstractmethod
+    def delete_txt(self, fqdn: str, record_id: str) -> None: ...
 
 
 def require_fields(provider: str, credentials: dict) -> dict[str, str]:

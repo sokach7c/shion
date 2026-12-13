@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.links import SubscriptionFormat
+from app.schemas.system_settings import DEFAULT_CDN_PREFIX, CdnPreset, CdnSettings
 
 MAX_CONTENT_LENGTH = 10 * 1024 * 1024
 
@@ -86,6 +87,25 @@ class TemplatePayload(NamedPayload):
     fromConfig: dict[str, Any] | None = None
 
 
+class SubscriptionCdnSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=False, strict=True)
+    baseUrl: str = Field(default=DEFAULT_CDN_PREFIX, max_length=2048)
+    directDownload: bool = Field(default=False, strict=True)
+
+    @field_validator("baseUrl")
+    @classmethod
+    def valid_base_url(cls, value: str) -> str:
+        return CdnSettings.valid_base_url(value)
+
+    @model_validator(mode="after")
+    def require_base_url_when_enabled(self):
+        if self.enabled and not self.baseUrl:
+            raise ValueError("开启 CDN 加速时必须填写加速地址前缀")
+        return self
+
+
 class SubscriptionPayload(NamedPayload):
     name: str | None = Field(default=None, max_length=100)
     urls: list[Annotated[str, Field(max_length=32768)]] | None = Field(default=None, max_length=32)
@@ -94,6 +114,15 @@ class SubscriptionPayload(NamedPayload):
     subscriptionInfo: dict[str, Any] | None = None
     autoUpdateInterval: int | None = Field(default=None, ge=360, le=31536000)
     smartNodeMatchingEnabled: bool | None = None
+    cdn: SubscriptionCdnSettings | None = None
+
+
+class TemplateUpdatePayload(TemplatePayload):
+    expectedVersion: int = Field(ge=1, strict=True)
+
+
+class SubscriptionUpdatePayload(SubscriptionPayload):
+    expectedVersion: int = Field(ge=1, strict=True)
 
 
 class ParseResult(BaseModel):
@@ -235,6 +264,7 @@ class TemplateConfig(BaseModel):
 
 
 class TemplateSummary(BaseModel):
+    version: int
     id: str
     name: str
     description: str
@@ -263,6 +293,7 @@ class AutoUpdateState(BaseModel):
 
 
 class SubscriptionSummary(BaseModel):
+    version: int
     id: str
     name: str
     token: str
@@ -273,6 +304,7 @@ class SubscriptionSummary(BaseModel):
     sourceCount: int
     autoUpdateInterval: int | None
     smartNodeMatchingEnabled: bool
+    cdn: SubscriptionCdnSettings = Field(default_factory=SubscriptionCdnSettings)
     subscriptionInfo: SubscriptionInfo
     cacheExpiresAt: str | None
     lastAccessedAt: str | None
@@ -344,6 +376,7 @@ class ClashMeta(BaseModel):
     ruleCategories: dict[str, dict[str, Any]]
     curatedRules: list[dict[str, Any]]
     regions: list[dict[str, str]]
+    cdnPresets: list[CdnPreset]
 
 
 class SourceSecuritySettings(BaseModel):

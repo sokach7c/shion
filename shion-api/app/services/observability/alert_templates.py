@@ -151,10 +151,15 @@ def sample_context(phase: str) -> dict:
 
 def render_notification(templates: dict | None, phase: str, context: dict) -> dict:
     templates = templates or {}
-    return {
-        part: render_text(templates.get(f"{phase}_{part}") or DEFAULTS[f"{phase}_{part}"], context, limit)
-        for part, limit in LIMITS.items()
-    }
+    result = {}
+    for part, limit in LIMITS.items():
+        key = f"{phase}_{part}"
+        source = templates.get(key) or DEFAULTS[key]
+        values = context
+        if part == "title" and source == DEFAULTS[key]:
+            values = {**context, "client_name": context["client_name"][:92], "rule_name": context["rule_name"][:100]}
+        result[part] = render_text(source, values, limit)
+    return result
 
 
 def validate_templates(templates: dict) -> None:

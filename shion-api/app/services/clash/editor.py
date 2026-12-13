@@ -10,6 +10,7 @@ from app.parsers.nodes import is_subscription_info_node_name
 from app.parsers.util import Json, is_record
 from app.parsers.yaml_io import config_to_yaml
 from app.services.clash.builder.defaults import (
+    DEFAULT_BASE_CONFIG_YAML,
     DEFAULTS,
     TEMPLATE_CONFIG_SCHEMA,
     default_user_config,
@@ -27,6 +28,7 @@ from app.services.clash.builder.subscription_config import (
     build_generate_options,
     build_proxy_providers,
     effective_test_options,
+    parse_cdn_config,
     resolve_node_name_filter,
 )
 from app.services.clash.builder.template_config import ensure_custom_rule_id, validate_template_config
@@ -176,7 +178,7 @@ def config_to_template(config: Json) -> Json:
                 if is_record(group)
             ],
             "proxyGroupNameOverrides": pick("proxyGroupNameOverrides", {}),
-            "dnsYaml": pick("dnsYaml", DEFAULTS["dnsYaml"]),
+            "dnsYaml": pick("dnsYaml", DEFAULT_BASE_CONFIG_YAML),
             "mixedPort": pick("mixedPort", DEFAULTS["mixedPort"]),
             "allowLan": pick("allowLan", DEFAULTS["allowLan"]),
             "testUrl": pick("testUrl", DEFAULTS["testUrl"]),
@@ -210,6 +212,8 @@ def preview(config: Json, nodes: list[Json]) -> Json:
             "stats": stats,
         }
     try:
+        if "cdn" in config and config["cdn"] is not None:
+            parse_cdn_config(config["cdn"])
         clash = generate_clash_config(build_generate_options(config, nodes, providers))
     except (GenerateError, ValueError) as error:
         return {

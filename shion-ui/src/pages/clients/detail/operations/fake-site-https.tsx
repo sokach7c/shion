@@ -93,7 +93,7 @@ export function WebsiteHttpsFields({
           覆盖：{selected.domains.join('、')}。部署时校验域名与有效期，并安装固定版本。
         </p>
       )}
-      {selected && (selected.source === 'self_signed' || selected.staging) && (
+      {selected && (selected.source === 'self_signed' || selected.version_staging) && (
         <Notice tone="warn">此证书通常不受浏览器信任，启用 HTTPS 不代表公网可信。</Notice>
       )}
       <div className="flex items-center justify-between gap-3">

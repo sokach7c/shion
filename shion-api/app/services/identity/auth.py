@@ -23,9 +23,11 @@ from app.core.passwords import hash_password, verify_password
 from app.models import AuthSession, User
 from app.models.base import utc_now
 from app.schemas.config import AuthConfig
+from app.schemas.persistent_settings import AccessSetting
 from app.services.identity import turnstile
 from app.services.identity.security import SecurityState
 from app.services.identity.users import public_user
+from app.services.system import access, settings
 from app.services.system.tasks import TaskState
 
 
@@ -67,6 +69,7 @@ async def create_builtin_admin(
     *,
     username: str = "admin",
     password: str,
+    initial_access: AccessSetting | None = None,
     nickname: str = "超级管理员",
     email: str = "",
     phone: str = "",
@@ -75,9 +78,11 @@ async def create_builtin_admin(
     now = time.time()
     expires = int(now + state.config.token_ttl.total_seconds())
     session_token = "ss1_" + secrets.token_urlsafe(32)
-    async with state.database.session(write=True, lock_key="setup") as session:
+    async with state.database.session(write=True, lock_key=("setup", "default")) as session:
         if await session.scalar(select(User.id).where(User.builtin.is_(True))) is not None:
             raise Conflict("系统已完成初始化，请直接登录", code="already_initialized")
+        if initial_access is not None:
+            await settings.write_in_session(session, access.KEY, initial_access)
         user = User(
             username=username,
             nickname=nickname or username,
@@ -109,7 +114,7 @@ async def create_builtin_admin(
 async def reset_admin(db: Database) -> None:
     password = strong_password()
     hashed = await asyncio.to_thread(hash_password, password)
-    async with db.session(write=True) as session:
+    async with db.session(write=True, lock_key=("default", "portal")) as session:
         user = await session.scalar(select(User).where(User.builtin.is_(True)))
         if user is None:
             raise ConfigError("管理员账号尚未初始化，请先访问初始化页面完成配置")
@@ -246,7 +251,7 @@ async def change_password(state: AuthState, user_id: str, current: str, new: str
     if previous is None or not await asyncio.to_thread(verify_password, current, previous):
         raise Forbidden("当前密码错误")
     hashed = await asyncio.to_thread(hash_password, new)
-    async with state.database.session(write=True) as session:
+    async with state.database.session(write=True, lock_key=("default", "portal")) as session:
         result = await session.scalar(
             update(User)
             .where(User.id == user_id, User.password_hash == previous)

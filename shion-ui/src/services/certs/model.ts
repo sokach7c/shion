@@ -86,6 +86,7 @@ export type Cert = {
   /** 进行中的操作：签发、续期或部署 */
   operation: 'issue' | 'renew' | 'deploy' | null;
   needs_reissue: boolean;
+  version_staging: boolean;
   issuer: string | null;
   issued_at: string | null;
   expires_at: string | null;
@@ -231,6 +232,7 @@ export const formatDate = (value: string | null) => (value ? dateFormat.format(n
 
 /** 前端只检查 PEM 外形；有效期、SAN 与私钥匹配由主控验证。 */
 export function pemError(fullchain: string, privateKey: string) {
+  if (/-----BEGIN (?!CERTIFICATE-----)/.test(fullchain)) return '证书链中不能包含私钥或其他非证书 PEM 块。';
   if (!/-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(fullchain))
     return '证书链需为 PEM 格式，包含 BEGIN / END CERTIFICATE。';
   if (!/-----BEGIN (?:RSA |EC )?PRIVATE KEY-----[\s\S]+-----END (?:RSA |EC )?PRIVATE KEY-----/.test(privateKey))

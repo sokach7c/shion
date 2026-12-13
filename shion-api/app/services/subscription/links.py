@@ -30,6 +30,8 @@ def share_links(inbound, credential, host, names):
     if security == "tls":
         secure.update(sni=tls.get("serverName"), alpn=",".join(tls.get("alpn", [])))
     elif security == "reality":
+        if not reality.get("publicKey") or not reality.get("serverNames") or not reality["serverNames"][0]:
+            raise ValueError("REALITY 缺少客户端公钥或服务名")
         secure.update(
             sni=next(iter(reality.get("serverNames", [])), ""),
             fp=reality.get("fingerprint"),

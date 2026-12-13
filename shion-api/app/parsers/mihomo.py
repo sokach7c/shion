@@ -9,7 +9,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
-from app.parsers.util import Json, is_int, is_record
+from app.parsers.util import Json, is_int, is_record, parse_boolish, pick_stable_port_from_ports
 
 INVALID_NODE_FLAG = "_subboost-invalid-mihomo-node"
 
@@ -25,12 +25,11 @@ _PEM_KEY_RE = re.compile(r"^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
 BOOLEAN_PROXY_FIELDS = (
     "udp", "tls", "skip-cert-verify", "tfo", "fast-open", "mptcp", "reuse", "disable-sni", "reduce-rtt",
-    "authenticated-length", "global-padding", "udp-over-tcp",
+    "authenticated-length", "global-padding", "udp-over-tcp", "tls13", "remote-dns-resolve", "block-quic",
 )  # fmt: skip
 STRING_SCALAR_FIELDS = ("password", "username", "psk", "auth-str", "token", "private-key-passphrase", "obfs-password")
 CLIENT_FINGERPRINT_TYPES = {"vmess", "vless", "trojan", "anytls", "trusttunnel"}
 CLIENT_FINGERPRINT_ALIASES = {"chrome", "firefox", "safari", "ios", "android", "edge", "random", "none"}
-UNSUPPORTED_TYPES = {"socks4", "h2-connect", "trust-tunnel", "external"}
 REQUIRED_STRING_FIELDS = {
     "ss": ["cipher", "password"],
     "ssr": ["cipher", "password", "protocol", "obfs"],
@@ -40,6 +39,23 @@ REQUIRED_STRING_FIELDS = {
     "anytls": ["password"],
     "hysteria2": ["password"],
     "snell": ["psk"],
+    "mieru": ["username", "password"],
+    "trusttunnel": ["username", "password"],
+    "sudoku": ["key"],
+    "masque": ["username", "password"],
+    "ssh": ["username"],
+}
+SUPPORTED_TYPES = {
+    *REQUIRED_STRING_FIELDS,
+    "hysteria",
+    "wireguard",
+    "tuic",
+    "socks5",
+    "http",
+    "https",
+    "direct",
+    "dns",
+    "reject",
 }
 MAX_SAFE_INT = 2**53 - 1
 
@@ -50,20 +66,6 @@ class NodeFieldError(ValueError):
 
 def stable_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-
-
-def parse_boolish(value: Any) -> bool | None:
-    if isinstance(value, bool):
-        return value
-    if is_int(value):
-        return True if value == 1 else False if value == 0 else None
-    if isinstance(value, str):
-        text = value.strip().lower()
-        if text in ("1", "true", "yes", "on"):
-            return True
-        if text in ("0", "false", "no", "off"):
-            return False
-    return None
 
 
 def normalize_string(value: Any) -> str | None:
@@ -178,8 +180,8 @@ def normalize_certificate_fingerprint(value: Any) -> str | None:
     return compact if re.fullmatch(r"[a-f0-9]{64}", compact) else None
 
 
-def is_reality_public_key(value: str) -> bool:
-    return bool(_REALITY_KEY_RE.match(value))
+def is_reality_public_key(value: Any) -> bool:
+    return isinstance(value, str) and bool(_REALITY_KEY_RE.fullmatch(value))
 
 
 def normalize_reality_short_id(value: Any) -> str | None:
@@ -244,6 +246,59 @@ def normalize_wireguard_reserved(value: Any) -> list[int] | None:
 
 def normalize_protocol_fields(node: Json) -> Json:
     out = dict(node)
+    for key in BOOLEAN_PROXY_FIELDS:
+        if key in out:
+            parsed = parse_boolish(out[key])
+            if parsed is None:
+                raise NodeFieldError(f"{key} 必须是布尔值")
+            out[key] = parsed
+    for field, keys in (
+        ("plugin-opts", ("tls", "mux")),
+        ("ech-opts", ("enable",)),
+        ("ws-opts", ("v2ray-http-upgrade", "v2ray-http-upgrade-fast-open")),
+    ):
+        if field not in out:
+            continue
+        if not is_record(out[field]):
+            raise NodeFieldError(f"{field} 必须是对象")
+        options = out[field] = dict(out[field])
+        for key in keys:
+            if key in options:
+                parsed = parse_boolish(options[key])
+                if parsed is None:
+                    raise NodeFieldError(f"{field}.{key} 必须是布尔值")
+                options[key] = parsed
+    if out.get("type") == "https":
+        out.update(type="http", tls=True)
+    if out.get("type") in ("hysteria", "hysteria2") and "ports" in out:
+        pick_stable_port_from_ports(str(out["ports"]))
+    if "tls-pubkey-sha256" in out:
+        raise NodeFieldError("无法等价转换服务器公钥固定")
+    if "server-fingerprint" in out and out.get("type") != "ssh":
+        raise NodeFieldError("主机指纹仅适用于 SSH")
+    for key in ("tls-fingerprint", "tls-cert-sha256"):
+        if key in out:
+            out["fingerprint"] = out.pop(key)
+    if (
+        "fingerprint" in out
+        and not normalize_certificate_fingerprint(out["fingerprint"])
+        and str(out["fingerprint"]).lower() not in CLIENT_FINGERPRINT_ALIASES
+    ):
+        raise NodeFieldError("服务器证书指纹无效")
+    if normalize_certificate_fingerprint(out.get("client-fingerprint")):
+        raise NodeFieldError("客户端指纹不能使用证书摘要")
+    if "reality-opts" in out and out.get("type") != "vless":
+        raise NodeFieldError("该协议不支持 Reality")
+    if "network" in out and not isinstance(out["network"], str):
+        raise NodeFieldError("network 必须是字符串")
+    for field in ("sni", "servername", "client-fingerprint"):
+        if field in out and not isinstance(out[field], str):
+            raise NodeFieldError(f"{field} 必须是字符串")
+    if "alpn" in out and not (
+        isinstance(out["alpn"], str)
+        or (isinstance(out["alpn"], list) and all(isinstance(item, str) for item in out["alpn"]))
+    ):
+        raise NodeFieldError("alpn 必须是字符串或字符串数组")
     if out.get("type") == "wireguard":
         raw = next(
             (
@@ -612,12 +667,22 @@ def is_supported_node(node: Any) -> bool:
     if not is_record(node) or node.get(INVALID_NODE_FLAG):
         return False
     node_type = node.get("type") if isinstance(node.get("type"), str) else ""
-    if not node_type or node_type in UNSUPPORTED_TYPES or node_endpoint_error(node):
+    if node_type not in SUPPORTED_TYPES or node_endpoint_error(node):
         return False
     try:
         normalize_protocol_fields(node)
-    except NodeFieldError:
+    except ValueError:
         return False
+    if node_type == "vmess":
+        alter = node.get("alterId", 0)
+        if not re.fullmatch(r"[0-9]{1,5}", str(alter)) or int(alter) > 65535:
+            return False
+    if node_type == "tuic":
+        token, uuid, password = (
+            normalize_string(string_scalar(node.get(key))) for key in ("token", "uuid", "password")
+        )
+        if not ((token and not uuid and not password) or (not token and uuid and password)):
+            return False
     for field in REQUIRED_STRING_FIELDS.get(node_type, []):
         if not normalize_string(string_scalar(node.get(field))):
             return False
@@ -628,6 +693,8 @@ def is_supported_node(node: Any) -> bool:
             if node.get(key) is not None and not _normalize_wg_key(node[key]):
                 return False
         peers = node.get("peers")
+        if not peers and not _normalize_wg_key(node.get("public-key")):
+            return False
         if isinstance(peers, list) and any(
             not is_record(p)
             or not _normalize_wg_key(p.get("public-key"))
@@ -658,7 +725,7 @@ def sanitize_node(node: Any) -> Json:
         return node
     try:
         copy = normalize_protocol_fields(node)
-    except NodeFieldError:
+    except ValueError:
         return {**node, INVALID_NODE_FLAG: True}
     for field in STRING_SCALAR_FIELDS:
         if copy.get(field) is None:
@@ -668,14 +735,6 @@ def sanitize_node(node: Any) -> Json:
             copy[INVALID_NODE_FLAG] = True
         else:
             copy[field] = value
-    for key in BOOLEAN_PROXY_FIELDS:
-        if key not in copy:
-            continue
-        parsed = parse_boolish(copy[key])
-        if parsed is None:
-            del copy[key]
-        else:
-            copy[key] = parsed
     if "alpn" in copy:
         alpn = _normalize_alpn(copy["alpn"])
         if alpn:
@@ -689,10 +748,6 @@ def sanitize_node(node: Any) -> Json:
                 del copy[key]
             else:
                 copy[key] = value
-    if copy.get("type") == "https":
-        copy["type"] = "http"
-        if copy.get("tls") is not False:
-            copy["tls"] = True
     node_type = copy.get("type") if isinstance(copy.get("type"), str) else ""
     if "fingerprint" in copy:
         alias = (normalize_string(copy["fingerprint"]) or "").lower()

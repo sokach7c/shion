@@ -1,4 +1,4 @@
-"""固定 DNS 解析结果、逐跳校验、限制解压后大小的共享 HTTP 下载。"""
+"""固定 DNS 解析结果、逐跳隔离、拒绝压缩编码并限制正文大小的共享 HTTP 下载。"""
 
 import asyncio
 import ipaddress
@@ -70,8 +70,9 @@ def pinned_request(client, method, url, address, *, headers=None, **kwargs):
     host = "[" + address + "]" if ":" in address else address
     authority = host + (":" + str(parts.port) if parts.port else "")
     pinned = urlunsplit((parts.scheme, authority, parts.path or "/", parts.query, ""))
-    request_headers = httpx.Headers({"User-Agent": "shion/0.1", "Accept-Encoding": "identity"})
+    request_headers = httpx.Headers({"User-Agent": "shion/0.1"})
     request_headers.update(headers or {})
+    request_headers["Accept-Encoding"] = "identity"
     request_headers["Host"] = parts.netloc
     return client.build_request(
         method,
@@ -89,6 +90,14 @@ def origin(url):
 
 def request_timeout(timeout):
     return httpx.Timeout(connect=15, read=timeout, write=15, pool=15)
+
+
+def _check_body(response: httpx.Response, limit: int) -> None:
+    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+        raise _fail("unsupported_encoding", "不接受压缩编码的响应")
+    length = response.headers.get("content-length", "")
+    if length.isdecimal() and int(length) > limit:
+        raise _fail("size_limit", "响应超过大小限制")
 
 
 async def post_json(url: str, payload: dict, *, timeout: float = 10, limit: int = 65536):
@@ -116,9 +125,7 @@ async def post_json(url: str, payload: dict, *, timeout: float = 10, limit: int 
                     raise _fail("redirect_blocked", "JSON 投递不允许重定向")
                 if not response.is_success:
                     raise _fail("http_status", f"JSON 投递返回 HTTP {response.status_code}")
-                length = response.headers.get("content-length", "")
-                if length.isdecimal() and int(length) > limit:
-                    raise _fail("size_limit", "响应超过大小限制")
+                _check_body(response, limit)
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
                     if len(body) + len(chunk) > limit:
@@ -162,7 +169,12 @@ async def request_bytes(
     try:
         async with (
             asyncio.timeout(timeout),
-            httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=request_timeout(timeout)) as client,
+            httpx.AsyncClient(
+                trust_env=False,
+                follow_redirects=False,
+                timeout=request_timeout(timeout),
+                limits=httpx.Limits(max_keepalive_connections=0),
+            ) as client,
         ):
             current = url
             forwarded = httpx.Headers(headers or {})
@@ -186,6 +198,9 @@ async def request_bytes(
                         if step == redirects:
                             raise _fail("redirect_invalid", "重定向过多或缺少目标")
                         target = urljoin(current, location)
+                        if urlsplit(current).scheme == "https" and urlsplit(target).scheme == "http":
+                            raise _fail("redirect_downgrade", "不允许从 HTTPS 重定向至 HTTP", quiet=True)
+                        client.cookies.clear()
                         if origin(current) != origin(target):
                             for name in ("authorization", "cookie", "proxy-authorization", "x-api-key"):
                                 forwarded.pop(name, None)
@@ -193,9 +208,7 @@ async def request_bytes(
                         continue
                     if method == "HEAD" or response.status_code not in accepted_statuses:
                         return SafeResponse(response.status_code, response.headers, b"")
-                    length = response.headers.get("content-length", "")
-                    if length.isdecimal() and int(length) > limit:
-                        raise _fail("size_limit", "响应超过大小限制")
+                    _check_body(response, limit)
                     chunks = []
                     size = 0
                     async for data in response.aiter_bytes():

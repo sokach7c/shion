@@ -3,6 +3,8 @@
 from typing import Any
 
 EDITOR_FIELDS = {
+    "ipFilter": "ip_filter",
+    "routeGeneration": "route_generation",
     "serviceName": "service_name",
     "serverName": "server_name",
     "certFile": "cert_file",

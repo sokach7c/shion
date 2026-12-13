@@ -106,7 +106,7 @@ async def sync(state: XrayState, cid, *, manual=False, fallback=False):
                 publications.append(p)
             for publication in publications:
                 version = await queries.version(session, cid, publication.version)
-                kinds.update(requirements(version.config))
+                kinds.update(requirements(version.config, version.editor))
         try:
             grant = None
             stage = "configure_geodata"
@@ -138,6 +138,8 @@ async def sync(state: XrayState, cid, *, manual=False, fallback=False):
                     return
                 stage = "compile_authorization"
                 grant = await operations.current_authorization(state, cid)
+                if usage.get("ledger_ack_supported") is True:
+                    grant = {**grant, "ledger_ack": usage["sequence"]}
                 stage = "apply_authorization"
                 await state.transport.call(cid, "POST", "/api/v1/xray/authorization", grant, timeout=30)
             except ServiceError as exc:
@@ -271,17 +273,20 @@ async def exchange(state: XrayState, cid, payload):
     geo_config = await _geodata_service.agent_configuration(state.db, cid) if kinds or force else None
     if force and geo_config is not None:
         geo_config = {**geo_config, "force": True}
+    runtime = {**payload["state"], "geodata_needed": kinds}
     operation = operations.lock(state, cid)
     if operation.locked():
         # _await_command waits WITH this lock held. Deliver/acknowledge its command
         # without acquiring it, but never write the ledger or issue a competing grant.
-        return operations.command_response(state.commands.get(cid), payload.get("receipt"), {"geodata": geo_config})
+        return operations.command_response(
+            state.commands.get(cid), payload.get("receipt"), {"geodata": geo_config}, runtime
+        )
     async with operation:
         # A request authenticated before deletion must not recreate its authorization row.
         client = await _clients_service.get(state.clients, cid)
         if not client.enabled:
             raise Conflict("客户端已停用", code="client_disabled")
-        await operations.observe(state, cid, {**payload["state"], "geodata_needed": kinds})
+        await operations.observe(state, cid, runtime)
         grant = None
         recovery = None
         authorization_error = ""
@@ -292,6 +297,8 @@ async def exchange(state: XrayState, cid, payload):
             stage = "compile_authorization"
             if recovery is None:
                 grant = await operations.current_authorization(state, cid)
+                if payload.get("usage", {}).get("ledger_ack_supported") is True:
+                    grant = {**grant, "ledger_ack": payload["usage"]["sequence"]}
         except (ServiceError, ValueError, TypeError, KeyError) as exc:
             operations.authorization_failed(state, cid, "agent_sync", stage, exc)
             authorization_error = "授权或账本需要核对，管理通道仍可用"
@@ -308,7 +315,7 @@ async def exchange(state: XrayState, cid, payload):
         if recovery is not None:
             result["ledger_recovery"] = recovery
         command = state.commands.get(cid)
-        operations.command_response(command, payload.get("receipt"), result)
+        operations.command_response(command, payload.get("receipt"), result, runtime)
         if grant and not command:
             async with state.db.session() as session:
                 if not await operations.busy(session, cid, allow_sync_task=cid in state.manual_syncs):

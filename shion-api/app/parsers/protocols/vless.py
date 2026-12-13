@@ -15,6 +15,7 @@ from app.parsers.util import (
     NeutralUrl,
     ParseError,
     SearchParams,
+    UnsupportedTransport,
     decode_base64,
     js_parse_int,
     parse_boolish,
@@ -208,6 +209,10 @@ def parse_vless(uri: str) -> Json:
     explicit_security = (params.get("security") or "").strip().lower()
     implicit_tls = not explicit_security and not pbk and shadowrocket and parse_boolish(params.get("tls")) is True
     security = explicit_security or ("reality" if pbk else "tls" if implicit_tls else "none")
+    if security not in ("none", "tls", "reality") or (pbk and security != "reality"):
+        raise ParseError("VLESS security 无效")
+    if security == "reality" and not is_reality_public_key(pbk):
+        raise ParseError("Reality 缺少有效公钥")
     flow = (params.get("flow") or "").strip() or None
     if not flow and shadowrocket:
         flow = {"1": "xtls-rprx-direct", "2": "xtls-rprx-vision"}.get(params.get("xtls") or "")
@@ -227,7 +232,7 @@ def parse_vless(uri: str) -> Json:
         or parse_boolish(params.get("tls-verification")) is False
     )
     if network not in ("tcp", "ws", "grpc", "h2", "http", "xhttp"):
-        raise ParseError(f"不支持的 VLESS 传输层: type={type_input or '(empty)'}（仅支持 tcp/ws/http/h2/grpc/xhttp）")
+        raise UnsupportedTransport("不支持的 VLESS 传输层")
 
     node: Json = {
         "name": name,

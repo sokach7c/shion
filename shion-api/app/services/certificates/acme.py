@@ -9,6 +9,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 
 import httpx
 from acme import challenges, crypto_util, messages
@@ -126,7 +127,7 @@ def _normalize_txt(value: str) -> str:
     return text
 
 
-def _public_txt_values(name: str, *, proxy: str | None) -> set[str] | None:
+def _public_txt_values(name: str, *, proxy: str | None, remaining_time) -> set[str] | None:
     """Query public DoH for TXT values. None = all resolvers unreachable (inconclusive)."""
     host = name.strip(".").lower()
     try:
@@ -135,7 +136,9 @@ def _public_txt_values(name: str, *, proxy: str | None) -> set[str] | None:
         ) as client:
             for endpoint in _DOH_ENDPOINTS:
                 try:
-                    response = client.get(endpoint, params={"name": host, "type": "TXT"})
+                    response = client.get(
+                        endpoint, params={"name": host, "type": "TXT"}, timeout=min(_DOH_TIMEOUT, remaining_time())
+                    )
                     payload = response.json()
                 except (httpx.HTTPError, ValueError, TypeError):
                     continue
@@ -162,6 +165,8 @@ def _wait_txt_propagation(
     wait_seconds: int,
     cert_id: str,
     proxy: str | None,
+    cancelled: Event,
+    remaining_time,
 ) -> None:
     """Poll public DNS until every written TXT is visible, or wait_seconds elapses."""
     if wait_seconds <= 0:
@@ -176,20 +181,21 @@ def _wait_txt_propagation(
     doh_unreachable = False
     last_missing: list[str] = [name for name, _ in presented]
     while True:
-        remaining = deadline - time.monotonic()
+        remaining = min(remaining_time(), deadline - time.monotonic())
         if remaining <= 0:
             break
         if doh_unreachable:
             logger.info(
                 "DNS 盲等中：证书={}，剩余约{}s（公共 DoH 不可达，无法本地确认）", cert_id, max(1, int(remaining))
             )
-            time.sleep(min(10.0, remaining))
+            cancelled.wait(min(10.0, remaining))
             continue
 
         missing: list[tuple[str, str]] = []
         inconclusive = 0
         for record_name, validation in presented:
-            values = _public_txt_values(record_name, proxy=proxy)
+            remaining_time()
+            values = _public_txt_values(record_name, proxy=proxy, remaining_time=remaining_time)
             if values is None:
                 inconclusive += 1
                 missing.append((record_name, validation))
@@ -214,7 +220,7 @@ def _wait_txt_propagation(
             ",".join(last_missing),
             max(1, int(remaining)),
         )
-        time.sleep(min(5.0, remaining))
+        cancelled.wait(min(5.0, remaining, remaining_time()))
 
     if doh_unreachable:
         logger.warning("DNS 盲等结束，继续通知 ACME：证书={}", cert_id)
@@ -244,8 +250,13 @@ def _new_account_key():
     return JWKRSA(key=key), _pem_private_key(key)
 
 
-def _build_client(directory_url: str, account_key, registration: messages.RegistrationResource | None = None):
-    net = ClientNetwork(account_key, account=registration, user_agent=USER_AGENT)
+def _build_client(directory_url: str, account_key, remaining_time):
+    class IssueNetwork(ClientNetwork):
+        def _send_request(self, method, url, *args, **kwargs):
+            kwargs["timeout"] = min(30, remaining_time())
+            return super()._send_request(method, url, *args, **kwargs)
+
+    net = IssueNetwork(account_key, user_agent=USER_AGENT)
     try:
         directory = messages.Directory.from_json(net.get(directory_url).json())
     except Exception as exc:
@@ -295,7 +306,15 @@ def _ensure_account(client: ClientV2, state: dict, email: str, directory_url: st
 
 
 def obtain(
-    *, root, cert_id: str, config: dict, provider: str, credentials: dict, proxy: str | None = None
+    *,
+    root,
+    cert_id: str,
+    config: dict,
+    provider: str,
+    credentials: dict,
+    deadline: float,
+    cancelled: Event,
+    proxy: str | None = None,
 ) -> tuple[str, str]:
     """Return (fullchain_pem, private_key_pem). Sync; caller should use to_thread."""
     staging = bool(config.get("staging"))
@@ -306,7 +325,15 @@ def obtain(
     wait_seconds = int(config.get("propagation_seconds") or 60)
     solver = build_dns(provider, credentials, proxy=proxy)
     presented: list[tuple[str, str]] = []
+    created: list[tuple[str, str]] = []
 
+    def remaining_time():
+        remaining = deadline - time.monotonic()
+        if cancelled.is_set() or remaining <= 0:
+            raise TaskFailure("certificate_issue_timeout", "证书签发超时或已取消")
+        return remaining
+
+    solver.remaining_time = remaining_time
     with account_session(root, str(cert_id), environment) as state:
         if state.get("account_key_pem"):
             account_key = _load_account_key(state["account_key_pem"])
@@ -314,7 +341,9 @@ def obtain(
             account_key, account_pem = _new_account_key()
             state["account_key_pem"] = account_pem
 
-        client = _build_client(directory_url, account_key)
+        remaining_time()
+        client = _build_client(directory_url, account_key, remaining_time)
+        remaining_time()
         _ensure_account(client, state, email, directory_url)
         # 账户一旦在 CA 侧创建成功就落盘，避免签发后续失败时反复 newAccount 触发限速。
         if state.get("account_key_pem") and state.get("registration_uri"):
@@ -327,6 +356,7 @@ def obtain(
         cert_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         cert_key_pem = _pem_private_key(cert_key)
         csr_pem = crypto_util.make_csr(cert_key_pem.encode(), domains)
+        remaining_time()
 
         try:
             order = client.new_order(csr_pem)
@@ -344,6 +374,11 @@ def obtain(
             authorizations = list(getattr(order, "authorizations", None) or [])
             pending: list[tuple[messages.ChallengeBody, challenges.ChallengeResponse, str]] = []
             for authz in authorizations:
+                remaining_time()
+                if authz.body.status == messages.STATUS_VALID:
+                    continue
+                if authz.body.status != messages.STATUS_PENDING:
+                    raise TaskFailure("acme_issue_failed", f"ACME 授权状态异常：{authz.body.status}")
                 domain = authz.body.identifier.value
                 challenge = next(
                     (item for item in authz.body.challenges if isinstance(item.chall, challenges.DNS01)),
@@ -354,7 +389,9 @@ def obtain(
                 response, validation = challenge.response_and_validation(client.net.key)
                 record_name = challenge.chall.validation_domain_name(domain)
                 try:
-                    solver.upsert_txt(record_name, validation)
+                    record_id = solver.upsert_txt(record_name, validation)
+                    if record_id is not None:
+                        created.append((record_name, record_id))
                 except TaskFailure:
                     raise
                 except Exception as exc:
@@ -364,16 +401,25 @@ def obtain(
                 logger.info("DNS-01 已写入：证书={}，记录={}", cert_id, record_name)
 
             # 必须先确认传播再 answer：LE 在 answer 后会立刻查 TXT，过早通知会得到 NXDOMAIN。
-            _wait_txt_propagation(presented, wait_seconds=wait_seconds, cert_id=cert_id, proxy=proxy)
+            if pending:
+                _wait_txt_propagation(
+                    presented,
+                    wait_seconds=wait_seconds,
+                    cert_id=cert_id,
+                    proxy=proxy,
+                    cancelled=cancelled,
+                    remaining_time=remaining_time,
+                )
             for challenge, response, record_name in pending:
+                remaining_time()
                 logger.info("通知 ACME 挑战完成：证书={}，记录={}", cert_id, record_name)
                 client.answer_challenge(challenge, response)
 
             # acme.ClientV2.poll_and_finalize 内部用 naive datetime.now() 比较，必须同为 naive。
-            deadline = datetime.now() + timedelta(seconds=max(60, 1200 - wait_seconds))
-            logger.info("开始 ACME finalize：证书={}，截止约 {}s", cert_id, max(60, 1200 - wait_seconds))
+            finalize_by = datetime.now() + timedelta(seconds=remaining_time())
             try:
-                order = client.poll_and_finalize(order, deadline=deadline)
+                finalize = client.poll_and_finalize if pending else client.finalize_order
+                order = finalize(order, deadline=finalize_by)
             except Exception as exc:
                 message = redact(str(exc)) if str(exc) else type(exc).__name__
                 logger.opt(exception=True).error("证书签发失败（ACME finalize）：证书={}，原因={}", cert_id, message)
@@ -387,6 +433,7 @@ def obtain(
                     raise TaskFailure("dns_challenge_failed", detail) from exc
                 raise TaskFailure("acme_issue_failed", detail) from exc
 
+            remaining_time()
             fullchain = order.fullchain_pem
             if not fullchain:
                 logger.error("证书签发失败：证书={}，ACME 未返回证书链", cert_id)
@@ -399,9 +446,10 @@ def obtain(
             )
             return fullchain, cert_key_pem
         finally:
-            for record_name, validation in presented:
+            solver.remaining_time = None
+            for record_name, record_id in created:
                 try:
-                    solver.delete_txt(record_name, validation)
+                    solver.delete_txt(record_name, record_id)
                 except Exception as exc:
                     logger.warning(
                         "清理 DNS TXT 失败：证书={}，记录={}，异常={}",

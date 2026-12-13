@@ -12,7 +12,13 @@ from urllib.parse import quote
 import httpx
 from loguru import logger
 
-from app.services.certificates.dns_providers.base import candidate_zones, dns_error, relative_name, require_fields
+from app.services.certificates.dns_providers.base import (
+    DnsBackend,
+    candidate_zones,
+    dns_error,
+    relative_name,
+    require_fields,
+)
 
 API = "https://alidns.aliyuncs.com/"
 
@@ -28,7 +34,7 @@ def _sign(secret: str, method: str, params: dict[str, str]) -> str:
     return base64.b64encode(digest).decode()
 
 
-class AliDns:
+class AliDns(DnsBackend):
     def __init__(self, credentials: dict, *, timeout: float = 30, proxy: str | None = None):
         fields = require_fields("alidns", credentials)
         self._key = fields["access_key_id"]
@@ -51,7 +57,7 @@ class AliDns:
         }
         params["Signature"] = _sign(self._secret, "GET", params)
         try:
-            with httpx.Client(timeout=self._timeout, proxy=self._proxy, trust_env=False) as client:
+            with httpx.Client(timeout=self.request_timeout, proxy=self._proxy, trust_env=False) as client:
                 response = client.get(API, params=params)
                 payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
@@ -76,35 +82,27 @@ class AliDns:
                 return zone
         raise dns_error("未找到阿里云 DNS 区域，请确认域名已托管且 AccessKey 有权限")
 
-    def _find_records(self, zone: str, rr: str, content: str | None = None) -> list[dict]:
-        payload = self._call(
-            "DescribeDomainRecords",
-            DomainName=zone,
-            RRKeyWord="" if rr == "@" else rr,
-            Type="TXT",
-            PageNumber="1",
-            PageSize="50",
-        )
-        records = ((payload.get("DomainRecords") or {}).get("Record")) or []
-        matched = []
-        for item in records:
-            if item.get("RR") != rr or item.get("Type") != "TXT":
-                continue
-            if content is not None and item.get("Value") != content:
-                continue
-            matched.append(item)
-        return matched
-
-    def upsert_txt(self, fqdn: str, content: str) -> None:
+    def upsert_txt(self, fqdn: str, content: str) -> str | None:
         zone = self._zone(fqdn)
         rr = relative_name(fqdn, zone)
-        # 同名可并存多条 TXT（根域+通配符），只追加不覆盖。
-        if self._find_records(zone, rr, content):
-            return
-        self._call("AddDomainRecord", DomainName=zone, RR=rr, Type="TXT", Value=content, TTL="600")
+        page = 1
+        while True:
+            payload = self._call(
+                "DescribeDomainRecords",
+                DomainName=zone,
+                RRKeyWord="" if rr == "@" else rr,
+                Type="TXT",
+                PageNumber=str(page),
+                PageSize="50",
+            )
+            for item in payload["DomainRecords"]["Record"]:
+                if item.get("RR") == rr and item.get("Type") == "TXT" and item.get("Value") == content:
+                    return None
+            if page * 50 >= int(payload["TotalCount"]):
+                break
+            page += 1
+        result = self._call("AddDomainRecord", DomainName=zone, RR=rr, Type="TXT", Value=content, TTL="600")
+        return str(result["RecordId"])
 
-    def delete_txt(self, fqdn: str, content: str | None = None) -> None:
-        zone = self._zone(fqdn)
-        rr = relative_name(fqdn, zone)
-        for item in self._find_records(zone, rr, content):
-            self._call("DeleteDomainRecord", RecordId=str(item["RecordId"]))
+    def delete_txt(self, fqdn: str, record_id: str) -> None:
+        self._call("DeleteDomainRecord", RecordId=record_id)

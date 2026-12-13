@@ -22,8 +22,8 @@ import {
 } from '@/pages/clash/editor/state/use-editor-lifecycle';
 
 export function EditorView({ subscriptionId }: { subscriptionId: string | null }) {
-  const { ready, error, retry, serverUpdatedAt } = useLoadDraft(subscriptionId);
-  useDraftPersistence(ready, serverUpdatedAt);
+  const { ready, error, retry } = useLoadDraft(subscriptionId);
+  useDraftPersistence(ready);
   const canUndo = useEditorStore((s) => s.past.length > 0);
   const canRedo = useEditorStore((s) => s.future.length > 0);
   const undo = useEditorStore((s) => s.undo);

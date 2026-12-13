@@ -7,9 +7,12 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from pydantic import ValidationError
+
 from app.common.errors import Invalid
 from app.common.regex import compile_user_regex, is_safe_regex, regex_test
 from app.parsers.util import Json, is_int, is_record, trimmed
+from app.schemas.clash import SubscriptionCdnSettings
 from app.services.clash.builder.advanced import normalize_advanced_config, normalize_group_test_url
 from app.services.clash.builder.defaults import DEFAULTS, normalize_template_type
 from app.services.clash.builder.names import (
@@ -375,6 +378,25 @@ def effective_test_options(config: Json) -> tuple[str, int]:
     return test_url, interval if is_int(interval) and interval >= 0 else DEFAULTS["testInterval"]
 
 
+def parse_cdn_config(value: Any) -> SubscriptionCdnSettings:
+    try:
+        return SubscriptionCdnSettings.model_validate(value)
+    except ValidationError as error:
+        first = error.errors()[0]
+        message = str(first.get("msg") or "CDN 加速配置无效").removeprefix("Value error, ")
+        raise ValueError(message) from error
+
+
+def read_cdn_config(config: Json) -> SubscriptionCdnSettings:
+    raw = config.get("cdn")
+    if not isinstance(raw, dict):
+        return SubscriptionCdnSettings()
+    try:
+        return SubscriptionCdnSettings.model_validate(raw)
+    except ValidationError:
+        return SubscriptionCdnSettings()
+
+
 def strip_imported_node_controls(nodes: list[Json]) -> list[Json]:
     return [{k: v for k, v in node.items() if k not in IMPORTED_NODE_CONTROL_FIELDS} for node in nodes]
 
@@ -436,9 +458,10 @@ def build_generate_options(config: Json, nodes: list[Json], proxy_providers: Jso
             normalized = normalize_advanced_config(raw)
             if str(key).strip() and normalized:
                 advanced[str(key).strip()] = normalized
-    effective = resolve_node_name_filter(nodes, config.get("nodeNameFilter"))["effectiveNodes"]
+    filtered = resolve_node_name_filter(nodes, config.get("nodeNameFilter"))
     return {
-        "nodes": strip_imported_node_controls(effective),
+        "nodes": strip_imported_node_controls(filtered["effectiveNodes"]),
+        "excludedNodeNames": [node["name"] for node in filtered["excludedNodes"]],
         "proxyProviders": providers,
         "template": normalize_template_type(config.get("template")),
         "userConfig": {k: v for k, v in user.items() if v is not None},
@@ -450,4 +473,5 @@ def build_generate_options(config: Json, nodes: list[Json], proxy_providers: Jso
         "proxyGroupNameOverrides": overrides,
         "proxyGroupOrder": _string_list(config.get("proxyGroupOrder")),
         "groupListeners": normalize_group_listeners(config.get("groupListeners")),
+        "cdn": read_cdn_config(config).model_dump(),
     }

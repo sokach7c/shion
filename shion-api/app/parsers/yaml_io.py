@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
 import yaml
 
 from app.parsers.mihomo import STRING_SCALAR_FIELDS, sanitize_node
-from app.parsers.util import Json, is_record
+from app.parsers.util import MAX_FIELD_LENGTH, MAX_OUTPUT_BYTES, Json, is_record, validate_tree
+
+_SCALAR_TAGS = {"tag:yaml.org,2002:" + kind for kind in ("str", "int", "bool", "float", "null")}
 
 
 class MihomoLoader(yaml.SafeLoader):
@@ -20,31 +23,24 @@ class MihomoLoader(yaml.SafeLoader):
         try:
             if self._depth > 64 or self._node_count > 200000:
                 raise yaml.YAMLError("YAML 嵌套或节点数量超出限制")
-            return super().compose_node(parent, index)
+            node = super().compose_node(parent, index)
+            if isinstance(node, yaml.ScalarNode):
+                valid = node.tag in _SCALAR_TAGS
+            elif isinstance(node, yaml.MappingNode):
+                valid = node.tag == "tag:yaml.org,2002:map"
+            else:
+                valid = isinstance(node, yaml.SequenceNode) and node.tag == "tag:yaml.org,2002:seq"
+            if not valid:
+                raise yaml.YAMLError("不支持 YAML 合并键或特殊标签")
+            if isinstance(index, yaml.ScalarNode) and index.value == "short-id" and isinstance(node, yaml.ScalarNode):
+                return yaml.ScalarNode("tag:yaml.org,2002:str", node.value)
+            return node
         finally:
             self._depth -= 1
 
     def construct_document(self, node):
         value = super().construct_document(node)
-        active = set()
-        count = 0
-
-        def visit(item, depth=0):
-            nonlocal count
-            count += 1
-            if count > 200000 or depth > 64:
-                raise yaml.YAMLError("YAML 展开后超出限制")
-            if not isinstance(item, (dict, list)):
-                return
-            identity = id(item)
-            if identity in active:
-                raise yaml.YAMLError("YAML 不支持循环引用")
-            active.add(identity)
-            for child in item.values() if isinstance(item, dict) else item:
-                visit(child, depth + 1)
-            active.remove(identity)
-
-        visit(value)
+        validate_tree(value, finite=not isinstance(self, SubscriptionLoader))
         return value
 
 
@@ -78,6 +74,8 @@ MihomoLoader.add_implicit_resolver(
 
 def _construct_int(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> int:
     value = loader.construct_scalar(node)
+    if len(value) > 256 or value.strip() != value:
+        raise yaml.YAMLError("整数格式无效")
     sign = -1 if value.startswith("-") else 1
     digits = value.lstrip("+-")
     for prefix, base in (("0x", 16), ("0o", 8), ("0b", 2)):
@@ -93,15 +91,16 @@ class YamlParseError(ValueError):
     pass
 
 
-def load_yaml(text: str) -> Any:
+def load_yaml(text: str, loader: type[MihomoLoader] = MihomoLoader) -> Any:
     try:
-        return yaml.load(text, Loader=MihomoLoader)  # noqa: S506 - SafeLoader 子类
-    except yaml.YAMLError as error:
+        if len(text.encode()) > MAX_OUTPUT_BYTES or any(len(line) > MAX_FIELD_LENGTH for line in text.split("\n")):
+            raise YamlParseError("YAML 文件或单行过长")
+        return yaml.load(text, Loader=loader)  # noqa: S506 - SafeLoader 子类
+    except (yaml.YAMLError, ValueError, TypeError, LookupError, OverflowError, RecursionError) as error:
         mark = getattr(error, "problem_mark", None)
-        reason = getattr(error, "problem", None) or str(error)
         if mark is not None:
-            raise YamlParseError(f"{reason}（第 {mark.line + 1} 行，第 {mark.column + 1} 列）") from error
-        raise YamlParseError(str(reason)) from error
+            raise YamlParseError(f"格式错误（第 {mark.line + 1} 行，第 {mark.column + 1} 列）") from error
+        raise YamlParseError("YAML 类型、数值或展开规模无效") from error
 
 
 # ---- 输出 ----
@@ -212,16 +211,35 @@ def canonicalize_proxy(node: Json) -> Json:
 
 
 def _escape(value: str) -> str:
-    return (
-        value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+    return re.sub(
+        r"[\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]",
+        lambda match: f"\\u{ord(match[0]):04x}",
+        json.dumps(value, ensure_ascii=False)[1:-1],
     )
 
 
-_QUOTE_CHARS_RE = re.compile(r"[+\":,\[\]{}#&*!|>'%@`?\n]")
+_QUOTE_CHARS_RE = re.compile(r"[+\":,\[\]{}#&*!|>'%@`?\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]")
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _FLOAT_RE = re.compile(r"^[+-]?(?:\d*\.\d+|\d+\.\d*)(?:[eE][+-]?\d+)?$")
 _EXP_RE = re.compile(r"^[+-]?\d+[eE][+-]?\d+$")
-_AMBIGUOUS = {"null", "~", "true", "false", "yes", "no", "on", "off"}
+_AMBIGUOUS = {
+    "null",
+    "~",
+    "true",
+    "false",
+    "yes",
+    "no",
+    "on",
+    "off",
+    ".inf",
+    "-.inf",
+    ".nan",
+    "-",
+    "=",
+    "<<",
+    "---",
+    "...",
+}
 
 
 def _should_quote(text: str) -> bool:
@@ -230,6 +248,7 @@ def _should_quote(text: str) -> bool:
         or bool(_QUOTE_CHARS_RE.search(text))
         or " " in text
         or text.lower() in _AMBIGUOUS
+        or text.lstrip("-").startswith(("0x", "0b", "0o"))
         or bool(_INT_RE.match(text) or _FLOAT_RE.match(text) or _EXP_RE.match(text))
     )
 
@@ -376,7 +395,7 @@ SubscriptionLoader.add_constructor("tag:yaml.org,2002:int", _construct_int_text)
 
 
 def _integer_text(text: str) -> str:
-    if re.fullmatch(r"[+-]?\d+", text):
+    if not text.lstrip("+-").startswith(("0x", "0o", "0b")):
         return text
     negative = text.startswith("-")
     digits = text.lstrip("+-")
@@ -396,12 +415,4 @@ def load_subscription_yaml(text: str) -> Any:
             return {key: normalize(child, key if isinstance(key, str) else "") for key, child in value.items()}
         return value
 
-    try:
-        parsed = yaml.load(text, Loader=SubscriptionLoader)  # noqa: S506 - SafeLoader 子类
-    except yaml.YAMLError as error:
-        mark = getattr(error, "problem_mark", None)
-        reason = getattr(error, "problem", None) or str(error)
-        if mark is not None:
-            raise YamlParseError(f"{reason} (line {mark.line + 1}, column {mark.column + 1})") from error
-        raise YamlParseError(str(reason)) from error
-    return normalize(parsed)
+    return normalize(load_yaml(text, SubscriptionLoader))

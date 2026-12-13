@@ -98,12 +98,14 @@ export type VersionItem = {
  * Keep this whitelist aligned with the backend schemas/xray_dto.py EDITOR_FIELDS.
  */
 const editorFields = {
+  ipFilter: 'ip_filter',
   serviceName: 'service_name',
   serverName: 'server_name',
   certFile: 'cert_file',
   keyFile: 'key_file',
   allowInsecure: 'allow_insecure',
   requireMlkem: 'require_mlkem',
+  routeGeneration: 'route_generation',
   serverNames: 'server_names',
   privateKey: 'private_key',
   publicKey: 'public_key',

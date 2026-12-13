@@ -100,18 +100,22 @@ async def initialize(state: ReleaseState):
 
 async def scan(state: ReleaseState):
     async with state.db.session(write=True) as session:
-        config, snapshot, _, ready = await snapshot_in_session(session)
-        checked = snapshot.get("checked_unix", 0)
-        due = checked + config.interval_minutes * 60
-        row = await session.scalar(select(Schedule).where(Schedule.key == "agent.releases"))
-        if row is None:
-            row = Schedule(key="agent.releases", name="Agent 版本检查", kind="agent.releases")
-            session.add(row)
-        row.enabled = ready
-        row.interval_seconds = config.interval_minutes * 60
-        row.next_run_at = (
-            (utc_timestamp(datetime.fromtimestamp(due, UTC)) if due > time.time() else utc_now()) if ready else None
-        )
+        await scan_in_session(session)
+
+
+async def scan_in_session(session):
+    config, snapshot, _, ready = await snapshot_in_session(session)
+    checked = snapshot.get("checked_unix", 0)
+    due = checked + config.interval_minutes * 60
+    row = await session.scalar(select(Schedule).where(Schedule.key == "agent.releases"))
+    if row is None:
+        row = Schedule(key="agent.releases", name="Agent 版本检查", kind="agent.releases")
+        session.add(row)
+    row.enabled = ready
+    row.interval_seconds = config.interval_minutes * 60
+    row.next_run_at = (
+        (utc_timestamp(datetime.fromtimestamp(due, UTC)) if due > time.time() else utc_now()) if ready else None
+    )
 
 
 async def run_scheduled(state: ReleaseState, payload):

@@ -15,7 +15,6 @@ from app.services.identity.security import PUBLIC_HEADERS
 # Path parameters naming the audited object, most specific owner first
 # (e.g. a certificate execution is audited against its certificate).
 TARGET_PARAMS = (
-    "file_id",
     "cert_id",
     "provider_id",
     "execution_id",

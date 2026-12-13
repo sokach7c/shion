@@ -25,11 +25,10 @@ from app.models import AlertEvent, AlertRule, Client, Notification, Task, XrayPu
 from app.models import AlertState as EvaluationState
 from app.models.base import new_id, utc_now
 from app.schemas.alerts import METRICS
-from app.schemas.metrics import MetricQuery
 from app.services.observability import queries
 from app.services.observability.alert_templates import event_context, render_notification
 from app.services.observability.registry import interval_seconds
-from app.services.observability.settings import settings_in
+from app.services.observability.settings import probes_in, settings_in
 from app.services.system.notifications import NotificationState
 from app.services.system.tasks import record
 
@@ -191,9 +190,14 @@ async def evaluate(state: AlertState):
         )
         clients = {c.id: c for c in await s.scalars(select(Client))}
         metric_settings = await settings_in(s)
+        probe_revision = (await probes_in(s))["revision"]
         mapping = {}
         if any(r.metric.startswith("xray.") for r in rules):
-            latest = select(func.max(XrayPublication.id)).group_by(XrayPublication.client_id)
+            latest = (
+                select(func.max(XrayPublication.id))
+                .where(XrayPublication.status == "applied")
+                .group_by(XrayPublication.client_id)
+            )
             pairs = (
                 await s.execute(
                     select(XrayPublication, XrayVersion)
@@ -209,20 +213,17 @@ async def evaluate(state: AlertState):
                 mapping[publication.client_id] = set(
                     json.loads(version.config).get("_shion", {}).get("metrics", {}).get("inbound", {}).values()
                 )
-    names = list({r.metric for r in rules if r.metric != "offline"})
-    points = []
-    ids = list(clients)
-    if names:
-        for i in range(0, len(ids), 100):
-            points.extend(await queries.latest(state.db, MetricQuery(client_ids=ids[i : i + 100], names=names)))
-    now = utc_now()
     indexed = {}
-    for p in points:
-        if p["name"] == "system.load" and p["tags"].get("window") != "1":
-            continue
-        if p["name"].startswith("xray.") and p["tags"].get("object_id") not in mapping.get(p["client_id"], set()):
-            continue
-        indexed.setdefault((p["client_id"], p["name"]), []).append(p)
+    for cid in clients:
+        names = {r.metric for r in rules if r.metric != "offline" and (not r.client_ids or cid in r.client_ids)}
+        for name in names:
+            try:
+                indexed[cid, name] = await queries.alert_points(
+                    state.db, cid, name, probe_revision, mapping.get(cid, set())
+                )
+            except Exception as error:
+                logger.warning("告警指标读取失败：客户端={} 指标={} 异常={}", cid, name, type(error).__name__)
+    now = utc_now()
     async with state.db.session(write=True, lock_key="alerts") as s:
         clients = {c.id: c for c in await s.scalars(select(Client))}
         states = {(x.rule_id, x.client_id, x.dimension): x for x in await s.scalars(select(EvaluationState))}
@@ -255,6 +256,10 @@ async def evaluate(state: AlertState):
                     key = (rule.id, cid, dim)
                     seen.add(key)
                     st = states.get(key)
+                    if p.get("historical") and (
+                        not st or not st.last_sample or state.first_scan or elapsed(st.last_sample, p["value_at"]) <= 0
+                    ):
+                        continue
                     if st is None:
                         st = EvaluationState(rule_id=rule.id, client_id=cid, dimension=dim, status="pending")
                         s.add(st)
@@ -326,17 +331,26 @@ async def evaluate(state: AlertState):
                                 event.recovery_value = p["value"]
                             st.event_id = None
                             st.status = "ok"
+        metrics = {rule.id: rule.metric for rule in rules}
         for key, st in states.items():
             if key in seen:
                 continue
             st.since = st.healthy_since = None
             client = clients.get(st.client_id)
             st.status = "paused" if client and (not client.enabled or client.maintenance) else "unknown"
-            if st.client_id not in clients:
+            metric = metrics.get(st.rule_id, "")
+            tags = json.loads(st.dimension)
+            retired = (metric.startswith("probe.") and tags.get("target_revision") != probe_revision) or (
+                metric.startswith("xray.")
+                and st.client_id in mapping
+                and tags.get("object_id") not in mapping[st.client_id]
+            )
+            if st.client_id not in clients or retired:
                 if st.event_id:
                     event = await s.get(AlertEvent, st.event_id)
                     if event:
                         event.status, event.closed_at = "closed", now
+                        event.close_reason = "监控目标配置已变更" if retired else "客户端已删除"
                 await s.delete(st)
 
     state.first_scan = False
@@ -388,26 +402,45 @@ async def notifications(state: AlertState):
                         trigger_unconfirmed = True
             if phase == "recovery" and suppressed:
                 logger.info("告警恢复通知已抑制：event={} reason={}", e.id, suppressed)
-            context = event_context(e, phase, METRICS.get(e.metric) or e.metric or "未知指标")
+            event_key = f"alert:{e.id}:{phase}"
+            failed = False
             try:
-                message = render_notification(e.notification_templates, phase, context)
-            except ValueError:
-                logger.warning("告警模板渲染失败，使用默认内容：event={} phase={}", e.id, phase)
-                message = render_notification(None, phase, context)
-            if trigger_unconfirmed:
-                prefix = f"此前触发通知未获发送确认；本消息报告已确认的恢复状态。事件 {e.id}\n"
-                message["body"] = prefix + message["body"][: 10000 - len(prefix)]
-            await _system_notifications.notify(
-                state.notifier,
-                f"alert:{e.id}:{phase}",
-                message["title"],
-                message["body"],
-                "warning" if phase == "trigger" else "success",
-                category=category,
-                target_id=e.id,
-                suppressed=suppressed,
-            )
+                context = event_context(e, phase, METRICS.get(e.metric) or e.metric or "未知指标")
+                try:
+                    message = render_notification(e.notification_templates, phase, context)
+                except ValueError:
+                    message = render_notification(None, phase, context)
+                if trigger_unconfirmed:
+                    prefix = f"此前触发通知未获发送确认；本消息报告已确认的恢复状态。事件 {e.id}\n"
+                    message["body"] = prefix + message["body"][: 10000 - len(prefix)]
+                await _system_notifications.notify(
+                    state.notifier,
+                    event_key,
+                    message["title"],
+                    message["body"],
+                    "warning" if phase == "trigger" else "success",
+                    category=category,
+                    target_id=e.id,
+                    suppressed=suppressed,
+                )
+            except Exception as error:
+                failed = True
+                logger.warning("告警通知登记失败：事件={} 异常={}", event_key, type(error).__name__)
             async with state.db.session(write=True, lock_key="alerts") as s:
+                if failed and not await s.scalar(select(Notification.id).where(Notification.event_key == event_key)):
+                    s.add(
+                        Notification(
+                            event_key=event_key,
+                            dedupe_key=f"{event_key}:bark:global",
+                            channel="bark",
+                            level="warning",
+                            title="告警通知失败",
+                            body=event_key,
+                            resource=category,
+                            target_id=e.id,
+                            suppressed_reason="registration_failed",
+                        )
+                    )
                 row = await s.get(AlertEvent, e.id)
                 if row:
                     setattr(row, field, True)
@@ -427,7 +460,10 @@ async def notifications(state: AlertState):
             )
         )
     for nid in ids:
-        await _system_notifications.deliver(state.notifier, [nid])
+        try:
+            await _system_notifications.deliver(state.notifier, [nid])
+        except Exception as error:
+            logger.warning("告警投递失败：通知={} 异常={}", nid, type(error).__name__)
 
 
 async def remove(state: AlertState, rid, revision):

@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 from typing import Literal, cast
 
-from sqlalchemy import BigInteger, select, tuple_
+from sqlalchemy import BigInteger, String, select, tuple_
 from sqlalchemy import cast as sql_cast
 
 from app.common.errors import NotFound, TooLarge
@@ -15,7 +15,7 @@ from app.models.metric_store import MetricSeries
 from app.schemas.metrics import MetricQuery
 from app.services.observability.aggregate import combine
 from app.services.observability.common import numeric, observation_seconds, resolve_window, stamp, storage_resolution
-from app.services.observability.queries import context, history, read_buckets, status, traffic_snapshots
+from app.services.observability.queries import bucket_batches, context, history, status, traffic_snapshots
 from app.services.observability.settings import load_policy, settings_in
 from app.services.xray.queries import latest_many
 
@@ -75,6 +75,17 @@ async def inbounds(
             pairs = pairs.where(InboundIdentity.id == iid)
         if uid:
             pairs = pairs.where(User.id == uid)
+        labels = {}
+        if search:
+            labels = await inbound_labels(session, [cid] if cid else list(await session.scalars(select(Client.id))))
+            matched = [key for key, label in labels.items() if search.casefold() in label.casefold()]
+            pairs = pairs.where(
+                User.username.icontains(search, autoescape=True)
+                | User.nickname.icontains(search, autoescape=True)
+                | Client.name.icontains(search, autoescape=True)
+                | sql_cast(InboundIdentity.id, String).contains(search, autoescape=True)
+                | tuple_(InboundIdentity.client_id, InboundIdentity.editor_id).in_(matched)
+            )
         objects = (await session.execute(pairs.limit(4097))).all()
         if len(objects) > 4096:
             raise TooLarge("请按客户端或入站缩小范围")
@@ -90,38 +101,25 @@ async def inbounds(
             }
         ids = list({o.client_id for o in objects})
         settings, clients, states = await context(session, ids)
-        publications = await latest_many(session, XrayPublication, ids)
-        keys = [(p.client_id, p.version) for p in publications.values()]
-
-        versions = (
-            list(
-                await session.scalars(
-                    select(XrayVersion).where(tuple_(XrayVersion.client_id, XrayVersion.version).in_(keys))
-                )
-            )
-            if keys
-            else []
-        )
-        labels = {}
-        for version in versions:
-            client_id, editor = version.client_id, version.editor
-            for inbound in editor.get("inbounds", []):
-                labels[(client_id, inbound.get("id"))] = inbound.get("remark") or inbound.get("tag") or ""
-
-        snapshots = await traffic_snapshots(session, ids, "user_inbound")
+        if not search:
+            labels = await inbound_labels(session, ids)
+        user_ids = {obj.user_id for obj in objects}
+        inbound_ids = {obj.inbound_id for obj in objects}
+        snapshots = await traffic_snapshots(session, ids, "user_inbound", users=user_ids, inbounds=inbound_ids)
         statement = select(MetricSeries).where(
             MetricSeries.entity_id.in_(ids),
             MetricSeries.metric_name.in_(["xray.user_inbound.uplink.delta", "xray.user_inbound.downlink.delta"]),
         )
-        if uid:
-            statement = statement.where(MetricSeries.tags["user_id"].as_string() == uid)
-        if iid:
-            statement = statement.where(MetricSeries.tags["object_id"].as_string() == iid)
+        statement = statement.where(
+            MetricSeries.tags["user_id"].as_string().in_(user_ids),
+            MetricSeries.tags["object_id"].as_string().in_(inbound_ids),
+        )
         storage_step = storage_resolution(step)
         accumulated = {}
-        for series in await session.scalars(statement):
+        identities = list(await session.scalars(statement))
+        async for series, rows, _ in bucket_batches(session, identities, start_ms, end_ms, storage_step, now, policy):
             key = (series.entity_id, series.tags["object_id"], series.tags["user_id"])
-            stats = combine(await read_buckets(session, series, start_ms, end_ms, storage_step, now, policy))
+            stats = combine(rows)
             accumulated.setdefault(key, {})[series.metric_name.split(".")[-2]] = stats
         totals = {}
         for key, directions in accumulated.items():
@@ -177,16 +175,6 @@ async def inbounds(
                 "estimated": bool(values and values[4]),
             }
             items.append(item)
-        if search:
-            needle = search.casefold()
-            items = [
-                i
-                for i in items
-                if needle
-                in " ".join(
-                    (i["username"], i["nickname"], i["client_name"], i["inbound_label"], i["inbound_id"])
-                ).casefold()
-            ]
 
         def sort_key(item):
             if sort == "username":
@@ -220,6 +208,19 @@ async def inbounds(
         }
 
 
+async def inbound_labels(session, ids):
+    publications = await latest_many(session, XrayPublication, ids)
+    keys = [(p.client_id, p.version) for p in publications.values()]
+    versions = await session.scalars(
+        select(XrayVersion).where(tuple_(XrayVersion.client_id, XrayVersion.version).in_(keys))
+    )
+    return {
+        (version.client_id, inbound.get("id")): inbound.get("remark") or inbound.get("tag") or ""
+        for version in versions
+        for inbound in version.editor.get("inbounds", [])
+    }
+
+
 async def user_history(db: Database, cid, iid, uid, range_name="24h", start=None, end=None):
     async with db.session() as session:
         identity = await session.get(InboundIdentity, iid)
@@ -227,7 +228,7 @@ async def user_history(db: Database, cid, iid, uid, range_name="24h", start=None
             raise NotFound("入站不存在")
         if await session.get(User, uid) is None:
             raise NotFound("用户不存在")
-        storage = (await load_policy(session))[0] if start is not None or end is not None else None
+        storage = (await load_policy(session))[0]
 
     start_ms, end_ms, step, _ = resolve_window(range_name, start, end, storage=storage)
     return await history(
@@ -250,7 +251,7 @@ async def user_traffic_history(db: Database, uid, range_name="24h", start=None, 
     async with db.session() as session:
         if await session.get(User, uid) is None:
             raise NotFound("用户不存在")
-        storage = (await load_policy(session))[0] if start is not None or end is not None else None
+        storage = (await load_policy(session))[0]
         ids = list(
             await session.scalars(
                 select(MetricSeries.entity_id)

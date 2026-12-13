@@ -24,8 +24,8 @@ docker compose up -d
 如使用发布包（`shion-x.x.x.zip`），先用同一 Release 附带的 `shion-x.x.x.zip.sha256` 校验（`sha256sum -c`），解压进入 `shion/` 后执行 `./setup.sh` 交互式选择数据库（PostgreSQL 18 或 SQLite）、单端口映射与主控随机路由后缀（镜像固定为该发布包对应版本 `sokacho/shion:x.x.x`），再运行 `docker compose up -d`。升级时修改 `.env` 中 `SHION_IMAGE` 的版本号后执行 `docker compose pull && docker compose up -d`。
 
 - **单端口映射**：默认宿主机 `29880 → 29880`；关闭内置 HTTPS 时监听 HTTP，开启后同一端口切换为 HTTPS。
-- **主控伪装与随机路由后缀**：`setup.sh` 自动生成随机 `server.route_prefix` 写入 `config.yml`。根路径 `/` 伪装为 OpenAI 兼容的 AI 接口服务站点（介绍、模型价格、接入文档与仅限邀请的登录，页面内的 Key 检测直接请求下方的诱饵接口），`/v1/*` 按 OpenAI 兼容接口应答（无 Key 或 Key 格式不符 401、未知路由 404、`sk-` Key 恒为 429 额度耗尽），真实主控位于 `/<route_prefix>/`（12–64 位），其他未授权端点一律返回 404。订阅短链 `/s/`、共享文件 `/f/` 与免密门户 `/portal/` 保留在根路径；伪装开启（或命中独立订阅域名）时，这些入口的任何错误、限流与未认证的门户接口响应都统一为与未知路径逐字节一致的 404。独立订阅域名须使用只覆盖自身的独立证书：与主控共用或互相覆盖（含泛域名）的证书会在保存时被拒绝，否则任何拿到订阅链接的人都能从证书读出主控域名；两者同属一个主域或订阅域未启用 HTTPS 时，系统设置会给出风险提示。
-- **初始凭据**：`setup.sh` 生成 `0600` 权限的 `config.yml`（随机 `auth.secret_key` 与 `server.route_prefix`）和 `.env`（发布包对应版本的镜像、随机 `POSTGRES_PASSWORD`）；重复运行保留已有配置，已有数据却缺失配置时拒绝覆盖。首次启动打开真实主控地址完成初始化向导。
+- **主控伪装与随机路由后缀**：`setup.sh` 自动生成随机 `server.route_prefix` 写入 `config.yml`。根路径 `/` 伪装为 OpenAI 兼容的 AI 接口服务站点（介绍、模型价格、接入文档与仅限邀请的登录，页面内的 Key 检测直接请求下方的诱饵接口），`/v1/*` 按 OpenAI 兼容接口应答（无 Key 或 Key 格式不符 401、未知路由 404、`sk-` Key 恒为 429 额度耗尽），真实主控位于 `/<route_prefix>/`（12–64 位），其他未授权端点一律返回 404。订阅短链 `/s/` 与免密门户 `/portal/` 保留在根路径；伪装开启（或命中独立订阅域名）时，这些入口的任何错误、限流与未认证的门户接口响应都统一为与未知路径逐字节一致的 404。独立订阅域名须使用只覆盖自身的独立证书：与主控共用或互相覆盖（含泛域名）的证书会在保存时被拒绝，否则任何拿到订阅链接的人都能从证书读出主控域名；两者同属一个主域或订阅域未启用 HTTPS 时，系统设置会给出风险提示。
+- **初始凭据**：`setup.sh` 生成 `0600` 权限的 `config.yml`（随机 `auth.secret_key` 与 `server.route_prefix`）和 `.env`（发布包对应版本的镜像、随机 `POSTGRES_PASSWORD`）；重复运行保留已有配置，已有数据却缺失配置时拒绝覆盖。首次启动从数据目录的 `setup.token`（0600）或受限日志 `logs/shion.log` 读取本次启动的引导 Token，在受信任连接上完成初始化或 SQLite 恢复。成功后 Token 失效并删除文件。
 - **数据库**：Compose 显式通过 `SHION_DATABASE_TYPE=postgresql` 连接内部 PostgreSQL 18，持久化目录为 `data/`、`logs/`、`pg-data/`。**已有加密数据禁止替换 `auth.secret_key`。**
 
 ## 本地开发
@@ -58,6 +58,8 @@ docker compose run --rm --no-deps shion python /app/shion-api/run.py --config /a
 新密码写入 `logs/shion.log`，同时撤销原会话。
 
 ### 备份与恢复（`.shionbak`）
+
+备份（`.shionbak`）需用户提供独立口令（12–256 个字符，至少 6 种不同字符），请与文件分开保存；旧明文包不能直接导入。全新 SQLite 实例可在初始化页上传 `.shionbak`，PostgreSQL 仅支持离线恢复。CLI 交互读取口令，归档不含数据库连接密码，需在目标环境重新配置。
 
 在控制台备份页创建并下载口令加密归档（SQLite 使用在线快照，PG 使用镜像内 `pg_dump` 18）。恢复前先停主控，将归档放入 `recovery/` 并解密到尚不存在的目标目录（`--worker-id` 须不同于源实例且在 0–1023 内）：
 

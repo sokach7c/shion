@@ -15,6 +15,7 @@ from app.schemas import clash as dto
 from app.schemas.clash import DetectPayload, EditorInboundSelection, ParsePayload, ResetLinkPayload, SourceImportPayload
 from app.schemas.ids import ID
 from app.schemas.response import ApiResponse
+from app.schemas.system_settings import CDN_PRESETS
 from app.services.clash import editor_api, subscriptions, templates
 from app.services.clash.builder.advanced import REGION_PRESETS
 from app.services.clash.builder.defaults import (
@@ -73,6 +74,7 @@ async def get_meta(_: Admin):
             "ruleCategories": RULE_CATEGORIES,
             "curatedRules": CURATED_RULES,
             "regions": [{key: item[key] for key in ("id", "label", "emoji")} for item in REGION_PRESETS],
+            "cdnPresets": [dict(item) for item in CDN_PRESETS],
         }
     )
 
@@ -118,7 +120,10 @@ async def editor_preview(body: dto.EditorPayload, _: Admin):
 @router.post("/editor/rules", response_model=ApiResponse[dto.RuleEntries])
 async def editor_rules(body: dto.EditorPayload, _: Admin):
     config = body.config
-    return ok(await asyncio.to_thread(rule_entries, config))
+    try:
+        return ok(await asyncio.to_thread(rule_entries, config))
+    except ValueError as error:
+        raise Invalid(str(error)) from error
 
 
 @router.post("/editor/listener-ports", response_model=ApiResponse[list[dto.ListenerPort]])
@@ -181,7 +186,7 @@ async def create_template(body: dto.TemplatePayload, _: Admin, clash: ClashState
 
 
 @router.patch("/templates/{template_id}", response_model=ApiResponse[dto.TemplateSummary])
-async def update_template(template_id: str, body: dto.TemplatePayload, _: Admin, clash: ClashStateDep):
+async def update_template(template_id: str, body: dto.TemplateUpdatePayload, _: Admin, clash: ClashStateDep):
     return ok(
         (await templates.update_template(clash, template_id, _template_payload(body.model_dump(exclude_unset=True))))
     )
@@ -228,7 +233,7 @@ async def get_subscription(subscription_id: ID, _: Admin, clash: ClashStateDep):
 )
 async def update_subscription(
     subscription_id: ID,
-    body: dto.SubscriptionPayload,
+    body: dto.SubscriptionUpdatePayload,
     _: Admin,
     clash: ClashStateDep,
 ):

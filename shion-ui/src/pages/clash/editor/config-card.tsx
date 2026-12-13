@@ -5,17 +5,19 @@ import {
   ZapIcon as Zap,
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useId, useState } from 'react';
 import { LoadingBlock } from '@/components/feedback/loading';
 import { Button } from '@/components/ui/button';
 import { Drawer } from '@/components/ui/drawer';
 import { toast } from '@/components/ui/toast';
+import { CdnSettingsFields } from '@/features/subscription/cdn-fields';
 import { AdvancedMode } from '@/pages/clash/editor/advanced/advanced-mode';
 import { SourcesList } from '@/pages/clash/editor/nodes/sources-panel';
 import { isSourceParsed } from '@/pages/clash/editor/state/sources';
 import { useEditorStore } from '@/pages/clash/editor/state/store';
-import { usePreview, useSourceImport } from '@/pages/clash/editor/state/use-editor-actions';
+import { useClashMeta, usePreview, useSourceImport } from '@/pages/clash/editor/state/use-editor-actions';
 import { TemplatesSection } from '@/pages/clash/editor/templates-section';
+import { cdnDisplayLabel, DEFAULT_CDN_PREFIX, validateCdnPrefix } from '@/utils/cdn';
 
 /** 分区：标题 + 右侧提示，下方为内容。 */
 function Block({ title, hint, children }: { title: string; hint: ReactNode; children: ReactNode }) {
@@ -30,7 +32,57 @@ function Block({ title, hint, children }: { title: string; hint: ReactNode; chil
   );
 }
 
-/** 快捷模式：导入源 + 预设模板 */
+function CdnBlock() {
+  const inputId = useId();
+  const presets = useClashMeta().data?.cdnPresets ?? [];
+  const defaultPrefix = presets[0]?.prefix ?? DEFAULT_CDN_PREFIX;
+  const cdn = useEditorStore((s) => s.config.cdn);
+  const update = useEditorStore((s) => s.update);
+  const enabled = cdn?.enabled === true;
+  const baseUrl = cdn?.baseUrl ?? defaultPrefix;
+  const directDownload = cdn?.directDownload === true;
+  const error = validateCdnPrefix(baseUrl, enabled);
+
+  const setCdn = (next: { enabled: boolean; baseUrl: string; directDownload: boolean }, history = true) => {
+    update(({ config }) => ({ config: { ...config, cdn: next } }), { history });
+  };
+
+  const hint = enabled
+    ? directDownload
+      ? `${cdnDisplayLabel(baseUrl, presets)} · 规则直连`
+      : cdnDisplayLabel(baseUrl, presets)
+    : directDownload
+      ? '规则集直连下载'
+      : '直连';
+
+  return (
+    <Block title="CDN 加速" hint={hint}>
+      <div className="rounded-card bg-raised/60 p-3.5 shadow-[inset_0_0_0_1px_var(--line-subtle)]">
+        <CdnSettingsFields
+          id={inputId}
+          toggleLabel="启用 GitHub 链接 CDN 加速"
+          toggleDescription="关闭时保持原始地址；开启后直接反馈在生成配置与预览中，不影响模板与原始导入源。"
+          presets={presets}
+          enabled={enabled}
+          baseUrl={baseUrl}
+          invalid={Boolean(error)}
+          error={error || undefined}
+          directDownload={{
+            checked: directDownload,
+            onChange: (next) => setCdn({ enabled, baseUrl, directDownload: next }, true),
+          }}
+          onToggle={(next) =>
+            setCdn({ enabled: next, baseUrl: next ? baseUrl || defaultPrefix : baseUrl, directDownload }, true)
+          }
+          onSelectPreset={(prefix) => setCdn({ enabled: true, baseUrl: prefix, directDownload }, true)}
+          onChangeUrl={(value) => setCdn({ enabled, baseUrl: value, directDownload }, false)}
+        />
+      </div>
+    </Block>
+  );
+}
+
+/** 快捷模式：导入源 + 预设模板 + CDN 加速 */
 export function QuickMode() {
   const nodeCount = useEditorStore((s) => s.nodes.length);
   const sourceCount = useEditorStore((s) => (s.config.sources ?? []).filter((src) => src.content.trim()).length);
@@ -51,6 +103,7 @@ export function QuickMode() {
       <Block title="分流模板" hint="可随时切换">
         <TemplatesSection />
       </Block>
+      <CdnBlock />
     </div>
   );
 }

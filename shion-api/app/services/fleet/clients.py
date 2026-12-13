@@ -72,6 +72,7 @@ PUBLIC_FIELDS = (
     "traffic_limit_bytes",
     "traffic_block_percent",
     "traffic_reset_day",
+    "traffic_count_mode",
     "enabled",
     "maintenance",
     "connection_mode",
@@ -257,7 +258,7 @@ async def save(state: ClientState, payload: ClientCreate, client_id=None):
     try:
         async with state.database.session(
             write=True,
-            lock_key=("resources", f"client:{client_id}") if client_id else ("resources", "default"),
+            lock_key=("resources", "plans", f"client:{client_id}") if client_id else ("resources", "default"),
         ) as session:
             if client_id:
                 row = await session.get(Client, client_id)
@@ -271,9 +272,14 @@ async def save(state: ClientState, payload: ClientCreate, client_id=None):
                     runtime=ClientRuntime(),
                 )
                 session.add(row)
+            enabling = client_id and not row.enabled and values.get("enabled")
             for key, value in values.items():
                 setattr(row, key, value)
             await session.flush()
+            if enabling:
+                from app.services.plans.authorization import check_payloads
+
+                await check_payloads(session, [client_id])
             result = public(state, row)
     except IntegrityError:
         raise Conflict("客户端名称已存在或字段约束冲突") from None
@@ -286,7 +292,7 @@ async def save(state: ClientState, payload: ClientCreate, client_id=None):
 async def flags(state: ClientState, client_id, payload: ClientFlags):
     async with state.database.session(
         write=True,
-        lock_key=("resources", f"client:{client_id}") if client_id else ("resources", "default"),
+        lock_key=("resources", "plans", f"client:{client_id}"),
     ) as session:
         row = await session.get(Client, client_id)
         if row is None:
@@ -295,6 +301,10 @@ async def flags(state: ClientState, client_id, payload: ClientFlags):
         for key, value in payload.model_dump(exclude_none=True).items():
             setattr(row, key, value)
         await session.flush()
+        if row.enabled and not old_enabled:
+            from app.services.plans.authorization import check_payloads
+
+            await check_payloads(session, [client_id])
         result = public(state, row)
     if old_enabled and not row.enabled:
         state.seen.pop(client_id, None)

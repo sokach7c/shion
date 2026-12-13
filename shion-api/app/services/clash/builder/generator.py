@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import re
+from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
 from app.common.errors import Invalid
-from app.parsers.mihomo import is_supported_node, normalize_vless_for_generation, stable_json
+from app.parsers.mihomo import is_supported_node, sanitize_node, stable_json
 from app.parsers.nodes import is_subscription_info_node_name
 from app.parsers.util import Json, is_int, is_record, trimmed
 from app.parsers.yaml_io import (
@@ -30,7 +32,13 @@ from app.services.clash.builder.names import (
     build_module_name_map,
     resolve_module_name,
 )
-from app.services.clash.builder.rules import choose_fallback_policy_target, generate_rules, with_builtin_policy_targets
+from app.services.clash.builder.rules import (
+    choose_fallback_policy_target,
+    generate_rules,
+    validate_policy_name,
+    with_builtin_policy_targets,
+)
+from app.services.system.cdn import is_github_url
 
 
 class GenerateError(Invalid, ValueError):
@@ -38,6 +46,74 @@ class GenerateError(Invalid, ValueError):
 
 
 GENERATED_SECTION_KEYS = ("proxies", "proxy-groups", "rule-providers", "rules")
+_CDN_TOP_KEYS = frozenset({"geox-url", "external-ui-url"})
+
+
+def _rewrite_github_urls(value: Any, prefix: str) -> Any:
+    if isinstance(value, str):
+        return prefix + value if is_github_url(value) else value
+    if isinstance(value, list):
+        return [_rewrite_github_urls(item, prefix) for item in value]
+    if isinstance(value, dict):
+        return {key: _rewrite_github_urls(item, prefix) for key, item in value.items()}
+    return value
+
+
+def apply_github_cdn(clash: Json, cdn_config: Json | None) -> Json:
+    """按订阅 CDN 配置为生成结果中的 GitHub 下载链接添加加速前缀，并按需为 rule-providers 添加 proxy: DIRECT。"""
+    if not is_record(cdn_config):
+        return clash
+    raw_base = cdn_config.get("baseUrl")
+    prefix = raw_base if cdn_config.get("enabled") is True and isinstance(raw_base, str) and raw_base else ""
+    direct = cdn_config.get("directDownload") is True
+    if not prefix and not direct:
+        return clash
+    out: Json = {}
+    for key, value in clash.items():
+        if key == "rule-providers" and isinstance(value, dict):
+            rewritten_rules: Json = {}
+            for name, provider in value.items():
+                if not isinstance(provider, dict):
+                    rewritten_rules[name] = provider
+                    continue
+                entry = dict(provider)
+                if prefix and isinstance(entry.get("url"), str):
+                    entry["url"] = _rewrite_github_urls(entry["url"], prefix)
+                if direct and entry.get("type") == "http":
+                    entry["proxy"] = "DIRECT"
+                rewritten_rules[name] = entry
+            out[key] = rewritten_rules
+        elif key == "proxy-providers" and isinstance(value, dict):
+            out[key] = (
+                {
+                    name: (
+                        {**provider, "url": _rewrite_github_urls(provider["url"], prefix)}
+                        if isinstance(provider, dict) and isinstance(provider.get("url"), str)
+                        else provider
+                    )
+                    for name, provider in value.items()
+                }
+                if prefix
+                else value
+            )
+        elif key == "proxy-groups" and isinstance(value, list):
+            out[key] = (
+                [
+                    (
+                        {**group, "icon": _rewrite_github_urls(group["icon"], prefix)}
+                        if isinstance(group, dict) and isinstance(group.get("icon"), str)
+                        else group
+                    )
+                    for group in value
+                ]
+                if prefix
+                else value
+            )
+        elif key in _CDN_TOP_KEYS:
+            out[key] = _rewrite_github_urls(value, prefix) if prefix else value
+        else:
+            out[key] = value
+    return out
 
 
 def _parse_base_config(text: str) -> Json:
@@ -67,13 +143,14 @@ def _normalize_base_patch(base: Json) -> Json:
     return patch
 
 
-def ensure_unique_proxy_names(nodes: list[Json]) -> list[Json]:
+def ensure_unique_proxy_names(nodes: list[Json], reserved: set[str] | None = None) -> list[Json]:
     """同名节点从第二次起追加 " (2)/(3)…"。"""
-    used: set[str] = set()
+    used = set(reserved or ())
     counter: dict[str, int] = {}
     out: list[Json] = []
     for node in nodes:
         base = str(node.get("name") or "").strip() or "未命名节点"
+        base = re.sub(r"[,\x00-\x1f\x7f-\x9f\u2028\u2029]", "_", base)
         if base not in used:
             used.add(base)
             counter[base] = 1
@@ -134,24 +211,29 @@ def apply_dialer_proxy(nodes: list[Json], groups: list[Json]) -> list[Json]:
     mapping: dict[str, str] = {}
     for group in groups:
         for target in group.get("targetNodes") or []:
-            mapping.setdefault(target, group["name"])
+            if target in mapping and mapping[target] != group["name"]:
+                raise GenerateError(f"节点「{target}」不能同时使用多个中转组")
+            mapping[target] = group["name"]
     return [{**node, "dialer-proxy": mapping[node["name"]]} if node.get("name") in mapping else node for node in nodes]
 
 
-def _sanitize_dialer_groups(groups: list[Json], node_names: set[str], group_names: set[str]) -> list[Json]:
-    out = []
+def validate_proxy_graph(nodes: list[Json], groups: list[Json], filtered: set[str]) -> None:
+    dependencies = {node["name"]: [node["dialer-proxy"]] if "dialer-proxy" in node else [] for node in nodes}
     for group in groups:
-        relays = [
-            n
-            for n in unique_proxy_names([trimmed(n) for n in group.get("relayNodes") or []])
-            if n == "DIRECT" or n in node_names or n in group_names
-        ]
-        targets = [
-            n for n in unique_proxy_names([trimmed(n) for n in group.get("targetNodes") or []]) if n in node_names
-        ]
-        # 无中转节点时清空目标，避免 dialer-proxy 指向不存在的组
-        out.append({**group, "relayNodes": relays, "targetNodes": targets if relays else []})
-    return out
+        name = group["name"]
+        if not group.get("proxies") and not group.get("use"):
+            raise GenerateError(f"分组「{name}」没有可用成员")
+        dependencies[name] = group.get("proxies") or []
+    for name, targets in dependencies.items():
+        for target in targets:
+            if not isinstance(target, str) or (
+                target not in dependencies and target not in filtered and target not in ("DIRECT", "REJECT")
+            ):
+                raise GenerateError(f"代理依赖不存在：{name} → {target}")
+    try:
+        TopologicalSorter(dependencies).prepare()
+    except CycleError as error:
+        raise GenerateError(f"代理依赖循环：{' → '.join(reversed(error.args[1]))}") from error
 
 
 # 基础配置中参与绑定的全局入站端口；生成的 mixed 监听同时占用 TCP/UDP，必须避开。
@@ -296,14 +378,15 @@ def share_health_checks(config: Json) -> Json:
     return {**config, "proxy-providers": providers, "proxy-groups": [replacements.get(id(g), g) for g in groups]}
 
 
-def generate_clash_config(options: Json) -> Json:
+def generate_clash_config(options: Json, *, singbox_warnings: list[str] | None = None) -> Json:
     """options: nodes, proxyProviders, template, userConfig, dialerProxyGroups, customProxyGroups, customRuleSets,
     proxyGroupAdvanced, builtinRuleEdits, proxyGroupNameOverrides, proxyGroupOrder, groupListeners。"""
     nodes: list[Json] = [n for n in options.get("nodes") or [] if is_record(n)]
     template = options.get("template") or "standard"
     user_config: Json = options.get("userConfig") or {}
-    dialer_groups: list[Json] = options.get("dialerProxyGroups") or []
-    custom_groups: list[Json] = options.get("customProxyGroups") or []
+    dialer_groups: list[Json] = copy.deepcopy(options.get("dialerProxyGroups") or [])
+    custom_groups: list[Json] = copy.deepcopy(options.get("customProxyGroups") or [])
+    advanced = copy.deepcopy(options.get("proxyGroupAdvanced") or {})
     overrides = options.get("proxyGroupNameOverrides")
     config: Json = {**default_user_config(template), **{k: v for k, v in user_config.items() if v is not None}}
     explicit_base = isinstance(user_config.get("dnsYaml"), str)
@@ -322,7 +405,9 @@ def generate_clash_config(options: Json) -> Json:
     )
 
     normalized: list[Json] = []
+    filtered = set(options.get("excludedNodeNames") or []) if singbox_warnings is not None else set()
     for node in nodes:
+        node = sanitize_node(node)
         node_type = node.get("type") if isinstance(node.get("type"), str) else ""
         has_fp = isinstance(node.get("client-fingerprint"), str) and bool(node["client-fingerprint"].strip())
         apply_fp = (
@@ -336,37 +421,54 @@ def generate_clash_config(options: Json) -> Json:
             )
         )
         current = {**node, "client-fingerprint": fingerprint} if apply_fp else node
-        normalized.append(normalize_vless_for_generation(current) if node_type == "vless" else current)
+        if is_supported_node(current):
+            normalized.append(current)
+        elif singbox_warnings is not None:
+            filtered.add(trimmed(current.get("name")))
+            singbox_warnings.append(f"节点「{trimmed(current.get('name'))}」未导出：协议或字段无效")
 
-    unique_nodes = ensure_unique_proxy_names([n for n in normalized if is_supported_node(n)])
-    node_names = {n["name"] for n in unique_nodes}
     active_custom = [g for g in custom_groups if g and g.get("enabled") is not False]
-    relay_group_names = valid_dialer_relay_group_names(custom_groups, config["enabledGroups"], overrides)
     enabled_dialers = [g for g in dialer_groups if g and g.get("enabled") is not False]
-    sanitized_dialers = (
-        _sanitize_dialer_groups(enabled_dialers, node_names, relay_group_names) if enabled_dialers else []
-    )
-    all_nodes = apply_dialer_proxy(unique_nodes, sanitized_dialers) if sanitized_dialers else unique_nodes
-    valid_dialer_names = {
-        "DIRECT",
-        *node_names,
-        *provider_names,
-        *relay_group_names,
-        *(trimmed(g.get("name")) for g in sanitized_dialers),
-    }
-    output_nodes: list[Json] = []
-    for node in all_nodes:
-        dialer = node["dialer-proxy"].strip() if isinstance(node.get("dialer-proxy"), str) else ""
-        output_nodes.append(
-            {k: v for k, v in node.items() if k != "dialer-proxy"}
-            if dialer and dialer not in valid_dialer_names
-            else node
-        )
+    if len({group["id"] for group in enabled_dialers}) != len(enabled_dialers):
+        raise GenerateError("中转组 ID 不能重复")
+    reserved = {"DIRECT", "REJECT"}
+    group_names = [resolve_module_name(mid, overrides) for mid in MODULE_BY_ID if mid in config["enabledGroups"]]
+    group_names.extend(group["name"] for group in [*active_custom, *enabled_dialers])
+    for name in group_names:
+        validate_policy_name(name)
+        if name in reserved:
+            raise GenerateError(f"分组名称重复或与保留策略冲突：{name}")
+        reserved.add(name)
+    filtered.difference_update(trimmed(node.get("name")) for node in normalized)
+    unique_nodes = ensure_unique_proxy_names(normalized, reserved | filtered)
+    node_names = {node["name"] for node in unique_nodes}
+    if not provider_names and not any(not is_subscription_info_node_name(name) for name in node_names):
+        raise GenerateError("没有可用代理节点或代理提供者")
+    renamed: dict[str, str] = {}
+    for original, node in zip(normalized, unique_nodes, strict=True):
+        renamed.setdefault(trimmed(original.get("name")), node["name"])
+    for settings in [*advanced.values(), *(group.get("advanced") or {} for group in active_custom)]:
+        for field in ("extraMembers", "excludedMembers", "memberOrder"):
+            for member in settings.get(field) or []:
+                if member.get("kind") == "node" and member.get("name") in renamed:
+                    member["name"] = renamed[member["name"]]
+    for group in enabled_dialers:
+        group["relayNodes"] = [
+            name if name in reserved else renamed.get(name, name) for name in group.get("relayNodes") or []
+        ]
+        group["targetNodes"] = [renamed.get(name, name) for name in group.get("targetNodes") or []]
+        if not group["relayNodes"]:
+            raise GenerateError(f"中转组「{group['name']}」没有可用成员")
+        for target in group["targetNodes"]:
+            if target not in node_names and target not in filtered:
+                raise GenerateError(f"中转组「{group['name']}」目标不存在：{target}")
+    output_nodes = apply_dialer_proxy(unique_nodes, enabled_dialers)
 
     # 节点监听：mixed 入站固定走指定节点
     node_listeners: list[Json] = []
     ports = config.get("listenerPorts")
     if is_record(ports):
+        ports = {renamed.get(name, name): port for name, port in ports.items()}
         used_ports: set[int] = set()
         for node in output_nodes:
             port = ports.get(node["name"])
@@ -379,7 +481,7 @@ def generate_clash_config(options: Json) -> Json:
                 )
 
     dialer_out = generate_dialer_proxy_groups(
-        sanitized_dialers, config["testUrl"], config["testInterval"], provider_names
+        enabled_dialers, config["testUrl"], config["testInterval"], provider_names
     )
     gen_opts: Json = {
         "nodes": output_nodes,
@@ -390,7 +492,7 @@ def generate_clash_config(options: Json) -> Json:
         "testInterval": config["testInterval"],
         "customProxyGroups": custom_groups,
         "customRuleSets": options.get("customRuleSets") or [],
-        "proxyGroupAdvanced": options.get("proxyGroupAdvanced") or {},
+        "proxyGroupAdvanced": advanced,
         "builtinRuleEdits": options.get("builtinRuleEdits"),
         "cnIpNoResolve": config.get("cnIpNoResolve"),
         "experimentalCnUseCnRuleSet": config.get("experimentalCnUseCnRuleSet"),
@@ -408,6 +510,7 @@ def generate_clash_config(options: Json) -> Json:
         indexes = [i for i, g in enumerate(groups) if g["name"] in (module_names["select"], module_names["auto"])]
         insert_at = max(indexes) + 1 if indexes else 0
         groups = [*groups[:insert_at], *dialer_out, *groups[insert_at:]]
+    validate_proxy_graph(output_nodes, groups, filtered)
     order_keys = [k.strip() for k in options.get("proxyGroupOrder") or [] if isinstance(k, str) and k.strip()]
     if order_keys:
         name_to_key = {resolve_module_name(m["id"], overrides): f"module:{m['id']}" for m in PROXY_GROUP_MODULES}
@@ -415,7 +518,7 @@ def generate_clash_config(options: Json) -> Json:
             {trimmed(g.get("name")): f"custom:{g['id']}" for g in active_custom if trimmed(g.get("name"))}
         )
         name_to_key.update(
-            {trimmed(g.get("name")): f"dialer:{g['id']}" for g in sanitized_dialers if trimmed(g.get("name"))}
+            {trimmed(g.get("name")): f"dialer:{g['id']}" for g in enabled_dialers if trimmed(g.get("name"))}
         )
         by_key: dict[str, Json] = {}
         default_keys: list[str] = []
@@ -513,7 +616,8 @@ def generate_clash_config(options: Json) -> Json:
             "fallbackPolicyTarget": fallback_target,
         }
     )
-    return share_health_checks(clash) if config.get("sharedHealthChecks") is True else clash
+    result = share_health_checks(clash) if config.get("sharedHealthChecks") is True else clash
+    return apply_github_cdn(result, options.get("cdn"))
 
 
 def generate_clash_yaml(options: Json) -> str:

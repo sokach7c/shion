@@ -22,7 +22,7 @@ from app.common.errors import Forbidden, Invalid
 from app.models import Log, MetricIngestState
 from app.schemas.alerts import RuleInput
 from app.schemas.monitoring import MonitoringSettings
-from app.services.fleet.channel import Channel, encoded, raw
+from app.services.fleet.channel import Channel, encoded, push_aad, push_identity, raw
 from app.services.fleet.transport import PROBE_LIMIT, USER_AGENT, pack
 from app.services.observability import metrics as service
 from app.services.observability import settings
@@ -109,12 +109,14 @@ class ProbeAPITests(MonitoringCase):
                 },
             )
             self.assertEqual(response.status_code, 412)
+            identity = push_identity("probe-http", "a" * 64)
             handshake = await http.post(
                 "/api/v1/remote/heartbeat",
-                content=pack({"instance_id": "probe-http", "machine_id": "a" * 64}),
+                content=pack({"handshake": True, "instance_id": "probe-http", "machine_id": "a" * 64}),
                 headers={
                     "X-Key-Exchange": encoded(raw(private.public_key())),
-                    "Authorization": http_proof(self.token, raw(private.public_key())),
+                    "X-Push-Identity": identity,
+                    "Authorization": http_proof(self.token, raw(private.public_key()) + identity.encode()),
                 },
             )
             self.assertEqual(handshake.status_code, 200)
@@ -124,14 +126,18 @@ class ProbeAPITests(MonitoringCase):
             shared = self.transport.push_channels["1"].channel
 
             async def exchange(action, payload):
+                kind = "probe/" + action
+                request = channel.encrypt(
+                    pack({"version": 5, "request_id": "http-" + action, **payload}), push_aad(kind, identity)
+                )
                 result = await http.post(
                     "/api/v1/remote/probe/" + action,
-                    content=channel.encrypt(pack({"version": 5, "request_id": "http-" + action, **payload})),
+                    content=request,
                     headers={"X-Encrypted": "1"},
                 )
                 self.assertEqual(result.status_code, 200, result.text)
                 self.assertEqual(result.headers["x-encrypted"], "1")
-                return json.loads(channel.decrypt(result.content))
+                return json.loads(channel.decrypt(result.content, push_aad(kind, identity, request)))
 
             config = await exchange("sync", {"capabilities": ["system"]})
             self.assertEqual(
@@ -161,10 +167,10 @@ class ProbeAPITests(MonitoringCase):
                     )
                 },
                 {
-                    "speed_interval_seconds": 5,
-                    "report_interval_seconds": 10,
-                    "system_interval_seconds": 20,
-                    "probe_interval_seconds": 120,
+                    "speed_interval_seconds": 3,
+                    "report_interval_seconds": 5,
+                    "system_interval_seconds": 10,
+                    "probe_interval_seconds": 180,
                 },
             )
             epoch = str(uuid4())

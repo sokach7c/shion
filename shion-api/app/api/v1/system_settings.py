@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 import app.services.fleet.releases as _agent_releases
+import app.services.system.cdn as _cdn_service
 import app.services.system.geodata as _geodata_service
 import app.services.system.notifications as _system_notifications
 import app.services.system.storage as _system_storage
@@ -28,7 +29,7 @@ from app.api.v1.deps import (
 )
 from app.schemas import system_settings as dto
 from app.schemas.authorization import LeaseSettings
-from app.schemas.backups import BackupView
+from app.schemas.backups import BackupPassword, BackupView
 from app.schemas.clash import SourceSecuritySettings
 from app.schemas.history import HistorySettings
 from app.schemas.ids import ID
@@ -74,6 +75,16 @@ class AccessResponse(JSONResponse):
 router = APIRouter(tags=["system-settings"], route_class=AuditedRoute, dependencies=[Depends(require_admin)])
 
 
+@router.get("/settings/cdn", response_model=ApiResponse[dto.CdnSettingsView])
+async def cdn_settings(database: DatabaseDep):
+    return ok(await _cdn_service.get(database))
+
+
+@router.put("/settings/cdn", response_model=ApiResponse[dto.CdnSettingsView])
+async def save_cdn_settings(database: DatabaseDep, payload: dto.CdnSettings):
+    return ok(await _cdn_service.update(database, payload))
+
+
 @router.get("/settings/geodata", response_model=ApiResponse[GeoSettings])
 async def geo_settings(geodata: GeodataStateDep):
     return ok((await _geodata_service.settings(geodata)).model_dump())
@@ -97,8 +108,8 @@ async def sync_geodata(geodata: GeodataStateDep, tasks: TasksDep, request: Reque
 
 
 @router.get("/geodata/location", response_model=ApiResponse[dto.GeoLocation])
-async def location(geodata: GeodataStateDep, request: Request):
-    return ok(await _geodata_service.locate(geodata, request.client.host if request.client else None))
+async def location(geodata: GeodataStateDep):
+    return ok(await _geodata_service.locate(geodata))
 
 
 @router.get("/settings/turnstile", response_model=ApiResponse[dto.TurnstileSettings])
@@ -222,16 +233,16 @@ async def list_backups(backups: BackupsStateDep):
 
 
 @router.post("/backups", response_model=ApiResponse[BackupView])
-async def create_backup(backups: BackupsStateDep, actor: Admin, request: Request):
-    return ok(await backup_service.create(backups, actor["sub"], request.state.log_id))
+async def create_backup(payload: BackupPassword, backups: BackupsStateDep, actor: Admin, request: Request):
+    return ok(await backup_service.create(backups, actor["sub"], request.state.log_id, payload.passphrase))
 
 
 @router.get("/backups/{backup_id}/download")
 async def download_backup(backups: BackupsStateDep, backup_id: ID):
     return FileResponse(
         backup_service.get_path(backups, backup_id),
-        filename=f"{backup_id}.tar.gz",
-        media_type="application/gzip",
+        filename=f"{backup_id}{backup_service.BACKUP_SUFFIX}",
+        media_type="application/octet-stream",
     )
 
 

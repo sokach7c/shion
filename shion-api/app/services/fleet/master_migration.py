@@ -39,6 +39,7 @@ REASONS = {
     "target_unreachable": "Agent 无法访问新主控，请检查地址、证书及防火墙",
     "identity_mismatch": "新地址的主控身份验证失败，未修改配置",
     "config_write_failed": "配置写入失败或已变化，请核对文件后手动恢复",
+    "config_sync_failed": "配置已替换，但目录同步失败，请检查磁盘并核对配置后重启",
 }
 
 
@@ -187,10 +188,12 @@ async def execute(state: MigrationState, payload):
             )
         if before.get("mode") == "pull":
             return result("pull_mode", "Agent 实际运行于纯 Pull 模式，无需迁移主动连接地址")
-        if before.get("digest") == url_digest(target):
-            return result("already_current", "Agent 已使用目标地址，无需重启", True)
-        if before.get("stored_digest") != before.get("digest"):
+        if not before.get("stored_digest"):
+            return result("config_unavailable", REASONS["config_unavailable"])
+        if before["stored_digest"] != before.get("digest"):
             return result("restart_pending", "Agent 配置与运行地址不同，请先人工核对或重启；未重复修改")
+        if before["digest"] == url_digest(target):
+            return result("already_current", "Agent 已使用目标地址，无需重启", True)
         if not isinstance(before.get("boot_id"), str) or not re.fullmatch(r"[a-f0-9]{32}", before["boot_id"]):
             return result("invalid_status", "Agent 返回的进程信息无效，未修改配置")
         # Persist intent before sending, so a controller restart can reconcile without replay.
@@ -203,14 +206,18 @@ async def execute(state: MigrationState, payload):
         started = time.monotonic()
         try:
             logger.debug("Agent 主控地址迁移指令发送中：客户端={}", cid)
-            await call(
-                cid,
-                "POST",
-                PATH,
-                {"master_url": target, "expected_digest": before["digest"], "migration_id": payload["migration_id"]},
-                migration=True,
-                timeout=15,
-            )
+            request = {
+                "master_url": target,
+                "expected_digest": before["digest"],
+                "migration_id": payload["migration_id"],
+            }
+            for attempt in range(2):
+                try:
+                    await call(cid, "POST", PATH, request, migration=True, timeout=15)
+                    break
+                except MigrationRejected as exc:
+                    if attempt or exc.code != "config_sync_failed":
+                        raise
         except MigrationRejected as exc:
             logger.warning("Agent 主控地址迁移指令被拒绝：客户端={}，原因={}", cid, exc.code)
             return result(exc.code, REASONS.get(exc.code, "Agent 拒绝主控地址迁移指令，请核对远端状态"))

@@ -22,10 +22,12 @@ from app.models import (
     ClientRuntime,
     Task,
     XrayPublication,
+    XrayVersion,
 )
 from app.schemas.authorization import LeaseSettings
+from app.schemas.persistent_settings import GeoDataSetting
 from app.services.fleet import clients, config_sync, upgrades
-from app.services.fleet.channel import Channel, encoded, raw
+from app.services.fleet.channel import Channel, encoded, push_aad, push_identity, raw
 from app.services.fleet.transport import (
     PULL_PROOF_REQUEST,
     USER_AGENT,
@@ -41,6 +43,39 @@ from app.services.xray import service as xray
 
 
 class ExchangeTests(MemoryCase):
+    async def test_ledger_ack_follows_ingest_without_mutating_grant(self):
+        _, ingest, grant = self.exchange_mocks()
+        payload = {"state": self.status(), "usage": {"sequence": "44", "ledger_ack_supported": True}}
+        result = await xray.exchange(self.state, "1", payload)
+        self.assertEqual(result["authorization"], {"revision": "g1", "ledger_ack": "44"})
+        self.assertEqual(grant.return_value, {"revision": "g1"})
+        ingest.side_effect = Conflict("rejected")
+        self.assertIsNone((await xray.exchange(self.state, "1", payload))["authorization"])
+
+    async def test_control_observes_only_state_with_matching_receipt(self):
+        _, ingest, grant = self.exchange_mocks()
+        for action in ("start", "stop", "restart"):
+            running = action != "stop"
+            task = asyncio.create_task(xray.control(self.state, {"client_id": "1", "action": action}))
+            await asyncio.sleep(0)
+            first = await xray.exchange(self.state, "1", {"state": self.status(running=not running)})
+            command = first["command"]
+            assert isinstance(command, dict)
+            await xray.exchange(self.state, "1", {"state": self.status(), "receipt": {"id": "wrong", "success": True}})
+            self.assertFalse(task.done())
+            await xray.exchange(
+                self.state,
+                "1",
+                {
+                    "state": self.status(running=running, stopped=not running),
+                    "receipt": {"id": command["id"], "success": True},
+                },
+            )
+            self.assertEqual((await task)["running"], running)
+            self.assertEqual(self.state.observed["1"][1]["running"], running)
+        ingest.assert_not_awaited()
+        grant.assert_not_awaited()
+
     async def test_busy_exchange_does_not_observe_ingest_or_mark_success(self):
         _, ingest, grant = self.exchange_mocks()
         with patch.object(xray, "observe") as observe:
@@ -137,30 +172,78 @@ class ExchangeTests(MemoryCase):
 
 
 class ObserveTests(MemoryCase):
+    async def test_retired_pending_does_not_confirm_unapplied_revision(self):
+        status = self.status(desired_revision="10", retired_revision="10", publication_stage="retired")
+        await xray.observe(self.state, "1", status)
+        with Session(self.engine) as session:
+            publication = required_row(session, XrayPublication, "10")
+            self.assertTrue(publication.report["delivery_retired"])
+            self.assertEqual(publication.status, "superseded")
+
+    async def test_reject_invalid_receipts_and_recover_from_contradiction(self):
+        for changes in (
+            {"authorization_until": {}},
+            {"authorization_until": "2030-01-01T00:00:00"},
+            {"core_version": ["test"]},
+            {"core_version": "a" * 65},
+            {"sync_status": "applying"},
+            {"sync_status": "failed", "publication_stage": "failed", "received_hash": "b" * 64},
+            {"sync_status": "applying", "publication_stage": "failed", "received_hash": "a" * 64},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                await xray.observe(self.state, "1", self.status(desired_revision="10", **changes))
+        with Session(self.engine) as session:
+            publication = required_row(session, XrayPublication, "10")
+            self.assertEqual(publication.status, "pending")
+            publication.status, publication.report = "failed", {"publication_stage": "failed"}
+            session.commit()
+        await xray.observe(
+            self.state,
+            "1",
+            self.status(
+                desired_revision="10",
+                cached_revision="10",
+                applied_revision="10",
+                running=True,
+                stopped=False,
+                sync_status="applied",
+                publication_stage="applied",
+                config_hash="a" * 64,
+                received_hash="a" * 64,
+            ),
+        )
+        with Session(self.engine) as session:
+            self.assertEqual(required_row(session, XrayPublication, "10").status, "applied")
+
     async def test_unchanged_and_volatile_heartbeats_only_open_read_sessions(self):
-        status = self.status(authorization_until="first")
+        status = self.status(authorization_until="2030-01-01T08:00:00+08:00")
         await xray.observe(self.state, "1", status)
         self.sessions.clear()
         for _ in range(5):
             await xray.observe(self.state, "1", status)
-        await xray.observe(self.state, "1", {**status, "authorization_until": "renewed"})
+        await xray.observe(self.state, "1", {**status, "authorization_until": "2030-01-02T00:00:00Z"})
         self.assertEqual(self.sessions, [(False, None)] * 6)
-        self.assertEqual(self.state.observed["1"][1]["authorization_until"], "renewed")
+        self.assertEqual(self.state.observed["1"][1]["authorization_until"], "2030-01-02T00:00:00.000Z")
         with Session(self.engine) as session:
             self.assertEqual(
-                required_row(session, XrayPublication, "10").report["runtime"]["authorization_until"], "first"
+                required_row(session, XrayPublication, "10").report["runtime"]["authorization_until"],
+                "2030-01-01T00:00:00.000Z",
             )
 
     async def test_stable_change_and_expired_interval_persist(self):
-        await xray.observe(self.state, "1", self.status(authorization_until="first"))
-        for status in (self.status(core_version="new"), self.status(core_version="new", authorization_until="renewed")):
+        await xray.observe(self.state, "1", self.status(authorization_until="2030-01-01T00:00:00Z"))
+        for status in (
+            self.status(core_version="26.11.9"),
+            self.status(core_version="26.11.9", authorization_until="2030-01-02T00:00:00Z"),
+        ):
             self.state.persisted_reports["1"] = ("10", time.monotonic() - 61)
             self.sessions.clear()
             await xray.observe(self.state, "1", status)
             self.assertEqual(self.sessions, [(False, None), (True, "client:1")])
         with Session(self.engine) as session:
             self.assertEqual(
-                required_row(session, XrayPublication, "10").report["runtime"]["authorization_until"], "renewed"
+                required_row(session, XrayPublication, "10").report["runtime"]["authorization_until"],
+                "2030-01-02T00:00:00.000Z",
             )
 
     async def test_publication_is_revalidated_under_write_transaction(self):
@@ -214,6 +297,26 @@ class SchedulingTests(MemoryCase):
             await config_sync.synchronize(self.state)
         notify.assert_awaited_once_with(self.state)
         sync.assert_awaited_once_with(self.state, "stale", fallback=True)
+
+    async def test_inbound_geoip_drives_first_sync_and_diagnosis(self):
+        await write_setting(self.db, "geodata.config", GeoDataSetting(revision="initialized"))
+        with Session(self.engine) as session:
+            target = required_row(session, XrayVersion, "101")
+            target.editor = {
+                "inbounds": [
+                    {"enable": True, "ipFilter": {"mode": "allow", "entries": ["geoip:cn", "192.0.2.1/32"]}},
+                    {"enable": True, "ipFilter": {"mode": "deny", "entries": ["geoip:jp", "geoip:cn"]}},
+                    {"enable": False, "ipFilter": {"mode": "deny", "entries": ["geoip:us"]}},
+                ]
+            }
+            session.commit()
+        self.exchange_mocks()
+        self.transport.call = AsyncMock(return_value=self.status())
+        await xray.sync(self.state, "1")
+        self.assertEqual(self.transport.call.await_args_list[0].args[1:3], ("POST", "/api/v1/operations/geodata"))
+        state = await xray.get_state(self.state, "1")
+        self.assertEqual(state["geodata_required"], {"geoip": ["CN", "JP"]})
+        self.assertFalse(state["geodata_ready"])
 
     async def test_failed_fallback_is_throttled_and_busy_lock_is_not_queued(self):
         self.transport.call = AsyncMock(side_effect=ConnectionError("offline"))
@@ -276,6 +379,8 @@ class PushChannelTests(MemoryCase):
         public, old, agent = self.channels()
         _, replacement, _ = self.channels()
         self.transport.push_channels["1"] = PushChannelState(old, instance_id="node-a", machine_id="a" * 64)
+        identity = push_identity("node-a", "a" * 64)
+        request = agent.encrypt(pack({"value": "original"}), push_aad("xray/sync", identity))
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def handler(cid, payload):
@@ -293,7 +398,7 @@ class PushChannelTests(MemoryCase):
             first = asyncio.create_task(
                 self.transport.report(
                     self.request(
-                        agent.encrypt(pack({"value": "original"})),
+                        request,
                         **{"x-encrypted": "1", "user-agent": "custom-agent/next"},
                     ),
                     "xray/sync",
@@ -303,8 +408,8 @@ class PushChannelTests(MemoryCase):
             await asyncio.wait_for(
                 self.transport.report(
                     self.request(
-                        pack({"instance_id": "node-a", "machine_id": "a" * 64}),
-                        **{"x-key-exchange": encoded(public)},
+                        pack({"handshake": True, "instance_id": "node-a", "machine_id": "a" * 64}),
+                        **{"x-key-exchange": encoded(public), "x-push-identity": identity},
                     ),
                     "heartbeat",
                 ),
@@ -313,7 +418,7 @@ class PushChannelTests(MemoryCase):
             self.assertIs(self.transport.push_channels["1"].channel, replacement)
             release.set()
             body, headers = await first
-        self.assertEqual(unpack(agent.decrypt(body)), {"value": "original"})
+        self.assertEqual(unpack(agent.decrypt(body, push_aad("xray/sync", identity, request))), {"value": "original"})
         self.assertEqual(headers["X-Encrypted"], "1")
         self.assertEqual(replacement.sequence, 0)
 
@@ -331,21 +436,23 @@ class PushChannelTests(MemoryCase):
 
         self.transport.route("xray/sync", handler)
         with patch.object(clients, "authenticate", return_value=SimpleNamespace(id="1")):
-            encrypted_first = agent.encrypt(pack({"n": 1}))
+            identity = push_identity("", "")
+            encrypted_first = agent.encrypt(pack({"n": 1}), push_aad("xray/sync", identity))
+            encrypted_second = agent.encrypt(pack({"n": 2}), push_aad("xray/sync", identity))
             first = asyncio.create_task(
                 self.transport.report(self.request(encrypted_first, **{"x-encrypted": "1"}), "xray/sync")
             )
             await asyncio.wait_for(entered.wait(), 1)
             second, _ = await asyncio.wait_for(
-                self.transport.report(self.request(agent.encrypt(pack({"n": 2})), **{"x-encrypted": "1"}), "xray/sync"),
+                self.transport.report(self.request(encrypted_second, **{"x-encrypted": "1"}), "xray/sync"),
                 1,
             )
             release.set()
             first_body, _ = await first
             with self.assertRaises(ValueError):
                 await self.transport.report(self.request(encrypted_first, **{"x-encrypted": "1"}), "xray/sync")
-        self.assertEqual(unpack(agent.decrypt(second)), {"n": 2})
-        self.assertEqual(unpack(agent.decrypt(first_body)), {"n": 1})
+        self.assertEqual(unpack(agent.decrypt(second, push_aad("xray/sync", identity, encrypted_second))), {"n": 2})
+        self.assertEqual(unpack(agent.decrypt(first_body, push_aad("xray/sync", identity, encrypted_first))), {"n": 1})
         self.assertEqual(channel.sequence, 2)
 
 

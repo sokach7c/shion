@@ -1,7 +1,7 @@
 import type { Draft } from '@/pages/clash/editor/state/store';
 import { draftKey } from '@/services/clash/stored-drafts';
 
-type StoredDraft = { version: 1; draft: Draft; serverUpdatedAt: string | null };
+type StoredDraft = { version: 2; draft: Draft; serverVersion: number | null };
 
 export function clearStoredDraft(userId: string, id: string | null) {
   try {
@@ -15,7 +15,9 @@ export function readStoredDraft(userId: string, id: string | null): StoredDraft 
   try {
     const value = JSON.parse(sessionStorage.getItem(draftKey(userId, id)) ?? 'null') as StoredDraft | null;
     if (
-      value?.version !== 1 ||
+      value?.version !== 2 ||
+      (id !== null &&
+        (!Number.isSafeInteger(value.serverVersion) || !value.serverVersion || value.serverVersion < 1)) ||
       !value.draft?.config ||
       typeof value.draft.config !== 'object' ||
       Array.isArray(value.draft.config) ||
@@ -30,11 +32,11 @@ export function readStoredDraft(userId: string, id: string | null): StoredDraft 
   }
 }
 
-export function writeStoredDraft(userId: string, id: string | null, draft: Draft, serverUpdatedAt: string | null) {
+export function writeStoredDraft(userId: string, id: string | null, draft: Draft, serverVersion: number | null) {
   try {
     sessionStorage.setItem(
       draftKey(userId, id),
-      JSON.stringify({ version: 1, draft, serverUpdatedAt } satisfies StoredDraft),
+      JSON.stringify({ version: 2, draft, serverVersion } satisfies StoredDraft),
     );
     return true;
   } catch {

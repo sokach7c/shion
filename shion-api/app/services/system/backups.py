@@ -1,8 +1,9 @@
-"""无口令 .tar.gz 系统备份与校验提取；支持在线恢复与离线目录恢复。"""
+"""口令加密 .shionbak 系统备份与校验提取；支持在线恢复与离线目录恢复。"""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import os
@@ -19,17 +20,25 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from loguru import logger
 from psycopg.conninfo import make_conninfo
 
 from app.common.errors import Conflict, NotFound
 from app.models import Task
 from app.models.base import new_id
+from app.schemas.backups import validate_passphrase
 from app.schemas.config import AppConfig
+from app.schemas.persistent_settings import FakeSiteRepoSetting
+from app.services.fleet import fake_site_storage
+from app.services.system.settings import read_setting
 from app.services.system.tasks import TaskFailure, TaskState
 
 BACKUP_VERSION = 3
-BACKUP_SUFFIX = ".tar.gz"
+BACKUP_SUFFIX = ".shionbak"
+MAGIC = b"SHIONBAK\x01"
+MAX_ENTRIES = 100_000
 LIMIT = 512 * 1024 * 1024
 CHUNK = 1024 * 1024
 EXCLUDED_METRIC_TABLES: tuple[str, ...] = (
@@ -93,6 +102,7 @@ class BackupState:
         tasks.register("backups.create", partial(perform, self), label="创建系统备份", timeout=330)
         self.root = db.data_dir / "backups"
         self.lock = asyncio.Lock()
+        self.passphrases: dict[str, str] = {}
         self.active: set[asyncio.Task[Any]] = set()
 
 
@@ -130,7 +140,7 @@ async def list_items(state: BackupState) -> list[dict[str, Any]]:
     return items
 
 
-async def create(state: BackupState, actor: str | None, log_id: str | None) -> dict[str, Any]:
+async def create(state: BackupState, actor: str | None, log_id: str | None, passphrase: str) -> dict[str, Any]:
     if state.lock.locked():
         raise Conflict("已有备份执行中")
     async with state.lock:
@@ -138,9 +148,12 @@ async def create(state: BackupState, actor: str | None, log_id: str | None) -> d
         task_id = await state.tasks.enqueue(
             "backups.create", "request", actor=actor, log=log_id, payload={"backup_id": key}
         )
+        state.passphrases[key] = passphrase
         job = state.tasks.launch(task_id)
         if job is None:
+            del state.passphrases[key]
             raise Conflict("服务正在关闭")
+        job.add_done_callback(lambda _: state.passphrases.pop(key, None))
         await asyncio.shield(job)
         async with state.db.session() as session:
             task = await session.get(Task, task_id)
@@ -154,7 +167,8 @@ async def perform(state: BackupState, payload: dict[str, Any]) -> dict[str, Any]
     key = payload["backup_id"]
     logger.debug("备份任务开始：备份={}", key)
     async with state.repo_lock:
-        task = asyncio.create_task(asyncio.to_thread(_create, state, key))
+        repo = await read_setting(state.db, "fake_sites.repo", FakeSiteRepoSetting)
+        task = asyncio.create_task(asyncio.to_thread(_create, state, key, state.passphrases.pop(key), repo.revision))
         state.active.add(task)
         try:
             return await asyncio.shield(task)
@@ -183,13 +197,22 @@ async def close(state: BackupState) -> None:
         await asyncio.gather(*tuple(state.active), return_exceptions=True)
 
 
-class _BoundedWriter(io.RawIOBase):
-    """Streaming sink that caps compressed output at LIMIT."""
+def _key(passphrase: str, salt: bytes) -> bytes:
+    return hashlib.scrypt(
+        validate_passphrase(passphrase).encode(), salt=salt, n=32768, r=8, p=1, maxmem=64 << 20, dklen=32
+    )
 
-    def __init__(self, output):
+
+class EncryptedWriter(io.RawIOBase):
+    def __init__(self, output, passphrase: str):
         super().__init__()
+        salt, nonce = os.urandom(32), os.urandom(12)
+        header = MAGIC + salt + nonce
         self.output = output
-        self.size = 0
+        self.cipher = Cipher(algorithms.AES(_key(passphrase, salt)), modes.GCM(nonce)).encryptor()
+        self.cipher.authenticate_additional_data(header)
+        self.size = len(header) + 16
+        output.write(header)
 
     def writable(self) -> bool:
         return True
@@ -198,8 +221,80 @@ class _BoundedWriter(io.RawIOBase):
         self.size += len(data)
         if self.size > LIMIT:
             raise ValueError("备份过大")
-        self.output.write(data)
+        self.output.write(self.cipher.update(data))
         return len(data)
+
+    def finish(self):
+        self.output.write(self.cipher.finalize())
+        self.output.write(self.cipher.tag)
+
+
+def _decrypt(source, output, passphrase: str):
+    header = source.read(len(MAGIC) + 44)
+    remaining = os.fstat(source.fileno()).st_size - len(header) - 16
+    if not header.startswith(MAGIC) or remaining <= 0:
+        raise ValueError("请上传有效的 .shionbak 加密备份")
+    key = _key(passphrase, header[-44:-12])
+    cipher = Cipher(algorithms.AES(key), modes.GCM(header[-12:])).decryptor()
+    cipher.authenticate_additional_data(header)
+    while remaining:
+        chunk = source.read(min(remaining, CHUNK))
+        if not chunk:
+            raise ValueError("备份文件不完整")
+        remaining -= len(chunk)
+        output.write(cipher.update(chunk))
+    try:
+        output.write(cipher.finalize_with_tag(source.read(16)))
+    except InvalidTag:
+        raise ValueError("备份口令错误或文件已被篡改") from None
+    output.seek(0)
+
+
+class ArchiveLimits:
+    def __init__(self):
+        self.names: set[str] = set()
+        self.size = 0
+
+    def check(self, member: tarfile.TarInfo):
+        name = member.name
+        if len(self.names) >= MAX_ENTRIES:
+            raise ValueError("备份条目过多")
+        if (
+            name in self.names
+            or not member.isfile()
+            or ".." in PurePosixPath(name).parts
+            or "\\" in name
+            or str(PurePosixPath(name)) != name
+        ):
+            raise ValueError("备份路径无效")
+        if name == "manifest.json":
+            limit = 16384
+        elif name == "config.yml" or re.fullmatch(
+            r"data/acme/[1-9][0-9]{0,18}/(?:staging|production)(?:\.failed)?\.vault", name
+        ):
+            limit = 1024 * 1024
+        elif re.fullmatch(r"data/[0-9]{1,4}\.json", name) and int(Path(name).stem) <= 1023:
+            limit = 65536
+        elif name in {"postgresql.dump", "shion.db"} or re.fullmatch(
+            r"data/fake-sites/(?:repo(?:-[a-f0-9]{64})?/.+|builds/[a-f0-9]{64}\.zip)", name
+        ):
+            limit = LIMIT
+        else:
+            raise ValueError("备份路径无效")
+        self.names.add(name)
+        self.size += member.size
+        if not 0 <= member.size <= limit or self.size > LIMIT:
+            raise ValueError("备份过大")
+
+
+class BackupTar(tarfile.TarFile):
+    def __init__(self, *args, **kwargs):
+        self.limits = ArchiveLimits()
+        super().__init__(*args, **kwargs)
+
+    def addfile(self, tarinfo, fileobj=None):
+        self.limits.check(tarinfo)
+        super().addfile(tarinfo, fileobj)
 
 
 def pg_conn_env(pg, work: Path) -> tuple[str, dict[str, str]]:
@@ -220,7 +315,7 @@ def pg_conn_env(pg, work: Path) -> tuple[str, dict[str, str]]:
     return conninfo, env
 
 
-def _create(state: BackupState, key: str) -> dict[str, Any]:
+def _create(state: BackupState, key: str, passphrase: str, revision: str = "") -> dict[str, Any]:
     state.root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=state.root, prefix=".working-") as directory:
         work = Path(directory)
@@ -274,7 +369,7 @@ def _create(state: BackupState, key: str) -> dict[str, Any]:
         if snapshot.stat().st_size > LIMIT:
             raise ValueError("备份过大")
 
-        config = portable(state.config.model_dump())
+        config = portable(state.config.model_dump(exclude={"database": {"password"}}))
         config["server"]["data_dir"] = "data"
         config["logging"]["file"] = None
         if state.db.config.type == "sqlite":
@@ -284,7 +379,8 @@ def _create(state: BackupState, key: str) -> dict[str, Any]:
         descriptor = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         created_at = datetime.now(UTC).isoformat()
         with os.fdopen(descriptor, "wb") as output:
-            with tarfile.open(fileobj=_BoundedWriter(output), mode="w|gz", format=tarfile.PAX_FORMAT) as archive:
+            writer = EncryptedWriter(output, passphrase)
+            with BackupTar.open(fileobj=writer, mode="w|gz", format=tarfile.PAX_FORMAT) as archive:
                 add_bytes(
                     archive,
                     "manifest.json",
@@ -300,7 +396,10 @@ def _create(state: BackupState, key: str) -> dict[str, Any]:
                 add_bytes(archive, "config.yml", yaml.safe_dump(config, allow_unicode=True).encode())
                 archive.add(snapshot, arcname=snapshot.name, recursive=False)
                 sites = state.db.data_dir / "fake-sites"
-                for sub in (sites / "repo", sites / "builds"):
+                repository = fake_site_storage.snapshot(state.db, revision) if revision else sites / "repo"
+                if revision and (not repository.is_dir() or repository.is_symlink()):
+                    raise ValueError("网站仓库快照不可用")
+                for sub in (repository, sites / "builds"):
                     for asset in sub.rglob("*"):
                         if asset.is_symlink():
                             raise ValueError("网站资产路径无效")
@@ -326,7 +425,8 @@ def _create(state: BackupState, key: str) -> dict[str, Any]:
                         or vault.parent.is_symlink()
                     ):
                         raise ValueError("ACME 账户路径无效")
-                    add_bytes(archive, "data/" + relative, vault.read_bytes())
+                    archive.add(vault, arcname="data/" + relative, recursive=False)
+            writer.finish()
             output.flush()
             os.fsync(output.fileno())
 
@@ -337,82 +437,49 @@ def _create(state: BackupState, key: str) -> dict[str, Any]:
         return {"id": key, "size": size, "created_at": created_at}
 
 
-def extract_archive(archive_path: Path | str, root: Path) -> tuple[dict[str, Any], dict[str, Any], str]:
-    """Validate and extract a .tar.gz backup archive into `root` (must already exist and be empty)."""
+def extract_archive(
+    archive_path: Path | str, root: Path, passphrase: str
+) -> tuple[dict[str, Any], dict[str, Any], str]:
     source_path = Path(archive_path)
     if not source_path.is_file() or source_path.is_symlink():
         raise ValueError("备份文件不存在")
     if source_path.stat().st_size > LIMIT:
         raise ValueError("备份过大")
-    try:
-        tar_ctx = tarfile.open(source_path, "r:gz")
-    except (tarfile.TarError, EOFError, OSError):
-        raise ValueError("备份文件格式无效，请上传有效的 .tar.gz 备份压缩包") from None
-
-    with tar_ctx as archive:
+    limits = ArchiveLimits()
+    with source_path.open("rb") as source, tempfile.TemporaryFile(dir=root) as plain:
+        _decrypt(source, plain, passphrase)
         try:
-            members = archive.getmembers()
+            with tarfile.open(fileobj=plain, mode="r|gz") as archive:
+                for member in archive:
+                    limits.check(member)
+                    data = archive.extractfile(member)
+                    if data is None:
+                        raise ValueError("备份文件无效")
+                    target = root / member.name
+                    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(descriptor, "wb") as output:
+                        while chunk := data.read(CHUNK):
+                            output.write(chunk)
         except (tarfile.TarError, EOFError, OSError):
             raise ValueError("备份压缩包已损坏或格式无效") from None
-        names: set[str] = set()
-        size = 0
-        if len(members) > 100000:
-            raise ValueError("备份条目过多")
-        for member in members:
-            name = member.name
-            if (
-                name in names
-                or PurePosixPath(name).is_absolute()
-                or ".." in PurePosixPath(name).parts
-                or "\\" in name
-                or str(PurePosixPath(name)) != name
-                or not member.isfile()
-                or not (
-                    name in {"manifest.json", "config.yml", "postgresql.dump", "shion.db"}
-                    or re.fullmatch(r"data/fake-sites/(?:repo/.+|builds/[a-f0-9]{64}\.zip)", name)
-                    or re.fullmatch(r"data/acme/[1-9][0-9]{0,18}/(?:staging|production)(?:\.failed)?\.vault", name)
-                    or (re.fullmatch(r"data/[0-9]{1,4}\.json", name) and int(Path(name).stem) <= 1023)
-                )
-            ):
-                raise ValueError("备份路径无效")
-            names.add(name)
-            size += member.size
-            if member.size < 0 or size > LIMIT:
-                raise ValueError("备份过大")
-        if not {"manifest.json", "config.yml"} <= names:
-            raise ValueError("备份缺少元数据")
-        metadata = archive.getmember("manifest.json")
-        if metadata.size > 16384:
-            raise ValueError("元数据过大")
-        stream = archive.extractfile(metadata)
-        if stream is None:
-            raise ValueError("元数据无效")
-        try:
-            manifest = json.load(stream)
-        except json.JSONDecodeError:
-            raise ValueError("元数据 JSON 格式无效") from None
-        if (
-            not isinstance(manifest, dict)
-            or manifest.get("version") != BACKUP_VERSION
-            or manifest.get("engine") not in {"sqlite", "postgresql"}
-            or type(manifest.get("source_worker_id")) is not int
-            or not 0 <= manifest["source_worker_id"] <= 1023
-        ):
-            raise ValueError("备份版本无效")
-        snapshot_name = "shion.db" if manifest["engine"] == "sqlite" else "postgresql.dump"
-        if snapshot_name not in names:
-            raise ValueError("备份缺少数据库")
-
-        for member in members:
-            data = archive.extractfile(member)
-            if data is None:
-                raise ValueError("备份文件无效")
-            target = root / member.name
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            with os.fdopen(descriptor, "wb") as output:
-                while chunk := data.read(CHUNK):
-                    output.write(chunk)
+    if not {"manifest.json", "config.yml"} <= limits.names:
+        raise ValueError("备份缺少元数据")
+    try:
+        manifest = json.loads((root / "manifest.json").read_bytes())
+    except ValueError:
+        raise ValueError("元数据 JSON 格式无效") from None
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("version") != BACKUP_VERSION
+        or manifest.get("engine") not in ("sqlite", "postgresql")
+        or type(manifest.get("source_worker_id")) is not int
+        or not 0 <= manifest["source_worker_id"] <= 1023
+    ):
+        raise ValueError("备份版本无效")
+    snapshot_name = "shion.db" if manifest["engine"] == "sqlite" else "postgresql.dump"
+    if snapshot_name not in limits.names:
+        raise ValueError("备份缺少数据库")
 
     try:
         config = yaml.safe_load((root / "config.yml").read_text(encoding="utf-8"))
@@ -438,7 +505,7 @@ def extract_archive(archive_path: Path | str, root: Path) -> tuple[dict[str, Any
     return manifest, config, snapshot_name
 
 
-def restore(archive_path: Path | str, destination: Path | str, worker_id: int) -> Path:
+def restore(archive_path: Path | str, destination: Path | str, worker_id: int, passphrase: str) -> Path:
     """Offline restore into a brand-new directory with a fresh Snowflake worker_id."""
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
@@ -450,7 +517,7 @@ def restore(archive_path: Path | str, destination: Path | str, worker_id: int) -
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".shion-restore-") as directory:
         root = Path(directory) / "restored"
         root.mkdir(mode=0o700)
-        manifest, config, _ = extract_archive(archive_path, root)
+        manifest, config, _ = extract_archive(archive_path, root, passphrase)
         if worker_id == manifest.get("source_worker_id"):
             raise ValueError("恢复必须使用另一个未使用的雪花节点号")
         if (root / "data" / f"{worker_id}.json").exists():
@@ -464,14 +531,15 @@ def restore(archive_path: Path | str, destination: Path | str, worker_id: int) -
 
 if __name__ == "__main__":
     import argparse
+    from getpass import getpass
 
     parser = argparse.ArgumentParser(description="停服后解压备份到新目录；需要一个全新且未被其他部署使用的雪花节点号。")
-    parser.add_argument("archive", help=".tar.gz 备份文件路径")
+    parser.add_argument("archive", help=".shionbak 备份文件路径")
     parser.add_argument("destination", help="不存在的目标恢复目录")
     parser.add_argument("--worker-id", type=int, required=True)
     args = parser.parse_args()
     try:
-        print(restore(args.archive, args.destination, args.worker_id))
+        print(restore(args.archive, args.destination, args.worker_id, getpass("备份口令：")))
         print("请核对恢复配置；PostgreSQL 须另行 pg_restore 到空数据库。确认节点号未被其他部署使用后再手动启动。")
     except Exception:  # noqa: BLE001 - 不输出认证密钥或数据库连接信息
-        parser.exit(1, "恢复失败：请检查备份文件、目标目录和未使用的节点号。\n")
+        parser.exit(1, "恢复失败：请检查备份口令、文件、目标目录和未使用的节点号。\n")

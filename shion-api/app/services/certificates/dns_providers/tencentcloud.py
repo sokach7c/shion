@@ -10,7 +10,13 @@ import time
 import httpx
 from loguru import logger
 
-from app.services.certificates.dns_providers.base import candidate_zones, dns_error, relative_name, require_fields
+from app.services.certificates.dns_providers.base import (
+    DnsBackend,
+    candidate_zones,
+    dns_error,
+    relative_name,
+    require_fields,
+)
 
 HOST = "dnspod.tencentcloudapi.com"
 SERVICE = "dnspod"
@@ -18,7 +24,7 @@ VERSION = "2021-03-23"
 ALGORITHM = "TC3-HMAC-SHA256"
 
 
-class TencentCloudDns:
+class TencentCloudDns(DnsBackend):
     def __init__(self, credentials: dict, *, timeout: float = 30, proxy: str | None = None):
         fields = require_fields("tencentcloud", credentials)
         self._secret_id = fields["secret_id"]
@@ -71,7 +77,7 @@ class TencentCloudDns:
         timestamp = int(time.time())
         headers, body = self._sign(action, payload, timestamp)
         try:
-            with httpx.Client(timeout=self._timeout, proxy=self._proxy, trust_env=False) as client:
+            with httpx.Client(timeout=self.request_timeout, proxy=self._proxy, trust_env=False) as client:
                 response = client.post(f"https://{HOST}", headers=headers, content=body)
                 data = response.json()
         except (httpx.HTTPError, ValueError) as exc:
@@ -106,28 +112,34 @@ class TencentCloudDns:
                 return zone
         raise dns_error("未找到腾讯云 DNS 区域，请确认域名已托管且密钥有权限")
 
-    def _list(self, zone: str, sub_domain: str) -> list[dict]:
-        payload = self._call(
-            "DescribeRecordList",
-            {
-                "Domain": zone,
-                "Subdomain": "" if sub_domain == "@" else sub_domain,
-                "RecordType": "TXT",
-                "Limit": 100,
-                "Offset": 0,
-            },
-            allow_error_codes={"ResourceNotFound.NoDataOfRecord"},
-        )
-        return list(payload.get("RecordList") or [])
+    def _list(self, zone: str, sub_domain: str):
+        offset = 0
+        while True:
+            payload = self._call(
+                "DescribeRecordList",
+                {
+                    "Domain": zone,
+                    "Subdomain": "" if sub_domain == "@" else sub_domain,
+                    "RecordType": "TXT",
+                    "Limit": 100,
+                    "Offset": offset,
+                },
+                allow_error_codes={"ResourceNotFound.NoDataOfRecord"},
+            )
+            rows = payload.get("RecordList") or []
+            yield from rows
+            offset += len(rows)
+            if not rows or offset >= int(payload["RecordCountInfo"]["TotalCount"]):
+                return
 
-    def upsert_txt(self, fqdn: str, content: str) -> None:
+    def upsert_txt(self, fqdn: str, content: str) -> str | None:
         zone = self._zone(fqdn)
         sub = relative_name(fqdn, zone)
         # 同名可并存多条 TXT（根域+通配符），只追加不覆盖。
         for item in self._list(zone, sub):
             if item.get("Value") == content and item.get("Type") == "TXT":
-                return
-        self._call(
+                return None
+        payload = self._call(
             "CreateRecord",
             {
                 "Domain": zone,
@@ -139,12 +151,8 @@ class TencentCloudDns:
             },
         )
 
-    def delete_txt(self, fqdn: str, content: str | None = None) -> None:
+        return str(payload["RecordId"])
+
+    def delete_txt(self, fqdn: str, record_id: str) -> None:
         zone = self._zone(fqdn)
-        sub = relative_name(fqdn, zone)
-        for item in self._list(zone, sub):
-            if item.get("Type") != "TXT":
-                continue
-            if content is not None and item.get("Value") != content:
-                continue
-            self._call("DeleteRecord", {"Domain": zone, "RecordId": item["RecordId"]})
+        self._call("DeleteRecord", {"Domain": zone, "RecordId": int(record_id)})

@@ -9,6 +9,7 @@ import {
   RssIcon as Rss,
   Shield01Icon as Shield,
   ShieldCheckIcon as ShieldCheck,
+  ZapIcon as Zap,
 } from '@hugeicons/core-free-icons';
 import type { IconSvgElement } from '@hugeicons/react';
 import { HugeiconsIcon } from '@hugeicons/react';
@@ -20,6 +21,7 @@ import { PageContainer } from '@/layout/components/page-container';
 import { cn } from '@/lib/utils';
 import { AccessSection } from '@/pages/settings/access-section';
 import { AuthorizationSettings } from '@/pages/settings/authorization-settings';
+import { CdnSection } from '@/pages/settings/data/cdn-section';
 import { FakeSitesSection } from '@/pages/settings/data/fake-sites-section';
 import { GeodataSection } from '@/pages/settings/data/geodata-section';
 import { StorageSection } from '@/pages/settings/data/storage-section';
@@ -44,6 +46,7 @@ const groups: { label: string; items: NavItem[] }[] = [
     label: '订阅与数据',
     items: [
       { id: 'sources', label: '订阅源安全', icon: ShieldCheck },
+      { id: 'cdn', label: 'CDN 加速', icon: Zap },
       { id: 'geodata', label: 'GEO 数据库', icon: Database },
       { id: 'fake-sites', label: '伪装站点仓库', icon: Globe },
       { id: 'storage', label: '对象存储', icon: Archive },
@@ -77,7 +80,7 @@ const groups: { label: string; items: NavItem[] }[] = [
     items: [
       { id: 'agent-updates', label: 'Agent 版本检查', icon: RefreshCw },
       { id: 'history', label: '历史清理', icon: Database },
-      { id: 'backups', label: '本地备份', icon: Archive },
+      { id: 'backups', label: '系统备份', icon: Archive },
     ],
   },
 ];
@@ -175,6 +178,7 @@ export default function SystemSettingsPage() {
           >
             <SourceSecurityFields />
           </SettingsSection>
+          <CdnSection />
           <GeodataSection />
           <FakeSitesSection />
           <StorageSection />

@@ -11,6 +11,7 @@ import {
   Settings01Icon as Settings,
   SparklesIcon as Sparkles,
   TrashIcon as Trash2,
+  ZapIcon as Zap,
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { useState } from 'react';
@@ -22,6 +23,7 @@ import { MenuContent, MenuGroup, MenuItem, MenuRoot, MenuSeparator, MenuTrigger 
 import type { Tint } from '@/constants/tint';
 import { LinkQrDialog, resolveLinkFormats } from '@/features/subscription/links';
 import { formatInterval, userInfoSummary } from '@/services/subscription';
+import { cdnDisplayLabel } from '@/utils/cdn';
 import { formatDate } from '@/utils/format';
 
 export type SubscriptionActions = {
@@ -133,6 +135,7 @@ export type SubscriptionColumnId =
   | 'lastUpdatedAt'
   | 'lastAccessedAt'
   | 'smartMatching'
+  | 'cdn'
   | 'cacheExpiresAt'
   | 'subscriptionUrl'
   | 'createdAt'
@@ -328,6 +331,39 @@ export function subscriptionColumns(
           </IconText>
         ) : (
           <Dash />
+        ),
+    },
+    {
+      id: 'cdn',
+      label: 'CDN 加速',
+      width: 148,
+      hidden: true,
+      facet: {
+        value: (sub) => (sub.cdn?.enabled ? 'on' : 'off'),
+        options: [
+          {
+            value: 'on',
+            label: '已开启',
+          },
+          {
+            value: 'off',
+            label: '直连',
+          },
+        ],
+      },
+      cell: (sub) =>
+        sub.cdn?.enabled ? (
+          <IconText
+            icon={Zap}
+            tint="teal"
+            title={sub.cdn.directDownload ? `${sub.cdn.baseUrl}（规则集直连下载）` : sub.cdn.baseUrl}
+          >
+            <span className="truncate font-mono text-12">{cdnDisplayLabel(sub.cdn.baseUrl)}</span>
+          </IconText>
+        ) : sub.cdn?.directDownload ? (
+          <span className="text-12 text-fg-2">规则直连</span>
+        ) : (
+          <span className="text-12 text-fg-3">直连</span>
         ),
     },
     {

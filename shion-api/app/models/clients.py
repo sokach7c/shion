@@ -93,8 +93,13 @@ class Client(EntityMixin, Base):
     expires_at: Mapped[str | None] = mapped_column(UTCText(), comment="到期时间")
     auto_renew: Mapped[bool] = mapped_column(Boolean, default=False, comment="自动续费标记")
     traffic_limit_bytes: Mapped[int | None] = mapped_column(BigInteger, comment="流量额度（字节）")
-    traffic_block_percent: Mapped[int] = mapped_column(Integer, default=0, comment="新入站阻断阈值（额度百分比）")
+    traffic_block_percent: Mapped[int] = mapped_column(
+        Integer, default=0, comment="新入站阻断阈值（额度百分比，可超过 100）"
+    )
     traffic_reset_day: Mapped[int] = mapped_column(SmallInteger, default=1, comment="流量重置日")
+    traffic_count_mode: Mapped[str] = mapped_column(
+        String(16), default="two_way", comment="网卡流量统计方式：one_way 单向取上下行较大者，two_way 双向相加"
+    )
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, comment="接入开关")
     maintenance: Mapped[bool] = mapped_column(Boolean, default=False, comment="维护标记")
     connection_mode: Mapped[str] = mapped_column(String(16), default="auto", comment="连接方式")

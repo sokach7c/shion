@@ -55,7 +55,7 @@ def public_settings(config: TurnstileConfig, revision: str):
 
 
 async def update(db: Database, payload: TurnstileUpdate):
-    async with db.session(write=True) as session:
+    async with db.session(write=True, lock_key=("default", "portal")) as session:
         previous = (await settings_value(session)).model_dump()
         if previous["revision"] != payload.revision:
             raise Conflict("Turnstile 设置已变化，请刷新后重试")

@@ -62,6 +62,7 @@ class CertificateVersion(EntityMixin, Base):
     )
     certificate_id: Mapped[str] = mapped_column(SnowflakeID(), index=True, comment="证书 ID")
     material: Mapped[dict] = mapped_column(EncryptedJSON("certificates.material"), comment="加密证书及私钥")
+    staging: Mapped[bool] = mapped_column(Boolean, default=False, comment="签发时使用 ACME 测试环境")
     fingerprint: Mapped[str] = mapped_column(Text, comment="证书 SHA256 指纹")
     domains: Mapped[list] = mapped_column(JSON, comment="证书域名 SAN")
     ip_addresses: Mapped[list] = mapped_column(JSON, default=list, comment="IP SAN")

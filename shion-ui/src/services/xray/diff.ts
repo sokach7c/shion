@@ -100,7 +100,12 @@ function networks(item: XrayInbound): string[] {
   if (item.protocol === 'shadowsocks') return item.ss.network.split(',');
   if (
     item.protocol === 'hysteria' ||
-    (['vless', 'vmess', 'trojan'].includes(item.protocol) && item.transport.network === 'kcp')
+    (['vless', 'vmess', 'trojan'].includes(item.protocol) &&
+      (item.transport.network === 'kcp' ||
+        (item.transport.network === 'xhttp' &&
+          item.security === 'tls' &&
+          item.tls.alpn.length === 1 &&
+          item.tls.alpn[0] === 'h3')))
   )
     return ['udp'];
   return ['tcp'];

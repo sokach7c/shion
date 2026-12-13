@@ -77,6 +77,7 @@ export const BLANK_TEMPLATE_ID = 'blank';
 const BLANK_GROUPS = ['select', 'final'];
 const BLANK_SUMMARY: TemplateSummary = {
   id: BLANK_TEMPLATE_ID,
+  version: 1,
   name: '空模板',
   description: '只含节点选择与漏网之鱼，没有分流规则，从零搭建。',
   builtin: true,
@@ -312,6 +313,7 @@ function TemplateForm({
   const draft = useStore(store, (s) => s.config);
   const patch = useStore(store, (s) => s.patchConfig);
   const [template, setTemplate] = useState(base.config);
+  const [expectedVersion] = useState(base.version);
   const [section, setSection] = useState<Section>(editing ? '代理分组' : '基本信息');
   const [visitedRules, setVisitedRules] = useState(false);
   const [source, setSource] = useState<string | null>(null);
@@ -368,7 +370,7 @@ function TemplateForm({
     mutationFn: () => {
       const config = source === null ? visualConfig() : JSON.parse(source);
       const payload = { name: name.trim(), description: description.trim(), config };
-      return editing ? updateTemplateApi(base.id, payload) : createTemplateApi(payload);
+      return editing ? updateTemplateApi(base.id, { ...payload, expectedVersion }) : createTemplateApi(payload);
     },
     onSuccess: (template) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.clash.templatesAll });

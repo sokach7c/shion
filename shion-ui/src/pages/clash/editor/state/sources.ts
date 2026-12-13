@@ -10,6 +10,7 @@ import type {
 } from '@/apis/clash';
 import type { Draft } from '@/pages/clash/editor/state/store';
 import { queryKeys } from '@/services/query-keys';
+import { normalizeCdnPrefix } from '@/utils/cdn';
 
 export const metaKey = queryKeys.clash.meta;
 export const subscriptionsKey = queryKeys.clash.subscriptions;
@@ -251,7 +252,18 @@ export function aggregateInfo(config: ClashConfig): SubscriptionInfo {
   return out;
 }
 
-/** 保存前去掉仍为空白的导入源 */
+/** 保存前去掉仍为空白的导入源，并规范化 CDN 前缀 */
 export function savableConfig(config: ClashConfig): ClashConfig {
-  return { ...config, sources: (config.sources ?? []).filter((s) => s.content.trim()) };
+  const cdn = config.cdn
+    ? {
+        enabled: config.cdn.enabled,
+        baseUrl: normalizeCdnPrefix(config.cdn.baseUrl),
+        directDownload: config.cdn.directDownload === true,
+      }
+    : undefined;
+  return {
+    ...config,
+    ...(cdn ? { cdn } : {}),
+    sources: (config.sources ?? []).filter((s) => s.content.trim()),
+  };
 }

@@ -42,27 +42,26 @@ async def manual_download_pending(session: AsyncSession, cid):
     return bool(
         await session.scalar(
             select(Task.id)
-            .where(Task.lock_key == f"{KIND}:{cid}", Task.kind == KIND, Task.status.in_(["pending", "running"]))
+            .where(Task.lock_key == f"{KIND}:{cid}", Task.kind == KIND, Task.status == "running")
             .limit(1)
         )
     )
 
 
-def requirements(config):
-    """Collect managed DAT categories from the final routing/DNS document."""
+def requirements(config, editor=None):
+    """Collect DAT categories used by routing, DNS and inbound admission."""
     document = json.loads(config) if isinstance(config, str) else config
     needed = {}
 
     def visit(value):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                visit(key)
-                visit(child)
-        elif isinstance(value, list):
-            for child in value:
-                visit(child)
-        elif isinstance(value, str):
-            token = value.lstrip("!")
+        if isinstance(value, str):
+            value = value.split(",")
+        if not isinstance(value, list):
+            return
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            token = item.lstrip("!")
             for kind in ("geoip", "geosite"):
                 prefixes = (
                     f"{kind}:",
@@ -78,8 +77,20 @@ def requirements(config):
                             needed.setdefault(kind, set()).add(category)
                         break
 
-    for section in ("routing", "dns"):
-        visit(document.get(section, {}))
+    for inbound in (editor or {}).get("inbounds", []):
+        ip_filter = inbound.get("ipFilter") or inbound.get("ip_filter") or {}
+        if inbound.get("enable") and ip_filter.get("mode") in {"allow", "deny"}:
+            visit(ip_filter.get("entries"))
+    for rule in document.get("routing", {}).get("rules", []):
+        for key in ("domain", "domains", "ip", "source", "sourceIP", "localIP"):
+            visit(rule.get(key))
+    dns = document.get("dns", {})
+    for host in dns.get("hosts", {}):
+        visit([host])
+    for server in dns.get("servers", []):
+        if isinstance(server, dict):
+            for key in ("domains", "expectedIPs", "expectIPs", "unexpectedIPs"):
+                visit(server.get(key))
     return {kind: sorted(categories) for kind, categories in sorted(needed.items())}
 
 
@@ -106,6 +117,7 @@ def register(state: XrayState):
         scope=client_scope,
         check=check,
         attach=attach,
+        started=geodata_service.publish_refresh,
         timeout=310,
         retryable=False,
         timeout_result={"message": "GEO 更新尚未确认，请查看客户端 Agent 日志排查原因"},

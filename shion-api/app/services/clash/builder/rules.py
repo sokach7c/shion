@@ -26,6 +26,37 @@ CUSTOM_RULE_DEFINITIONS: dict[str, Json] = load_data("custom_rule_definitions.js
 CUSTOM_RULE_TYPES = list(CUSTOM_RULE_DEFINITIONS)
 
 EXPERIMENTAL_CN_RULE: Json = {"id": "cn", "name": "国内域名 (完整)", "behavior": "domain", "path": "geosite/cn.mrs"}
+BUILTIN_PROVIDER_IDS = {rule["id"] for module in PROXY_GROUP_MODULES for rule in module["rules"]} | {
+    EXPERIMENTAL_CN_RULE["id"]
+}
+
+
+def validate_policy_name(value: Any) -> None:
+    if isinstance(value, str) and re.search(r"[,\x00-\x1f\x7f-\x9f\u2028\u2029]", value):
+        raise ValueError("策略名称不能包含逗号、换行或控制字符")
+
+
+def validate_rule_ids_and_targets(rules: list[Json], rule_sets: list[Json]) -> None:
+    for items, provider in ((rules, False), (rule_sets, True)):
+        if not isinstance(items, list):
+            raise ValueError("自定义规则和规则集必须是数组")
+        seen: set[str] = set()
+        for item in items:
+            if not is_record(item):
+                raise ValueError("规则必须是对象")
+            raw_id = item.get("id")
+            rid = trimmed(raw_id)
+            if provider and (
+                not isinstance(raw_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_id)
+                or rid in BUILTIN_PROVIDER_IDS
+            ):
+                raise ValueError("规则集 ID 仅允许 1–64 位字母、数字、下划线或连字符，且不能与内置规则集冲突")
+            if rid and rid in seen:
+                raise ValueError("自定义规则或规则集 ID 不能重复")
+            seen.add(rid)
+            validate_policy_name(item.get("target"))
+
 
 # 自上而下、首次命中即停：子服务必须排在父服务之前
 RULE_ORDER = [
@@ -158,6 +189,8 @@ def normalize_custom_proxy_groups(value: Any) -> list[Json]:
     if not isinstance(value, list):
         return []
     groups: list[Json] = []
+    names: set[str] = set()
+    ids: set[str] = set()
     for raw in value:
         if not is_record(raw):
             continue
@@ -165,6 +198,11 @@ def normalize_custom_proxy_groups(value: Any) -> list[Json]:
         group_type = trimmed(raw.get("groupType"))
         if not gid or not name or group_type not in PROXY_GROUP_GROUP_TYPES:
             continue
+        validate_policy_name(raw.get("name"))
+        if name in names or gid in ids:
+            raise ValueError("自定义分组名称或 ID 不能重复")
+        names.add(name)
+        ids.add(gid)
         group: Json = {"id": gid, "name": name, "emoji": trimmed(raw.get("emoji"))}
         if raw.get("enabled") is False:
             group["enabled"] = False
@@ -198,6 +236,11 @@ def normalize_custom_rule_sets(value: Any) -> list[Json]:
 
 def normalize_rule_model(value: Any) -> Json:
     record = value if is_record(value) else {}
+    validate_rule_ids_and_targets(record.get("customRules") or [], record.get("customRuleSets") or [])
+    edits = record.get("builtinRuleEdits")
+    for edit in edits.values() if is_record(edits) else []:
+        if is_record(edit):
+            validate_policy_name(edit.get("target"))
     return {
         "customProxyGroups": normalize_custom_proxy_groups(record.get("customProxyGroups")),
         "customRuleSets": normalize_custom_rule_sets(record.get("customRuleSets")),
@@ -235,6 +278,7 @@ def policy_target_resolver(available: list[str] | None, fallback: str | None):
     fallback_value = trimmed(fallback)
 
     def resolve(target: str) -> str:
+        validate_policy_name(target)
         value = trimmed(target)
         if available_set is None:
             return value
@@ -305,6 +349,7 @@ def _canonical_entries(options: Json) -> tuple[list[Json], Json]:
     enabled = set(options.get("enabledModules") or [])
     custom_rules = options.get("customRules") or []
     custom_rule_sets = options.get("customRuleSets") or []
+    validate_rule_ids_and_targets(custom_rules, custom_rule_sets)
     custom_groups = options.get("customProxyGroups") or []
     edits = options.get("builtinRuleEdits") or {}
     overrides = options.get("proxyGroupNameOverrides")

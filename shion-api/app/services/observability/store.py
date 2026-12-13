@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import InboundIdentity, User
 from app.models.metric_store import MetricLabels, MetricRollup, MetricRollupJob, MetricSeries
+from app.schemas.alerts import METRICS as ALERT_METRICS
 from app.services.observability import aggregate
 from app.services.observability.common import ms, split_interval, stamp
 from app.services.observability.registry import definition, interval_seconds
@@ -136,8 +137,16 @@ async def validate_points(db: AsyncSession, cid, report, settings, probes, now):
     )
     if inbound_ids - known:
         raise ValueError("object_identity")
+    rounds = {}
     for point in report.points:
         spec = definition(point.name)
+        if point.labels and not (
+            (spec.group == "network" and set(point.labels) == {"interface_name"})
+            or (point.name.startswith("disk.") and set(point.labels) == {"filesystem_name"})
+        ):
+            raise ValueError("invalid_metric_labels")
+        if point.name in {"probe.sent", "probe.received"} and point.status == "ok":
+            rounds.setdefault((identity(point.tags), point.sampled_at), set()).add(point.name)
         if (
             spec.unit == "bytes/s"
             and point.window_ms is not None
@@ -155,6 +164,8 @@ async def validate_points(db: AsyncSession, cid, report, settings, probes, now):
             raise ValueError("target_revision")
         if not now - 600000 <= ms(point.sampled_at) <= now + 30000:
             raise ValueError("sample_time")
+    if any(len(pair) != 2 for pair in rounds.values()):
+        raise ValueError("probe_round_mismatch")
     for reading in report.group_status.values():
         if not now - 600000 <= ms(reading.sampled_at) <= now + 30000:
             raise ValueError("sample_time")
@@ -162,6 +173,13 @@ async def validate_points(db: AsyncSession, cid, report, settings, probes, now):
 
 async def write_report(db: AsyncSession, state, report, settings, probes, now):
     await validate_points(db, state.client_id, report, settings, probes, now)
+    label_hashes = {identity(point.labels) for point in report.points if point.labels}
+    if label_hashes:
+        recent = {digest: seen for digest, seen in (state.label_window or {}).items() if seen > now - 3600000}
+        recent.update(dict.fromkeys(label_hashes, now))
+        if len(recent) > 256:
+            raise ValueError("label_budget_exceeded")
+        state.label_window = recent
     policy = await load_policy(db)
     # 预算只计本次实际新增的原始序列及其派生 delta 序列（已存在的组合不重复计数）。
     created = set()
@@ -230,6 +248,10 @@ async def write_report(db: AsyncSession, state, report, settings, probes, now):
                 continue
             label_id = await label_in(db, point.labels, cache)
             value = Decimal(point.value) if point.value is not None else None
+            if point.name in ALERT_METRICS:
+                samples = [entry for entry in row.alert_samples or [] if entry[0] >= at - 90000]
+                samples.append([at, point.value])
+                row.alert_samples = samples[-128:]
             start = ms(row.sampled_at) if row.sampled_at else at
             period = interval_seconds(settings, point.name) * 1000
             gap = bool(row.sampled_at and at - start > period * 3)
@@ -272,7 +294,7 @@ async def write_report(db: AsyncSession, state, report, settings, probes, now):
                             db,
                             delta,
                             label_id,
-                            bucket,
+                            min(at, bucket + 60000) - 1 if span else at,
                             Decimal(part) if part is not None else None,
                             span=span,
                             gap=not valid,

@@ -45,6 +45,7 @@ import {
   type SubscriptionFormat,
 } from '@/services/subscription';
 import { useAuthStore } from '@/stores/auth';
+import { validateCdnPrefix } from '@/utils/cdn';
 
 export function SmartMatchingHelp({ enabled }: { enabled: boolean }) {
   return (
@@ -66,6 +67,7 @@ function SubscriptionForm({ onClose }: { onClose: () => void }) {
   const subscription = useEditorStore((s) => s.subscription);
   const dirty = useEditorStore((s) => s.dirty);
   const smartDefault = useEditorStore((s) => s.config.smartNodeMatchingEnabled !== false);
+  const cdn = useEditorStore((s) => s.config.cdn);
   const markSaved = useEditorStore((s) => s.markSaved);
   // 首次创建成功后 subscription 会被写入，文案以打开时的状态为准
   const [editing] = useState(subscription !== null);
@@ -79,6 +81,7 @@ function SubscriptionForm({ onClose }: { onClose: () => void }) {
   const [savedFormats, setSavedFormats] = useState<SubscriptionFormat[]>([]);
   const interval = parseIntervalHours(hours);
   const intervalError = auto && 'error' in interval ? interval.error : undefined;
+  const cdnError = cdn ? validateCdnPrefix(cdn.baseUrl, cdn.enabled) || undefined : undefined;
 
   const save = useMutation({
     mutationFn: async () => {
@@ -97,7 +100,7 @@ function SubscriptionForm({ onClose }: { onClose: () => void }) {
       };
       const { revision, session } = useEditorStore.getState();
       const saved = await (subscription
-        ? updateSubscriptionApi(subscription.id, payload)
+        ? updateSubscriptionApi(subscription.id, { ...payload, expectedVersion: subscription.version })
         : createSubscriptionApi(payload));
       return { saved, revision, session };
     },
@@ -110,6 +113,7 @@ function SubscriptionForm({ onClose }: { onClose: () => void }) {
       markSaved(
         {
           id: saved.id,
+          version: saved.version,
           name: saved.name,
           token: saved.token,
           subscriptionUrl: saved.subscriptionUrl,
@@ -127,6 +131,7 @@ function SubscriptionForm({ onClose }: { onClose: () => void }) {
     if (
       !name.trim() ||
       intervalError ||
+      cdnError ||
       save.isPending ||
       Object.values(useEditorStore.getState().sourceStatus).some((status) => status.importing)
     )
@@ -189,6 +194,11 @@ function SubscriptionForm({ onClose }: { onClose: () => void }) {
               </div>
             )}
           </div>
+          {cdnError && (
+            <Notice tone="error" title="CDN 加速配置无效">
+              {cdnError}请先在右侧「CDN 加速」中修正后再保存。
+            </Notice>
+          )}
           <Notice tone="warn" title="注意事项">
             <ul className="flex list-disc flex-col gap-1 pl-4">
               <li>配置数据保存在主控数据库中。</li>
@@ -223,7 +233,7 @@ function SubscriptionForm({ onClose }: { onClose: () => void }) {
             <Button
               variant="strong"
               onClick={submit}
-              disabled={!name.trim() || Boolean(intervalError) || save.isPending || importing}
+              disabled={!name.trim() || Boolean(intervalError) || Boolean(cdnError) || save.isPending || importing}
               aria-busy={save.isPending || undefined}
             >
               {save.isPending ? (

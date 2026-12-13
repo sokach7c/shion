@@ -22,7 +22,7 @@ def reply(content: str = YAML, **extra):
         "headers": {"Subscription-Userinfo": "upload=1; download=2; total=10; expire=0"},
         "encoding": "gzip+base64",
         "body": body,
-        "size": len(content),
+        "size": len(content.encode()),
         **extra,
     }
 
@@ -104,7 +104,11 @@ class AgentFetchTests(IsolatedAsyncioTestCase):
         self.assertFalse(classify_failure(failure_source(busy))[0])
 
     async def test_rejects_corrupt_or_oversized_bodies(self):
+        compressed = gzip.compress(YAML.encode())
         for value in (
+            reply(body=base64.b64encode(compressed[:-4]).decode()),
+            reply(body=base64.b64encode(compressed + b"extra").decode()),
+            reply(size=1),
             {"status": 200, "encoding": "gzip+base64", "body": "not base64!"},
             {"status": 200, "encoding": "identity", "body": YAML},
             reply("x" * 2048),

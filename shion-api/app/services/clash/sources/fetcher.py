@@ -67,6 +67,7 @@ async def fetch_text(
             "invalid_url",
             "private_host_blocked",
             "private_address_blocked",
+            "redirect_downgrade",
             "dns_failed",
             "dns_no_address",
             "invalid_data",

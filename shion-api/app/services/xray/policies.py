@@ -88,9 +88,9 @@ def client_credential(key: bytes, identity: str, version: int, email: str, inbou
     return {"password" if protocol == "trojan" else "auth": secret, "email": email}
 
 
-def route_credential(key: bytes, inbound: dict) -> dict:
-    # One fixed logical identity; secrets are installation-specific, without a user row.
-    return client_credential(key, ROUTE_IDENTITY, 0, ROUTE_IDENTITY, inbound)
+def route_credential(key: bytes, cid: str, inbound: dict) -> dict:
+    identity = f"{ROUTE_IDENTITY}:{cid}:{inbound['id']}"
+    return client_credential(key, identity, inbound.get("routeGeneration", 1), ROUTE_IDENTITY, inbound)
 
 
 def server_credential(credential: dict) -> dict:

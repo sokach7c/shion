@@ -70,6 +70,7 @@ class CertificateState:
     def __init__(self, db, clients: ClientState, tasks: TaskState, xray: XrayState, listener: ListenerState):
         self.db, self.clients, self.tasks, self.xray = db, clients, tasks, xray
         self.locks = WeakValueDictionary()
+        self.receipt_cursor = "1"
         self.listener = listener
         self.fake_sites: FakeSiteState | None = None
         clients.removal_guards.append(protect_client_removal)
@@ -105,7 +106,7 @@ class CertificateState:
 async def enqueue_issue(state: CertificateState, cid, actor=None, log=None):
     async with state.db.session() as session:
         c = await get(session, cid)
-        await idle(session, cid)
+        await idle(session, cid, deploying=False)
         if c.source not in ("acme", "self_signed"):
             raise Conflict("仅 ACME 和本地自签名证书支持签发")
     return await queue(state, "certificates.issue", cid, {"certificate_id": cid}, actor, log)
@@ -183,6 +184,8 @@ async def run_issue(state: CertificateState, payload):
         if local and local["status"] != "applied":
             local_failed = True
     except Exception as exc:
+        if isinstance(exc, Conflict) and exc.code == "subscription_certificate_overlap":
+            raise TaskFailure(exc.code, exc.detail) from exc
         logger.opt(exception=True).warning("主控证书安装未完成：证书={}，异常={}", cid, type(exc).__name__)
         local_failed = True
     deployment = "not_requested"
@@ -231,6 +234,8 @@ async def replace_material(state: CertificateState, cid, data, actor):
                 if cert:
                     cert.last_error = "证书已替换，但主控证书重载未完成；请检查系统访问设置"
     except Exception as exc:
+        if isinstance(exc, Conflict) and exc.code == "subscription_certificate_overlap":
+            raise
         logger.opt(exception=True).warning("主控证书安装未完成：证书={}，异常={}", cid, type(exc).__name__)
         async with state.db.session(write=True, lock_key="resources") as session:
             cert = await session.get(Certificate, cid)
@@ -283,7 +288,11 @@ async def scan(state: CertificateState, payload=None):
             if c.next_attempt_at and c.next_attempt_at > utc_now():
                 continue
             v = await session.get(CertificateVersion, c.current_version_id) if c.current_version_id else None
-            if not v or datetime.fromisoformat(v.expires_at) <= datetime.now(UTC) + timedelta(days=c.renew_before_days):
+            if (
+                not v
+                or v.staging != c.staging
+                or datetime.fromisoformat(v.expires_at) <= datetime.now(UTC) + timedelta(days=c.renew_before_days)
+            ):
                 due.append(c.id)
     for cid in due:
         try:
@@ -300,7 +309,11 @@ async def run_website_updates(state: CertificateState, payload):
 
 async def protect_client_removal(db: AsyncSession, cid):
 
-    if await db.scalar(select(CertificateTarget.id).where(CertificateTarget.client_id == cid)):
+    if await db.scalar(
+        select(CertificateTarget.id).where(
+            CertificateTarget.client_id == cid, CertificateTarget.managed_site_id.is_(None)
+        )
+    ):
         raise Conflict("请先解除客户端证书部署目标")
     if await db.scalar(
         select(CertificateExecution.id).where(
@@ -319,12 +332,13 @@ async def reconcile_pending(state: CertificateState):
                     select(CertificateExecution.id, CertificateExecution.client_id, CertificateVersion.certificate_id)
                     .join(CertificateVersion, CertificateVersion.id == CertificateExecution.version_id)
                     .where(CertificateExecution.status == "unknown")
-                    .order_by(CertificateExecution.updated_at)
+                    .order_by(CertificateExecution.id <= state.receipt_cursor, CertificateExecution.id)
                     .limit(4)
                 )
             ).all()
         )
     for eid, client_id, cert_id in rows:
+        state.receipt_cursor = eid
         if state.clients.operation_locks.get(client_id) and state.clients.operation_locks[client_id].locked():
             continue
         try:
@@ -337,4 +351,12 @@ async def reconcile_pending(state: CertificateState):
 async def renew_master_listener(state: CertificateState, cid):
     """Hot-swap the master HTTPS listener when it serves this certificate."""
     # renew_certificate needs the access view (db, listener, certificates), not the certificate state itself.
-    return await _access.renew_certificate(_access.AccessState(state.db, state.listener, state), cid)
+    try:
+        return await _access.renew_certificate(_access.AccessState(state.db, state.listener, state), cid)
+    except Conflict as exc:
+        if exc.code == "subscription_certificate_overlap":
+            async with state.db.session(write=True, lock_key="resources") as session:
+                cert = await session.get(Certificate, cid)
+                if cert:
+                    cert.last_error = exc.detail
+        raise

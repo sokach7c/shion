@@ -104,7 +104,7 @@ const frequencies = [
     label: '速度采样',
     min: 1,
     max: 60,
-    fallback: 5,
+    fallback: 3,
     scope: 'agent',
     description: '网卡、入站及用户入站的本地采样。',
   },
@@ -113,7 +113,7 @@ const frequencies = [
     label: '数据上报',
     min: 1,
     max: 60,
-    fallback: 10,
+    fallback: 5,
     scope: 'agent',
     description: '合并各组最新数据发送给主控；不能短于速度采样，越短主控写入越多。',
   },
@@ -122,7 +122,7 @@ const frequencies = [
     label: '系统采样',
     min: 3,
     max: 300,
-    fallback: 20,
+    fallback: 10,
     scope: 'agent',
     description: 'CPU、内存、负载及连接数；磁盘至少间隔 60 秒。',
   },
@@ -131,7 +131,7 @@ const frequencies = [
     label: '三网探测',
     min: 10,
     max: 300,
-    fallback: 120,
+    fallback: 180,
     scope: 'agent',
     description: '独立执行网络质量探测。',
   },
@@ -140,7 +140,7 @@ const frequencies = [
     label: '页面刷新',
     min: 1,
     max: 60,
-    fallback: 10,
+    fallback: 5,
     scope: 'page',
     description: '仅影响页面的实时数值；历史曲线低频刷新，页面在后台时暂停轮询。',
   },
@@ -156,7 +156,7 @@ const frequencyPresets: {
       speed_interval_seconds: 15,
       report_interval_seconds: 30,
       system_interval_seconds: 60,
-      probe_interval_seconds: 180,
+      probe_interval_seconds: 300,
       refresh_interval_seconds: 15,
     },
   },
@@ -166,7 +166,7 @@ const frequencyPresets: {
       speed_interval_seconds: 5,
       report_interval_seconds: 10,
       system_interval_seconds: 20,
-      probe_interval_seconds: 120,
+      probe_interval_seconds: 240,
       refresh_interval_seconds: 10,
     },
   },
@@ -176,7 +176,7 @@ const frequencyPresets: {
       speed_interval_seconds: 3,
       report_interval_seconds: 5,
       system_interval_seconds: 10,
-      probe_interval_seconds: 60,
+      probe_interval_seconds: 180,
       refresh_interval_seconds: 5,
     },
   },
@@ -186,7 +186,7 @@ const frequencyPresets: {
       speed_interval_seconds: 1,
       report_interval_seconds: 2,
       system_interval_seconds: 5,
-      probe_interval_seconds: 30,
+      probe_interval_seconds: 120,
       refresh_interval_seconds: 2,
     },
   },
@@ -400,7 +400,7 @@ function Form({ initial, onReset }: { initial: GlobalProbeSettings; onReset: () 
               key={preset.name}
               name={preset.name}
               summary={`${preset.values.report_interval_seconds}s 上报 · ${preset.values.system_interval_seconds}s 系统`}
-              isDefault={preset.name === '均衡'}
+              isDefault={preset.name === '实时'}
               selected={matchedPreset === preset}
               disabled={busy}
               onSelect={() =>

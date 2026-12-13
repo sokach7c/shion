@@ -1,7 +1,6 @@
 """Notification delivery."""
 
 import asyncio
-import hashlib
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -29,7 +28,7 @@ from app.schemas.persistent_settings import (
 )
 from app.schemas.storage import StorageConfiguration
 from app.services.fleet.releases import source_digest
-from app.services.system import inbox, notifications, records, settings
+from app.services.system import geodata, inbox, notifications, records, settings
 from app.services.system.tasks import TaskFailure, TaskState
 
 
@@ -109,7 +108,6 @@ class NotificationInboxTests(SQLiteCase):
         self.assertEqual(empty, {"task_errors": [], "active_tasks": [], "issues": []})
 
         now = datetime.now(UTC)
-        geo_url = "https://example.com/geoip.dat"
         storage_cfg = StorageConfiguration(
             endpoint="https://s3.example.com",
             bucket="shion",
@@ -126,10 +124,8 @@ class NotificationInboxTests(SQLiteCase):
             self.db,
             "geodata.config",
             GeoDataSetting(
-                geoip_url=geo_url,
-                geosite_url="https://example.com/geosite.dat",
                 files={
-                    "geoip": GeoFileStatus(source=hashlib.sha256(geo_url.encode()).hexdigest(), error="下载超时"),
+                    "geoip": GeoFileStatus(source=geodata.source_hash("geoip"), error="下载超时"),
                     "geosite": GeoFileStatus(source="stale-hash", error="不应展示的旧错误"),
                 },
             ),
@@ -137,7 +133,7 @@ class NotificationInboxTests(SQLiteCase):
         await settings.write_setting(
             self.db,
             "fake_sites.repo",
-            FakeSiteRepoSetting(repo_url="https://github.com/org/sites", last_error="归档缺少 metadata.json"),
+            FakeSiteRepoSetting(last_error="归档缺少 metadata.json"),
         )
         await settings.write_setting(self.db, "system.storage", storage_cfg)
         await settings.write_setting(

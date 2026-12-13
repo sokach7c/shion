@@ -14,7 +14,8 @@ export default defineConfig(({ command, mode }) => {
   return {
     base: command === 'build' ? './' : '/',
     build: {
-      outDir: 'dist',
+      outDir: mode === 'portal' ? 'dist/portal' : 'dist',
+      manifest: mode === 'portal' && 'manifest.json',
       assetsDir: 'assets',
       reportCompressedSize: false,
       rolldownOptions: {
@@ -62,10 +63,6 @@ export default defineConfig(({ command, mode }) => {
           ws: true,
         },
         '/v1': {
-          target: backendOrigin,
-          changeOrigin: false,
-        },
-        '/f/': {
           target: backendOrigin,
           changeOrigin: false,
         },

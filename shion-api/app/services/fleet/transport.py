@@ -43,6 +43,8 @@ from app.services.fleet.channel import (
     Channel,
     encoded,
     handshake_message,
+    push_aad,
+    push_identity,
     raw,
 )
 from app.services.fleet.clients import ClientState
@@ -83,7 +85,11 @@ def unpack(data):
 
 
 def pack(value):
-    return json.dumps(value, allow_nan=False, separators=(",", ":")).encode()
+    return json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+class AgentRequestNotSent(ConnectionError):
+    """Transport failed before dispatching the operation."""
 
 
 class MigrationRejected(ConnectionError):
@@ -101,6 +107,7 @@ MIGRATION_ERRORS = {
     "target_unreachable",
     "identity_mismatch",
     "config_write_failed",
+    "config_sync_failed",
 }
 
 
@@ -138,6 +145,8 @@ class PushChannelState:
     instance_id: str = ""
     machine_id: str = ""
     remote_ip: str = ""
+    pending: bool = False
+    previous: PushChannelState | None = None
 
 
 class PeerState:
@@ -539,6 +548,8 @@ class TransportState:
         authorization = request.headers.get("authorization", "")
         try:
             proof_binding = base64.b64decode(request.headers.get("x-key-exchange", ""), validate=True)
+            if proof_binding:
+                proof_binding += request.headers.get("x-push-identity", "").encode()
         except ValueError as exc:
             raise Unauthorized("接入证明无效") from exc
         row = await _clients_service.authenticate(
@@ -562,50 +573,46 @@ class TransportState:
             await _clients_service.authenticate(
                 self.service, authorization, proof_label=b"shion-http-push-v1", proof_binding=proof_binding
             )
-            incoming_id = ""
-            previous_id = ""
-            handshake_only = False
             if exchange := request.headers.get("x-key-exchange"):
                 if kind != "heartbeat":
                     raise PreconditionFailed("先通过基础心跳建立加密会话")
                 payload = unpack(body)
-                # 新版 Agent 的明文握手只带准入所需身份，系统信息随后经加密心跳上报；
-                # 旧版 Agent 仍以明文完整心跳握手，按原样入库。
-                handshake_only = isinstance(payload, dict) and payload.get("handshake") is True
-                if handshake_only and not set(payload) <= {"handshake", "instance_id", "machine_id"}:
+                if (
+                    not isinstance(payload, dict)
+                    or payload.get("handshake") is not True
+                    or not set(payload) <= {"handshake", "instance_id", "machine_id"}
+                ):
                     raise Invalid("握手消息只能包含身份字段", code="invalid_handshake")
                 incoming_id = instance_id(payload)
                 incoming_machine_id = machine_id(payload)
                 if not incoming_id or not incoming_machine_id:
                     raise Unauthorized(IDENTITY_REQUIRED)
-                incoming_hostname = safe_metadata(payload.get("hostname"))
-                incoming_os = safe_metadata(payload.get("os_name") or payload.get("os"))
+                identity = push_identity(incoming_id, incoming_machine_id)
+                if identity != request.headers.get("x-push-identity"):
+                    raise Unauthorized(IDENTITY_REQUIRED)
                 incoming_ip = request.client.host if request.client else ""
                 agent = base64.b64decode(exchange, validate=True)
                 channel, master = Channel.exchange(agent)
-                needs_bind = await self.admit(
-                    row.id,
-                    incoming_id,
-                    incoming_machine_id,
-                    incoming_ip,
-                    incoming_hostname=incoming_hostname,
-                    incoming_os=incoming_os,
-                )
-                if needs_bind:
-                    await _clients_service.bind_machine(self.service, row.id, incoming_machine_id)
-                previous_owner = self.peers.get(row.id) or self.push_channels.get(row.id)
-                previous_id = previous_owner.instance_id if previous_owner is not None else ""
+                await self.admit(row.id, incoming_id, incoming_machine_id, incoming_ip)
                 if row.id in self.peers:
                     await self._disconnect(row.id)
                 previous = self.push_channels.get(row.id)
+                if previous and previous.pending:
+                    previous = previous.previous
                 cached = PushChannelState(
-                    channel, instance_id=incoming_id, machine_id=incoming_machine_id, remote_ip=incoming_ip
+                    channel,
+                    instance_id=incoming_id,
+                    machine_id=incoming_machine_id,
+                    remote_ip=incoming_ip,
+                    pending=True,
+                    previous=previous,
                 )
                 self.push_channels[row.id] = cached
                 headers["X-Key-Exchange"] = encoded(master) + "|" + encoded(self.identity.sign(master))
                 headers["X-Key-Exchange-Signature"] = encoded(
-                    self.identity.sign(handshake_message(HANDSHAKE_HTTP_PUSH, agent, master))
+                    self.identity.sign(handshake_message(f"{HANDSHAKE_HTTP_PUSH}\n{identity}", agent, master))
                 )
+                return pack({"success": True}), headers
             else:
                 if row.id in self.peers:
                     raise Conflict(TOKEN_IN_USE, code="token_in_use")
@@ -615,25 +622,36 @@ class TransportState:
                 if request.headers.get("x-encrypted") != "1":
                     raise ValueError("必须加密")
                 channel = cached.channel
-                payload = unpack(channel.decrypt(body))
+                identity = push_identity(cached.instance_id, cached.machine_id)
+                payload = unpack(channel.decrypt(body, push_aad(kind, identity)))
+                response_aad = push_aad(kind, identity, body)
+                if kind == "heartbeat" and (
+                    not isinstance(payload, dict)
+                    or instance_id(payload) != cached.instance_id
+                    or machine_id(payload) != cached.machine_id
+                ):
+                    raise Unauthorized(IDENTITY_REQUIRED)
                 if kind == "disconnect":
                     disconnect_id = instance_id(payload) if isinstance(payload, dict) else ""
                     if not cached.instance_id or disconnect_id == cached.instance_id:
                         self.push_channels.pop(row.id, None)
                         _clients_service.mark_offline(self.service, row.id)
-                    response = channel.encrypt(pack({"success": True}))
+                    response = channel.encrypt(pack({"success": True}), response_aad)
                     headers["X-Encrypted"] = "1"
                     return response, headers
+                confirming, previous = cached.pending, cached.previous
+                if confirming:
+                    if current.runtime.bound_machine_id is None:
+                        await _clients_service.bind_machine(self.service, row.id, cached.machine_id)
+                    cached.pending, cached.previous = False, None
         try:
-            if handshake_only:
-                result = {"success": True}
-            elif handler := self.reports.get(kind):
+            if handler := self.reports.get(kind):
                 result = await handler(row.id, payload)
             else:
                 await _clients_service.ingest(self.service, row.id, kind, payload)
                 result = {"success": True}
         except BaseException:
-            if exchange:
+            if confirming:
                 async with self.connect_locks.setdefault(row.id, asyncio.Lock()), push_lock:
                     if self.push_channels.get(row.id) is cached:
                         if previous is None:
@@ -642,17 +660,15 @@ class TransportState:
                             self.push_channels[row.id] = previous
             raise
         cached.last_active_at = time.monotonic()
-        if exchange and previous_id != incoming_id:
+        previous_id = previous.instance_id if previous else ""
+        if confirming and previous_id != cached.instance_id:
             _clients_service.resolve_token_conflict_on_takeover(
-                self.service, row.id, incoming_id=incoming_id, previous_id=previous_id
+                self.service, row.id, incoming_id=cached.instance_id, previous_id=previous_id
             )
         response = pack(result)
-        if not exchange:
-            # Use the request's original channel even if a new handshake replaced
-            # the cached channel while the business handler was awaiting I/O.
-            async with push_lock:
-                response = channel.encrypt(response)
-                headers["X-Encrypted"] = "1"
+        async with push_lock:
+            response = channel.encrypt(response, response_aad)
+            headers["X-Encrypted"] = "1"
         return response, headers
 
     @staticmethod
@@ -709,15 +725,15 @@ class TransportState:
                     if not future.done():
                         future.cancel()
             if (row.connection_mode == "websocket" and not migration) or not row.agent_address:
-                raise ConnectionError("Agent 未连接或未设置管理地址")
+                raise AgentRequestNotSent("Agent 未连接或未设置管理地址")
             async with self.http_locks.setdefault(server_id, asyncio.Lock()):
                 current = await _clients_service.get(self.service, server_id)
                 if not current.enabled:
                     raise Conflict("服务器已停用")
                 if (current.connection_mode == "websocket" and not migration) or not current.agent_address:
-                    raise ConnectionError("Agent 未连接或未设置管理地址")
+                    raise AgentRequestNotSent("Agent 未连接或未设置管理地址")
                 if self.http is None:
-                    raise ConnectionError("Agent 通道尚未启动")
+                    raise AgentRequestNotSent("Agent 通道尚未启动")
                 token = _clients_service.agent_token(self.service, current)
                 base = current.agent_address.rstrip("/")
                 headers = {
@@ -729,7 +745,12 @@ class TransportState:
                 url = httpx.URL(base + path + ("?" + urlencode(query) if query else ""))
                 route = method.upper().encode() + b"\n" + url.raw_path
                 for attempt in range(2):
-                    channel = await self.pull_channel(server_id, base, token)
+                    try:
+                        channel = await self.pull_channel(server_id, base, token)
+                    except AgentResponseError:
+                        raise
+                    except (ConnectionError, TimeoutError) as error:
+                        raise AgentRequestNotSent("Agent 握手失败，指令未发送") from error
                     try:
                         async with self.http.stream(
                             method,
@@ -751,7 +772,7 @@ class TransportState:
                             self.pull_channels.pop(server_id, None)
                             if attempt == 0:
                                 continue
-                            raise ConnectionError("Agent 加密会话无法建立，请核对远端状态")
+                            raise AgentRequestNotSent("Agent 加密会话无法建立，请核对远端状态")
                         if not encrypted:
                             raise ValueError("Agent 响应未加密")
                         decoded = channel.decrypt(data, b"pull-resp-v1\n" + route)
@@ -768,7 +789,7 @@ class TransportState:
                     return self.reply(
                         status, json.loads(decoded, parse_constant=reject_non_finite), migration=migration
                     )
-                raise ConnectionError("Agent 加密会话无法建立，请核对远端状态")
+                raise AgentRequestNotSent("Agent 加密会话无法建立，请核对远端状态")
 
     async def pull_channel(self, server_id, base, token) -> Channel:
         """返回缓存的 Pull 加密通道，必要时握手；调用方持有该客户端的 http_locks。"""
@@ -777,7 +798,7 @@ class TransportState:
             return cached[0]
         self.pull_channels.pop(server_id, None)
         if self.http is None:
-            raise ConnectionError("Agent 通道尚未启动")
+            raise AgentRequestNotSent("Agent 通道尚未启动")
         private = X25519PrivateKey.generate()
         master = raw(private.public_key())
         stamp = str(int(time.time()))
@@ -845,14 +866,21 @@ class TransportState:
                     if push and time.monotonic() - push.last_active_at < 45:
                         return
                     if time.monotonic() - self.refresh_at.get(server_id, -1000) >= 15:
-                        await self.refresh(server_id)
+                        async with asyncio.timeout(15):
+                            await self.refresh(server_id)
                         self.refresh_at[server_id] = time.monotonic()
                 except Exception:  # noqa: BLE001 - 隔离单客户端轮询失败
                     logger.debug("Server refresh unavailable: {}", server_id)
 
-            # Bound concurrency and keep each peer's RPC independent.
-            for offset in range(0, len(ids), 4):
-                await asyncio.gather(*(refresh_one(i) for i in ids[offset : offset + 4]))
+            queue = iter(ids)
+
+            async def worker():
+                for server_id in queue:
+                    await refresh_one(server_id)
+
+            async with asyncio.TaskGroup() as pool:
+                for _ in range(min(4, len(ids))):
+                    pool.create_task(worker())
             # Keep liveness checks independent when monitoring reports are infrequent.
             await asyncio.sleep(max(1, 5 - (time.monotonic() - started)))
 
@@ -894,6 +922,8 @@ class StreamState:
                 self.complete = True
 
     def finish(self, status):
-        if not isinstance(status, int) or not 200 <= status < 300:
-            raise ConnectionError("Agent 拒绝升级请求")
+        if type(status) is not int:
+            raise ConnectionError("Agent 升级回执无效")
+        if not 200 <= status < 300:
+            raise AgentResponseError(status)
         return {"complete": self.complete, "failed": self.failed, **self.diagnostic}

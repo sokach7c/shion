@@ -81,6 +81,7 @@ class AlertEvent(EntityMixin, Base):
     condition: Mapped[str] = mapped_column(Text, comment="触发条件快照")
     status: Mapped[str] = mapped_column(Text, comment="状态")
     closed_at: Mapped[str | None] = mapped_column(UTCText(), comment="事件关闭时间")
+    close_reason: Mapped[str | None] = mapped_column(Text, comment="配置变更关闭原因")
     trigger_processed: Mapped[bool] = mapped_column(Boolean, comment="触发通知已登记或跳过")
     recovery_processed: Mapped[bool] = mapped_column(Boolean, comment="恢复通知已登记或跳过")
     notification_templates: Mapped[dict | None] = mapped_column(PlainJSON(), comment="触发时通知模板快照")

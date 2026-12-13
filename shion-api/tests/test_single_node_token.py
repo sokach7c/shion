@@ -23,7 +23,15 @@ from app.api.v1 import deps, metrics
 from app.common.errors import Conflict, Forbidden, Invalid, NotFound, Unauthorized
 from app.models import Client, Task
 from app.services.fleet import clients
-from app.services.fleet.channel import HANDSHAKE_HTTP_PUSH, HANDSHAKE_WEBSOCKET, encoded, handshake_message, raw
+from app.services.fleet.channel import (
+    HANDSHAKE_HTTP_PUSH,
+    HANDSHAKE_WEBSOCKET,
+    encoded,
+    handshake_message,
+    push_aad,
+    push_identity,
+    raw,
+)
 from app.services.fleet.transport import PeerState, PushChannelState, instance_id, machine_id, pack, unpack
 from tests.support import http_proof
 
@@ -94,7 +102,8 @@ class SingleNodeTests(MemoryCase):
         return socket, result["payload"], task
 
     def request(self, body, ip="192.0.2.2", **headers):
-        values = {"authorization": http_proof("unused", base64.b64decode(headers.get("x-key-exchange", ""))), **headers}
+        binding = base64.b64decode(headers.get("x-key-exchange", "")) + headers.get("x-push-identity", "").encode()
+        values = {"authorization": http_proof("unused", binding), **headers}
 
         async def receive():
             return {"type": "http.request", "body": body, "more_body": False}
@@ -115,12 +124,20 @@ class SingleNodeTests(MemoryCase):
             payload["hostname"] = hostname
         if os_name:
             payload["os_name"] = os_name
+        digest = push_identity(identity, host_id)
+        hello = {"handshake": True, "instance_id": identity, "machine_id": host_id}
         body, headers = await self.transport.report(
-            self.request(pack(payload), ip, **{"x-key-exchange": encoded(raw(private.public_key()))}),
+            self.request(
+                pack(hello), ip, **{"x-key-exchange": encoded(raw(private.public_key())), "x-push-identity": digest}
+            ),
             "heartbeat",
         )
         self.assertTrue(unpack(body)["success"])
-        return agent_channel(private, base64.b64decode(headers["X-Key-Exchange"].split("|")[0]))
+        agent = agent_channel(private, base64.b64decode(headers["X-Key-Exchange"].split("|")[0]))
+        request = agent.encrypt(pack(payload), push_aad("heartbeat", digest))
+        response, _ = await self.transport.report(self.request(request, ip, **{"x-encrypted": "1"}), "heartbeat")
+        self.assertTrue(unpack(agent.decrypt(response, push_aad("heartbeat", digest, request)))["success"])
+        return agent
 
     async def test_slow_exchanges_do_not_block_rpc_or_heartbeat_and_are_cancelled(self):
         socket, _, connection = await self.connect("node-a")
@@ -267,14 +284,27 @@ class SingleNodeTests(MemoryCase):
         self.assertFalse(old.pending)
         self.assertIs(self.transport.peers["1"].socket, second)
 
+    async def test_push_rejects_route_and_encrypted_identity_substitution(self):
+        from cryptography.exceptions import InvalidTag
+
+        agent = await self.handshake("node-a")
+        digest = push_identity("node-a", MACHINE_A)
+        request = agent.encrypt(pack({"instance_id": "node-a", "machine_id": MACHINE_B}), push_aad("heartbeat", digest))
+        with self.assertRaises(InvalidTag):
+            await self.transport.report(self.request(request, **{"x-encrypted": "1"}), "disconnect")
+        with self.assertRaises(Unauthorized):
+            await self.transport.report(self.request(request, **{"x-encrypted": "1"}), "heartbeat")
+        self.assertIn("1", self.transport.push_channels)
+        self.assertEqual((await clients.get(self.clients, "1")).runtime.bound_machine_id, MACHINE_A)
+
     async def test_http_ownership_window_same_machine_distinct_instance(self):
         agent = await self.handshake("inst-a", "192.0.2.1", host_id=MACHINE_A)
         old = self.transport.push_channels["1"]
         old.last_active_at -= 10
-        body, _ = await self.transport.report(
-            self.request(agent.encrypt(pack({})), "192.0.2.1", **{"x-encrypted": "1"}), "heartbeat"
-        )
-        self.assertTrue(unpack(agent.decrypt(body))["success"])
+        digest = push_identity("inst-a", MACHINE_A)
+        request = agent.encrypt(pack({"instance_id": "inst-a", "machine_id": MACHINE_A}), push_aad("heartbeat", digest))
+        body, _ = await self.transport.report(self.request(request, "192.0.2.1", **{"x-encrypted": "1"}), "heartbeat")
+        self.assertTrue(unpack(agent.decrypt(body, push_aad("heartbeat", digest, request)))["success"])
         self.assertLess(time.monotonic() - old.last_active_at, 1)
         seen = self.clients.seen["1"]
         with self.assertRaises(Conflict) as caught:
@@ -364,8 +394,12 @@ class SingleNodeTests(MemoryCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
                 response = await http.post(
                     "/api/v1/remote/heartbeat",
-                    json={"instance_id": "node-b", "machine_id": MACHINE_B},
-                    headers={"Authorization": "Bearer unused", "X-Key-Exchange": encoded(raw(private.public_key()))},
+                    json={"handshake": True, "instance_id": "node-b", "machine_id": MACHINE_B},
+                    headers={
+                        "Authorization": "Bearer unused",
+                        "X-Key-Exchange": encoded(raw(private.public_key())),
+                        "X-Push-Identity": push_identity("node-b", MACHINE_B),
+                    },
                 )
                 self.assertEqual(response.status_code, 409)
                 self.assertEqual(response.json()["error_code"], "token_in_use")
@@ -502,7 +536,7 @@ class SingleNodeTests(MemoryCase):
         self.assertEqual(result["reason"], "machine_mismatch")
         self.assertEqual(result["incoming_ip"], "192.0.2.2")
         self.assertEqual(result["incoming_machine_id"], MACHINE_B)
-        self.assertEqual(result["incoming_hostname"], "vps-b")
+        self.assertFalse(result["incoming_hostname"])
         self.assertEqual(
             set(result),
             {
@@ -705,19 +739,22 @@ class SingleNodeTests(MemoryCase):
     async def test_http_disconnect_releases_lease_for_immediate_reinstallation(self):
         agent = await self.handshake("old-install", "127.0.0.1", host_id=MACHINE_A)
         self.assertIn("1", self.transport.push_channels)
+        digest = push_identity("old-install", MACHINE_A)
+        request = agent.encrypt(pack({"instance_id": "other"}), push_aad("disconnect", digest))
         body, _ = await self.transport.report(
-            self.request(agent.encrypt(pack({"instance_id": "other"})), "127.0.0.1", **{"x-encrypted": "1"}),
+            self.request(request, "127.0.0.1", **{"x-encrypted": "1"}),
             "disconnect",
         )
-        self.assertTrue(unpack(agent.decrypt(body))["success"])
+        self.assertTrue(unpack(agent.decrypt(body, push_aad("disconnect", digest, request)))["success"])
         self.assertIn("1", self.transport.push_channels)
 
+        request = agent.encrypt(pack({"instance_id": "old-install"}), push_aad("disconnect", digest))
         body, headers = await self.transport.report(
-            self.request(agent.encrypt(pack({"instance_id": "old-install"})), "127.0.0.1", **{"x-encrypted": "1"}),
+            self.request(request, "127.0.0.1", **{"x-encrypted": "1"}),
             "disconnect",
         )
         self.assertEqual(headers["X-Encrypted"], "1")
-        self.assertTrue(unpack(agent.decrypt(body))["success"])
+        self.assertTrue(unpack(agent.decrypt(body, push_aad("disconnect", digest, request)))["success"])
         self.assertNotIn("1", self.transport.push_channels)
         self.assertNotIn("1", self.clients.seen)
 
@@ -775,8 +812,10 @@ class HandshakeSignatureTests(MemoryCase):
             await asyncio.gather(task, return_exceptions=True)
 
     def push(self, payload, private):
+        digest = push_identity("node-a", MACHINE_A)
         values = {
-            "authorization": http_proof("unused", raw(private.public_key())),
+            "authorization": http_proof("unused", raw(private.public_key()) + digest.encode()),
+            "x-push-identity": digest,
             "x-key-exchange": encoded(raw(private.public_key())),
         }
 
@@ -801,7 +840,13 @@ class HandshakeSignatureTests(MemoryCase):
         self.assertTrue(unpack(body)["success"])
         ingest.assert_not_awaited()
         master = base64.b64decode(headers["X-Key-Exchange"].split("|")[0])
-        self.verify(headers["X-Key-Exchange-Signature"], HANDSHAKE_HTTP_PUSH, raw(private.public_key()), master)
+        self.verify(
+            headers["X-Key-Exchange-Signature"],
+            HANDSHAKE_HTTP_PUSH + "\n" + push_identity("node-a", MACHINE_A),
+            raw(private.public_key()),
+            master,
+        )
+        self.assertIsNone((await clients.get(self.clients, "1")).runtime.bound_machine_id)
         self.assertIn("1", self.transport.push_channels)
 
     async def test_identity_only_http_handshake_rejects_system_information(self):
@@ -814,14 +859,17 @@ class HandshakeSignatureTests(MemoryCase):
                 "heartbeat",
             )
 
-    async def test_legacy_plaintext_heartbeat_handshake_is_still_ingested(self):
+    async def test_plaintext_heartbeat_and_substituted_identity_are_rejected(self):
         private = X25519PrivateKey.generate()
-        with patch.object(clients, "ingest", new_callable=AsyncMock) as ingest:
-            body, _ = await self.transport.report(
+        with self.assertRaises(Invalid):
+            await self.transport.report(
                 self.push({"instance_id": "node-a", "machine_id": MACHINE_A, "hostname": "host"}, private), "heartbeat"
             )
-        self.assertTrue(unpack(body)["success"])
-        ingest.assert_awaited_once()
+        with self.assertRaises(Unauthorized):
+            await self.transport.report(
+                self.push({"handshake": True, "instance_id": "node-a", "machine_id": MACHINE_B}, private), "heartbeat"
+            )
+        self.assertIsNone((await clients.get(self.clients, "1")).runtime.bound_machine_id)
 
     def test_handshake_message_matches_agent_vector(self):
         # Same vector as shion-agent securechan TestHandshakeMessageVector.

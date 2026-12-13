@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,11 +12,17 @@ from app.common.errors import ServiceError
 from app.parsers.mihomo import STRING_SCALAR_FIELDS, node_endpoint_error, string_scalar
 from app.parsers.util import Json
 from app.schemas.ids import canonical_id
+from app.services.clash.builder.generator import generate_clash_yaml
+from app.services.clash.builder.rules import validate_rule_ids_and_targets
 from app.services.clash.builder.subscription_config import (
     IMPORTED_NODE_CONTROL_FIELDS,
     build_generate_options,
+    parse_cdn_config,
     parse_node_name_filter,
     try_normalize_subscription_url,
+)
+from app.services.clash.builder.subscription_config import (
+    read_cdn_config as read_cdn_config,
 )
 from app.services.clash.sources.refresh import (
     normalize_saved_sources,
@@ -68,6 +75,14 @@ def normalize_url_list(value: list[str] | None) -> list[str]:
     return [url for item in value or [] if (url := try_normalize_subscription_url(item) or item.strip())]
 
 
+def normalize_cdn_config(value: Any) -> Json:
+    try:
+        parsed = parse_cdn_config(value)
+    except ValueError as error:
+        raise ClashError(str(error)) from error
+    return parsed.model_dump()
+
+
 def normalize_subscription_config(body: Json, existing: Json | None = None) -> Json:
     """提交的 config 整体替换已保存配置；导入源按行拆分 URL，补齐稳定 id。"""
     submitted = body.get("config")
@@ -75,6 +90,12 @@ def normalize_subscription_config(body: Json, existing: Json | None = None) -> J
         config = dict(existing or {})
     else:
         config = dict(submitted or {})
+    if "dnsYaml" in config and not isinstance(config["dnsYaml"], str):
+        raise ClashError("基础和 DNS 配置必须是 YAML 文本")
+    try:
+        validate_rule_ids_and_targets(config.get("customRules") or [], config.get("customRuleSets") or [])
+    except ValueError as error:
+        raise ClashError(str(error)) from error
     if "sources" in config:
         sources = normalize_saved_sources(config["sources"], id_factory=lambda: uuid.uuid4().hex, split_url_lines=True)
         if len(sources) > 32:
@@ -92,15 +113,25 @@ def normalize_subscription_config(body: Json, existing: Json | None = None) -> J
         config["smartNodeMatchingEnabled"] = body["smartNodeMatchingEnabled"]
     elif not isinstance(config.get("smartNodeMatchingEnabled"), bool):
         config["smartNodeMatchingEnabled"] = True
+    if "cdn" in body:
+        config["cdn"] = normalize_cdn_config(body["cdn"])
+    elif "cdn" in config:
+        config["cdn"] = normalize_cdn_config(config["cdn"])
     return config
 
 
-def assert_filter_keeps_output(nodes: list[Json], config: Json) -> None:
-    if not nodes:
-        return
-    options = build_generate_options(config, nodes)
-    if not options["nodes"] and not options["proxyProviders"]:
-        raise ClashError("过滤后没有可用节点")
+def validate_delivery(nodes: list[Json], config: Json, *, allow_draft: bool) -> None:
+    try:
+        options = build_generate_options(config, nodes)
+        if not nodes and not options["proxyProviders"] and allow_draft:
+            return
+        if not options["nodes"] and not options["proxyProviders"]:
+            raise ClashError("过滤后没有可用节点")
+        generate_clash_yaml(options)
+    except ValueError as error:
+        raise ClashError(str(error), 422) from error
+    except (TypeError, KeyError, OverflowError, RecursionError) as error:
+        raise ClashError("订阅配置字段无效", 422) from error
 
 
 def storage_id(value):

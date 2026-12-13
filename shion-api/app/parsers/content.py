@@ -15,7 +15,7 @@ from app.parsers.platform import (
     parse_platform_config,
     parse_platform_proxy_line,
 )
-from app.parsers.util import Json
+from app.parsers.util import MAX_FIELD_LENGTH, Json
 from app.parsers.yaml_io import YamlParseError, load_subscription_yaml
 
 _LINK_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
@@ -84,11 +84,14 @@ def is_clash_yaml_content(content: str) -> bool:
 def parse_link_lines(content: str) -> tuple[list[Json], list[str]]:
     nodes: list[Json] = []
     errors: list[str] = []
-    for segment in split_link_segments(content):
+    for index, segment in enumerate(split_link_segments(content), 1):
+        if len(segment) > MAX_FIELD_LENGTH:
+            errors.append(f"第 {index} 行过长")
+            continue
         try:
             node = parse_node_link(segment)
-        except ValueError as error:
-            errors.append(format_segment_error(segment, error))
+        except (ValueError, OverflowError, TypeError, RecursionError) as error:
+            errors.append(format_segment_error(segment, error, index))
             continue
         if node:
             nodes.append(node)
@@ -98,14 +101,14 @@ def parse_link_lines(content: str) -> tuple[list[Json], list[str]]:
 def parse_config_lines(content: str) -> tuple[list[Json], list[str]]:
     nodes: list[Json] = []
     errors: list[str] = []
-    for raw in re.split(r"[\r\n]+", content):
+    for index, raw in enumerate(re.split(r"[\r\n]+", content), 1):
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
             continue
         try:
             node = parse_platform_proxy_line(line)
         except ValueError as error:
-            errors.append(format_segment_error(line, error))
+            errors.append(format_segment_error(line, error, index))
             continue
         if node:
             nodes.append(node)
@@ -113,7 +116,7 @@ def parse_config_lines(content: str) -> tuple[list[Json], list[str]]:
         try:
             nodes.append(parse_config_line(line))
         except ValueError as error:
-            errors.append(format_segment_error(line, error))
+            errors.append(format_segment_error(line, error, index))
     return nodes, errors
 
 

@@ -140,11 +140,14 @@ export type NodeNameFilter = {
 
 export type DeletedNode = { originName: string; name: string; node?: ClashNode };
 
+export type SubscriptionCdnSettings = { enabled: boolean; baseUrl: string; directDownload?: boolean };
+
 /** 订阅配置：保存在订阅记录里，生成器按这些字段输出 Mihomo 配置 */
 export type ClashConfig = {
   template?: TemplateType;
   appliedTemplateId?: string | null;
   smartNodeMatchingEnabled?: boolean;
+  cdn?: SubscriptionCdnSettings;
   nodeNameFilter?: NodeNameFilter;
   sources?: SavedSource[];
   deletedNodeNames?: string[];
@@ -207,6 +210,7 @@ export type ClashMeta = {
   ruleCategories: Record<string, { name: string; emoji: string }>;
   curatedRules: CuratedRule[];
   regions: { id: string; label: string; emoji: string }[];
+  cdnPresets: Dto<'CdnPreset'>[];
 };
 
 export type FailedSource = {
@@ -276,6 +280,7 @@ export type AutoUpdateState = {
 };
 
 export type SubscriptionSummary = {
+  version: Dto<'SubscriptionSummary'>['version'];
   id: string;
   name: string;
   token: string;
@@ -286,6 +291,7 @@ export type SubscriptionSummary = {
   sourceCount: number;
   autoUpdateInterval: number | null;
   smartNodeMatchingEnabled: boolean;
+  cdn: SubscriptionCdnSettings;
   subscriptionInfo: SubscriptionInfo;
   cacheExpiresAt: string | null;
   lastAccessedAt: string | null;
@@ -306,6 +312,7 @@ export type SubscriptionPayload = {
   subscriptionInfo?: SubscriptionInfo;
   autoUpdateInterval?: number | null;
   smartNodeMatchingEnabled?: boolean;
+  cdn?: SubscriptionCdnSettings;
 };
 
 export type RefreshResult = Dto<'RefreshResult'>;
@@ -438,7 +445,12 @@ export function createTemplateApi(data: {
 
 export function updateTemplateApi(
   id: string,
-  data: { name?: string; description?: string; config?: TemplateConfig; fromConfig?: ClashConfig },
+  data: Pick<Dto<'TemplateUpdatePayload'>, 'expectedVersion'> & {
+    name?: string;
+    description?: string;
+    config?: TemplateConfig;
+    fromConfig?: ClashConfig;
+  },
 ) {
   return requestClient.patch<TemplateSummary>(`/clash/templates/${encodeURIComponent(id)}`, data);
 }
@@ -465,7 +477,10 @@ export function createSubscriptionApi(data: SubscriptionPayload) {
   return requestClient.post<WithInfoDto<SubscriptionSummary>>('/clash/subscriptions', data).then(withInfoFromDto);
 }
 
-export function updateSubscriptionApi(id: string, data: SubscriptionPayload) {
+export function updateSubscriptionApi(
+  id: string,
+  data: SubscriptionPayload & Pick<Dto<'SubscriptionUpdatePayload'>, 'expectedVersion'>,
+) {
   return requestClient
     .patch<WithInfoDto<SubscriptionSummary>>(`/clash/subscriptions/${encodeURIComponent(id)}`, data)
     .then(withInfoFromDto);

@@ -368,12 +368,14 @@ export function ClientSecurityCard({
           <Row label="ALPN">
             <AlpnChips value={tls.alpn} onChange={(value) => setTls('alpn', value)} />
           </Row>
-          <SwitchRow
-            label="跳过证书校验"
-            hint="仅用于自签证书测试，存在中间人风险。"
-            checked={tls.allowInsecure}
-            onCheckedChange={(value) => setTls('allowInsecure', value)}
-          />
+          {tls.allowInsecure && (
+            <SwitchRow
+              label="跳过证书校验"
+              hint="当前内核不再支持此选项，请关闭后保存。"
+              checked
+              onCheckedChange={() => setTls('allowInsecure', false)}
+            />
+          )}
         </>
       )}
       {security === 'reality' && (

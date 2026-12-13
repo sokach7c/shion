@@ -491,23 +491,29 @@ class CleanupTests(SQLiteCase):
         self.assert_public_error(response, 429)
         self.assertIn("Retry-After", response.headers)
 
-    async def test_fake_site_repo_settings_are_authenticated_written_and_audited(self):
-        data = {"repo_url": "https://github.com/example/sites", "ref": "main"}
-        response = await self.http.put("/api/v1/settings/fake-sites", json=data)
+    async def test_cdn_settings_are_authenticated_written_and_audited(self):
+        data = {"enabled": True, "base_url": "https://ghfast.top"}
+        response = await self.http.put("/api/v1/settings/cdn", json=data)
         self.assertEqual(response.status_code, 401)
         self.assertEqual(await self.count(Log), 0)
         headers = await self.session_headers("2")
-        response = await self.http.put("/api/v1/settings/fake-sites", headers=headers, json=data)
+        response = await self.http.put("/api/v1/settings/cdn", headers=headers, json=data)
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertTrue(response.json()["data"]["configured"])
+        self.assertEqual(response.json()["data"]["base_url"], "https://ghfast.top/")
+        self.assertTrue(response.json()["data"]["enabled"])
         async with self.db.session() as session:
             log = (await session.scalars(select(Log))).one()
-            self.assertEqual((log.action, log.actor_id, log.status), ("settings.fake_sites.update", "2", "succeeded"))
+            self.assertEqual((log.action, log.actor_id, log.status), ("settings.cdn.update", "2", "succeeded"))
         response = await self.http.put(
-            "/api/v1/settings/fake-sites", headers=headers, json={"repo_url": "http://example.com"}
+            "/api/v1/settings/cdn", headers=headers, json={"enabled": True, "base_url": "http://example.com"}
         )
         self.assertEqual(response.status_code, 422)
         async with self.db.session() as session:
             self.assertEqual(
                 (await session.scalars(select(Log).order_by(Log.id.desc()).limit(1))).one().status, "failed"
             )
+        # Built-in fake-sites repository URL is no longer writable.
+        self.assertEqual(
+            (await self.http.put("/api/v1/settings/fake-sites", headers=headers, json={})).status_code,
+            405,
+        )

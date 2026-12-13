@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && vite build --mode portal",
     "lint": "biome check .",
     "lint:fix": "biome check . --write",
     "format": "prettier --write .",

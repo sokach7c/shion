@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 
 from app.parsers.content import is_clash_yaml_content
 from app.parsers.platform import looks_like_platform_config
+from app.parsers.protocols.ss import normalize_ss_plugin
 from app.parsers.util import (
+    MAX_ENTRIES,
+    MAX_OUTPUT_BYTES,
     Json,
     ParseError,
     decode_base64,
     encode_base64,
-    encode_uri_component,
     has_binary_chars,
     is_record,
-    js_number,
+    parse_port_number,
     safe_decode_uri_component,
+    validate_tree,
 )
 
 
@@ -39,25 +43,38 @@ def _try_decode_base64(content: str) -> str | None:
     return None if not decoded or has_binary_chars(decoded) else decoded
 
 
-def _ssd_to_links(content: str) -> tuple[str | None, str | None]:
+def _ssd_nodes(content: str) -> tuple[list[Json], list[str]]:
     raw = content.strip()
     try:
         parsed = json.loads(decode_base64(raw[6:]))
-    except (ParseError, ValueError) as error:
-        return None, str(error) or "SSD 订阅解析失败"
+        validate_tree(parsed)
+    except (ValueError, RecursionError):
+        return [], ["SSD 订阅解析失败"]
     if not is_record(parsed):
-        return None, "SSD 订阅中未找到可转换的服务器条目"
-    default_port = js_number(parsed.get("port"))
+        return [], ["SSD 订阅中未找到可转换的服务器条目"]
+    default_port = parsed.get("port")
     default_method = parsed["encryption"].strip() if isinstance(parsed.get("encryption"), str) else ""
     default_password = parsed["password"] if isinstance(parsed.get("password"), str) else ""
     servers = parsed.get("servers")
     entries = servers if isinstance(servers, list) else list(servers.values()) if is_record(servers) else []
-    links: list[str] = []
+    if len(entries) > MAX_ENTRIES:
+        return [], ["SSD 条目过多"]
+    nodes: list[Json] = []
+    size = 0
     for index, entry in enumerate(entries, 1):
         if not is_record(entry):
             continue
-        host = entry["server"].strip() if isinstance(entry.get("server"), str) else ""
-        port = js_number(entry.get("port")) if entry.get("port") is not None else default_port
+        host = entry.get("server")
+        if not isinstance(host, str) or len(host) > 253 or "%" in host:
+            continue
+        try:
+            host = str(ipaddress.ip_address(host[1:-1] if host.startswith("[") and host.endswith("]") else host))
+        except ValueError:
+            if not all(
+                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in host.split(".")
+            ):
+                continue
+        port = parse_port_number(entry.get("port", default_port))
         method = entry["encryption"].strip() if isinstance(entry.get("encryption"), str) else default_method
         password = entry["password"] if isinstance(entry.get("password"), str) else default_password
         if not host or port is None or not 1 <= port <= 65535 or not method or not password:
@@ -71,18 +88,29 @@ def _ssd_to_links(content: str) -> tuple[str | None, str | None]:
         tag = safe_decode_uri_component(tag)
         plugin_name = entry["plugin"].strip() if isinstance(entry.get("plugin"), str) else ""
         plugin_opts = entry["plugin_options"].strip() if isinstance(entry.get("plugin_options"), str) else ""
-        plugin = (
-            f"/?plugin={encode_uri_component(f'{plugin_name};{plugin_opts}' if plugin_opts else plugin_name)}"
-            if plugin_name
-            else ""
-        )
-        port_text = str(int(port)) if float(port).is_integer() else str(port)
-        links.append(
-            f"ss://{encode_base64(f'{method}:{password}')}@{host}:{port_text}{plugin}#{encode_uri_component(tag)}"
-        )
-    if not links:
-        return None, "SSD 订阅中未找到可转换的服务器条目"
-    return "\n".join(links), None
+        node: Json = {
+            "name": tag,
+            "type": "ss",
+            "server": host,
+            "port": port,
+            "cipher": method,
+            "password": password,
+            "udp": True,
+        }
+        if plugin_name:
+            opts: Json = {}
+            for part in plugin_opts.split(";"):
+                key, sep, value = part.partition("=")
+                if key:
+                    opts[key] = value if sep else True
+            node["plugin"], options = normalize_ss_plugin(plugin_name, opts)
+            if options:
+                node["plugin-opts"] = options
+        size += len(json.dumps(node, ensure_ascii=False).encode())
+        if size > MAX_OUTPUT_BYTES:
+            return [], ["SSD 展开后超出限制"]
+        nodes.append(node)
+    return nodes, ([] if len(nodes) == len(entries) and nodes else ["SSD 包含无效服务器条目"])
 
 
 def _looks_like_netch(content: str) -> bool:
@@ -95,8 +123,9 @@ def _looks_like_netch(content: str) -> bool:
 def _netch_to_links(content: str) -> tuple[str | None, str | None]:
     try:
         parsed = json.loads(content.strip())
-    except ValueError as error:
-        return None, str(error) or "Netch 配置解析失败"
+        validate_tree(parsed)
+    except (ValueError, RecursionError):
+        return None, "Netch 配置解析失败"
     servers = parsed.get("Server") if is_record(parsed) else None
     if not isinstance(servers, list):
         return None, "Netch 配置缺少 Server 列表"
@@ -106,7 +135,8 @@ def _netch_to_links(content: str) -> tuple[str | None, str | None]:
         if isinstance(entry, str):
             try:
                 decoded = json.loads(entry)
-            except ValueError:
+                validate_tree(decoded)
+            except (ValueError, RecursionError):
                 decoded = None
             obj = decoded if isinstance(decoded, (dict, list)) else None
         elif isinstance(entry, (dict, list)):
@@ -143,7 +173,7 @@ def _extract_proxy_sections(content: str) -> tuple[str | None, str | None]:
     return (output, None) if output else (None, "未找到可提取的代理配置段")
 
 
-def preprocess(content: str) -> tuple[str, list[str]]:
+def preprocess(content: str) -> tuple[str | list[Json], list[str]]:
 
     current = content.strip()
     for _ in range(3):
@@ -154,8 +184,7 @@ def preprocess(content: str) -> tuple[str, list[str]]:
         if (decoded := _try_decode_base64(current)) is not None:
             name, result, error = "base64", decoded.strip(), None
         elif re.match(r"^ssd://", current.strip(), re.IGNORECASE):
-            name = "ssd"
-            result, error = _ssd_to_links(current)
+            return _ssd_nodes(current)
         elif _looks_like_netch(current):
             name = "netch-json"
             result, error = _netch_to_links(current)
@@ -165,8 +194,7 @@ def preprocess(content: str) -> tuple[str, list[str]]:
         else:
             break
         if not result:
-            message = f"SSD 订阅预处理失败: {error or '未知错误'}" if name == "ssd" else error or f"{name} 预处理失败"
-            return "", [message]
+            return "", [error or f"{name} 预处理失败"]
         result = result.strip()
         if not result or result == current:
             break

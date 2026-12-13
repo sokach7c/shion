@@ -79,7 +79,7 @@ def prepare_source_nodes(nodes: list[Json], tag: Any = None, template: Any = Non
 
 def detach_source_nodes(state_nodes: list[Json], source_id: str) -> list[Json]:
     removed = {source_id}
-    return [node for node in (without_source_ids(normalize_origin(raw), removed) for raw in state_nodes) if node]
+    return [node for node in (without_source_ids(raw, removed) for raw in state_nodes) if node]
 
 
 def merge_source_nodes(
@@ -229,6 +229,9 @@ def merge_source_nodes(
     had_existing = False
 
     for raw in state_nodes:
+        if not get_node_source_ids(raw):
+            planned.append((raw, raw.get("name"), True))
+            continue
         has_explicit = bool(explicit_origin(raw))
         node = normalize_origin(raw)
         ids = get_node_source_ids(node)
@@ -244,6 +247,10 @@ def merge_source_nodes(
                 if base:
                     planned.append((base, base.get("name"), True))
                 continue
+            if base and key_of(node) != key_of(fresh):
+                planned.append((base, base.get("name"), True))
+                consumed.discard(key_of(fresh))
+                continue
             keep_name = is_user_renamed(node.get("name", ""), previous_origin) if previous_origin else False
             extra = get_node_source_ids(base) if base else [sid for sid in ids if sid != source_id]
             merged = merge_with_fresh(
@@ -252,21 +259,9 @@ def merge_source_nodes(
             planned.append((merged, node.get("name"), keep_name))
             continue
 
-        if not ids and fresh_by_origin:
-            origin = resolve_origin(node, allow_fallback)
-            if origin and origin in fresh_by_origin:
-                had_existing = True
-                fresh = take_fresh(origin)
-                if not fresh:
-                    continue
-                keep_name = is_user_renamed(node.get("name", ""), origin)
-                merged = merge_with_fresh(node, fresh, origin, node["name"] if keep_name else fresh["name"], [])
-                planned.append((merged, node.get("name"), keep_name))
-                continue
-
         planned.append((node, node.get("name"), True))
 
-    base_index = {key_of(node): idx for idx, (node, _, _) in enumerate(planned)}
+    base_index = {key_of(node): idx for idx, (node, _, _) in enumerate(planned) if get_node_source_ids(node)}
     new_nodes: list[Json] = []
     for node in fresh_ordered:
         key = key_of(node)
@@ -291,12 +286,28 @@ def merge_source_nodes(
     combined = [*planned[:insertion], *((node, None, False) for node in new_nodes), *planned[insertion:]]
 
     rename_map: dict[str, str] = {}
-    used: set[str] = set()
+    if smart_matching:
+        by_identity: dict[str, Json] = {}
+        distinct = []
+        for node, old_name, fixed in combined:
+            ids = get_node_source_ids(node)
+            if ids:
+                key = key_of(node)
+                if existing := by_identity.get(key):
+                    existing[SOURCE_IDS_KEY] = list(dict.fromkeys([*get_node_source_ids(existing), *ids]))
+                    if old_name and old_name != existing["name"]:
+                        rename_map[old_name] = existing["name"]
+                    continue
+                node = dict(node)
+                by_identity[key] = node
+            distinct.append((node, old_name, fixed))
+        combined = distinct
+    used = {node["name"] for node, _, _ in combined if not get_node_source_ids(node)}
     result = [node for node, _, _ in combined]
     # 先给固定名（用户改名/未变化）占位，再给自动名分配唯一名
     for fixed_pass in (True, False):
         for idx, (node, old_name, fixed) in enumerate(combined):
-            if fixed != fixed_pass:
+            if fixed != fixed_pass or not get_node_source_ids(node):
                 continue
             final = make_unique_name(node.get("name") or "", used)
             used.add(final)

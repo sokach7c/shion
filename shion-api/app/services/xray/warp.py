@@ -9,10 +9,13 @@ if TYPE_CHECKING:
     from app.services.xray.service import XrayState
 
 import asyncio
+import base64
 import copy
 import hashlib
+import ipaddress
 import json
 from functools import partial
+from urllib.parse import urlsplit
 
 from loguru import logger
 from sqlalchemy import select
@@ -21,7 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app.services.fleet.clients as _clients_service
 import app.services.xray.service as _xray_service
 from app.common.errors import Conflict, Invalid, NotFound
-from app.models import Client, WarpAccount, WarpOperation, WarpProfile, XrayPublication, XrayVersion
+from app.common.urls import valid_host
+from app.models import Client, WarpAccount, WarpOperation, WarpProfile, XrayVersion
 from app.models.base import new_id, utc_now
 from app.schemas.xray_dto import editor_dto
 from app.schemas.xray_editor import Editor
@@ -91,17 +95,18 @@ async def get_state(state: WarpState, cid):
 
 
 async def referenced(state: WarpState, session, cid):
+    from app.services.xray.references import published_versions
+
     latest = await xray_queries.latest(session, XrayVersion, cid)
-    publication = await xray_queries.latest(session, XrayPublication, cid)
-    published = await xray_queries.version(session, cid, publication.version) if publication else None
-    if publication and publication.status not in ("applied", "cached"):
-        return True
-    return any(v and any(o.get("warp") for o in v.editor.get("outbounds", [])) for v in (latest, published))
+    published, _ = await published_versions(session)
+    return any(
+        v and any(o.get("warp") for o in v.editor.get("outbounds", [])) for v in (latest, *published.get(cid, []))
+    )
 
 
 async def enqueue(state: WarpState, cid, data, actor, log):
     async with _xray_service.lock(state.xray, cid):
-        async with state.db.session(write=True, lock_key=f"client:{cid}") as session:
+        async with state.db.session(write=True, lock_key=("resources", f"client:{cid}")) as session:
             client = await session.get(Client, cid)
             if not client or not client.enabled:
                 raise Conflict("客户端不存在或已停用")
@@ -134,34 +139,88 @@ async def enqueue(state: WarpState, cid, data, actor, log):
             raise
 
 
-async def accept(state: WarpState, cid, data):
-    status = data.get("status")
-    if status not in ("registered", "unregistered"):
-        raise ValueError("unconfirmed WARP operation")
-    out = data.get("outbounds", [])
-    if status == "registered":
-        if not isinstance(data.get("device_id"), str) or not data["device_id"]:
-            raise ValueError("missing WARP device")
-        if (
-            len(out) != 2
-            or {o.get("tag") for o in out} != {"warp-v4", "warp-v6"}
-            or any(o.get("protocol") != "wireguard" for o in out)
-        ):
-            raise ValueError("invalid WARP profile")
-        import base64
-        import ipaddress
+STRATEGIES = {"warp-v4": "ForceIPv4v6", "warp-v6": "ForceIPv6v4"}
 
-        for o in out:
-            settings = o["settings"]
-            if len(base64.b64decode(settings["secretKey"], validate=True)) != 32:
-                raise ValueError("invalid WireGuard key")
-            if len(settings["reserved"]) != 3 or any(
-                type(x) is not int or not 0 <= x <= 255 for x in settings["reserved"]
-            ):
-                raise ValueError("invalid reserved")
-            for address in settings["address"]:
-                ipaddress.ip_interface(address)
-    async with state.db.session(write=True, lock_key=f"client:{cid}") as session:
+
+def validated_profiles(data):
+    status = data.get("status")
+    out = data.get("outbounds", [])
+    if status == "unregistered" and not out:
+        return []
+    if (
+        status != "registered"
+        or not isinstance(data.get("device_id"), str)
+        or not 0 < len(data["device_id"].strip()) <= 256
+    ):
+        raise ValueError()
+    if not isinstance(out, list) or len(out) != 2 or {item["tag"] for item in out} != STRATEGIES.keys():
+        raise ValueError()
+    profiles = []
+    for item in out:
+        settings = item["settings"]
+        if item["protocol"] != "wireguard" or not isinstance(settings, dict):
+            raise ValueError()
+        if (
+            not isinstance(settings["reserved"], list)
+            or len(settings["reserved"]) != 3
+            or any(type(value) is not int or not 0 <= value <= 255 for value in settings["reserved"])
+        ):
+            raise ValueError()
+        if not isinstance(settings["address"], list) or not settings["address"]:
+            raise ValueError()
+        for address in settings["address"]:
+            if not isinstance(address, str):
+                raise ValueError()
+            ipaddress.ip_interface(address)
+        if not isinstance(settings["peers"], list) or len(settings["peers"]) != 1:
+            raise ValueError()
+        peer = settings["peers"][0]
+        for key in (settings["secretKey"], peer["publicKey"]):
+            if not isinstance(key, str) or len(base64.b64decode(key, validate=True)) != 32:
+                raise ValueError()
+        if not isinstance(peer["endpoint"], str) or any(char.isspace() for char in peer["endpoint"]):
+            raise ValueError()
+        endpoint = urlsplit("//" + peer["endpoint"])
+        if (
+            not endpoint.port
+            or not valid_host(endpoint.hostname or "")
+            or endpoint.username is not None
+            or endpoint.path
+            or endpoint.query
+            or endpoint.fragment
+        ):
+            raise ValueError()
+        if (
+            type(settings.get("mtu", 1420)) is not int
+            or not 1 <= settings.get("mtu", 1420) <= 65535
+            or not isinstance(settings.get("noKernelTun", True), bool)
+        ):
+            raise ValueError()
+        profiles.append(
+            {
+                "protocol": "wireguard",
+                "tag": item["tag"],
+                "targetStrategy": STRATEGIES[item["tag"]],
+                "settings": {
+                    **{
+                        key: settings[key]
+                        for key in ("secretKey", "address", "reserved", "mtu", "noKernelTun")
+                        if key in settings
+                    },
+                    "peers": [{"publicKey": peer["publicKey"], "endpoint": peer["endpoint"]}],
+                },
+            }
+        )
+    return profiles
+
+
+async def accept(state: WarpState, cid, data):
+    try:
+        out = validated_profiles(data)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise Conflict("Agent 返回的账户资料无效，请刷新状态") from None
+    status = data["status"]
+    async with state.db.session(write=True, lock_key=("resources", f"client:{cid}")) as session:
         a = await session.scalar(select(WarpAccount).where(WarpAccount.client_id == cid))
         if not a:
             a = WarpAccount(client_id=cid)
@@ -286,13 +345,10 @@ async def reconcile(state: WarpState, cid, oid=None):
             {"kind": "warp", "payload": {"id": oid or new_id(), "action": "receipt" if oid else "status"}},
             timeout=30,
         )
-        account_status = result.get("status")
-        if account_status in {"registered", "unregistered"}:
-            try:
-                await accept(state, cid, result)
-            except ValueError:
-                raise Conflict("Agent 返回的账户资料无效，请刷新状态") from None
-        elif account_status not in {"failed", "unknown"}:
+        account_status = result.get("status") if isinstance(result, dict) else None
+        if account_status in ("registered", "unregistered"):
+            await accept(state, cid, result)
+        elif account_status not in ("failed", "unknown"):
             raise Conflict("Agent 未返回有效账户状态，请稍后刷新")
         async with state.db.session(write=True, lock_key=f"client:{cid}") as session:
             for op in await session.scalars(
@@ -378,13 +434,28 @@ async def delete_client(db: AsyncSession, cid):
         await db.execute(delete(model).where(model.client_id == cid))
 
 
-async def resolve_profiles(db: AsyncSession, cid, config):
+async def resolve_profiles(db: AsyncSession, cid, config, editor):
+    profiles = {item["tag"]: item["warp"] for item in editor.get("outbounds", []) if item.get("warp")}
+    account = None
+    if profiles:
+        account = await db.scalar(select(WarpAccount).where(WarpAccount.client_id == cid))
+        if not account or account.status != "registered" or set(profiles.values()) != {account.current_profile_id}:
+            raise Invalid("WARP 配置快照不可用，请刷新账户并重新生成草稿", code="warp_profile_unavailable")
+        if await db.scalar(
+            select(WarpOperation.id).where(
+                WarpOperation.client_id == cid,
+                WarpOperation.action == "unregister",
+                WarpOperation.status.in_(["pending", "running"]),
+            )
+        ):
+            raise Conflict("WARP 账户正在注销")
     for outbound in config.get("outbounds", []):
         if outbound.get("protocol") != "wireguard":
             continue
-        profile_id = outbound.pop("_warp_profile", None)
+        profile_id = profiles.get(outbound["tag"])
+        compiling = "_warp_profile" in outbound
+        outbound.pop("_warp_profile", None)
         profile = await db.get(WarpProfile, profile_id) if profile_id else None
-        account = await db.scalar(select(WarpAccount).where(WarpAccount.client_id == cid))
         if (
             not profile
             or profile.client_id != cid
@@ -396,4 +467,9 @@ async def resolve_profiles(db: AsyncSession, cid, config):
         source = next((entry for entry in profile.material if entry["tag"] == outbound["tag"]), None)
         if not source:
             raise Invalid("WARP 出站标识不匹配", code="warp_profile_unavailable")
-        outbound["settings"] = copy.deepcopy(source["settings"])
+        settings = copy.deepcopy(source["settings"])
+        settings.pop("domainStrategy", None)
+        strategy = STRATEGIES[outbound["tag"]]
+        if not compiling and (outbound["settings"] != settings or outbound.get("targetStrategy") != strategy):
+            raise Conflict("WARP 快照已失效，请重新保存配置")
+        outbound.update(settings=settings, targetStrategy=strategy)

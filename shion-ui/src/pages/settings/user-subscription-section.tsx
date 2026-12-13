@@ -87,7 +87,7 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
   const [minutes, setMinutes] = useState(String(settings.link_minutes));
   const [nameTemplate, setNameTemplate] = useState(settings.node_name_template);
   const linkMinutes = Number(minutes);
-  const invalid = !/^\d+$/.test(minutes) || linkMinutes < 1 || linkMinutes > 525600;
+  const invalid = !/^\d+$/.test(minutes) || linkMinutes < 0 || linkMinutes > 525600;
   const invalidName = !nameTemplate.trim() || nameTemplate.length > 4000;
   const preview = useMutation({ mutationFn: previewSubscriptionNodeNamesApi });
   const currentPreview = preview.variables === nameTemplate ? preview.data : undefined;
@@ -126,12 +126,12 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
           pending={save.isPending}
           error={
             invalid
-              ? '有效期须为 1–525600 分钟的整数。'
+              ? '有效期须为 0–525600 分钟的整数（0 表示不限制）。'
               : invalidName
                 ? '节点名称模板须为 1–4000 字符。'
                 : save.error?.message
           }
-          message="有效期用于新生成或重新启用的外链。旧版外链按原签发时间收紧至当前有效期，超时需手动启用。模板修改影响之后的导出。"
+          message="有效期用于新生成或重新启用的外链，设为 0 表示长期有效。模板修改影响之后的导出。"
           onReset={onReset}
         />
       }
@@ -149,10 +149,11 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
             aria-invalid={invalid || undefined}
             className="w-20 text-center"
           />
-          <span>分钟过期</span>
+          <span>{!invalid && linkMinutes === 0 ? '分钟（不限制，长期有效）' : '分钟过期'}</span>
         </Sentence>
         <p className="text-12 text-fg-3">
-          默认 5 分钟。过期后拒绝订阅请求，用户需在“我的订阅”中手动重新启用；原地址不变，访问和重新读取不会续期。
+          默认 30 分钟，填 0
+          表示不限制（长期有效）。设置有效期后，过期会拒绝订阅请求，用户需在“我的订阅”中手动重新启用；原地址不变，访问和重新读取不会续期。
         </p>
       </div>
       <fieldset disabled={save.isPending} className="flex min-w-0 flex-col gap-3">

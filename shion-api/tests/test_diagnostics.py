@@ -394,10 +394,6 @@ class DiagnosticIntegrationTests(MemoryCase):
         session.execute = AsyncMock(return_value=SimpleNamespace(all=lambda: []))
         session.scalar = AsyncMock(return_value=None)
         cases = [
-            (
-                {"generation": "old", "retired_generations": [str(i) for i in range(128)]},
-                "ledger_recovery_history_limit",
-            ),
             ({"generation": "old", "sequence": str(2**63)}, "ledger_recovery_limit"),
             ({"generation": "old", "client_traffic_days": {"2026-01-01": "1"}}, "agent_upgrade_required"),
         ]

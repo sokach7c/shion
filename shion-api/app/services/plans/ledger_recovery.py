@@ -5,8 +5,10 @@ encrypted in the existing authorization report until its durable ACK is checked.
 No administrator usage reset is implied by a generation change.
 """
 
+import hashlib
 import json
 import re
+from datetime import UTC, datetime
 
 from loguru import logger
 from sqlalchemy import select
@@ -15,17 +17,54 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.common.errors import Conflict
 from app.models import InboundIdentity, User, XrayPublication
 from app.models.base import new_id, utc_now
-from app.models.plans import PlanUsage
+from app.models.plans import PlanUsage, RetiredLedger
 from app.models.storage_types import utc_timestamp
 from app.services.identity.audit import add_log
 
 ZERO_TIME = "0001-01-01T00:00:00Z"
 MAX_RECORDS = 4096
-MAX_GENERATIONS = 128
 
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def baseline_digest(recovery):
+    digest = hashlib.sha256()
+
+    def append(values):
+        digest.update((encode(values) + "\n").encode())
+
+    def millis(value):
+        delta = datetime.fromisoformat(value) - datetime(1970, 1, 1, tzinfo=UTC)
+        return (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
+
+    append([recovery["id"], recovery["generation"], int(recovery["sequence"]), recovery["stopped"]])
+    for day, counts in sorted(recovery.get("client_traffic_days", {}).items(), key=lambda item: int(item[0])):
+        append([int(day), int(counts["rx"]), int(counts["tx"]), int(counts.get("legacy", 0))])
+    for row in recovery["records"]:
+        append(
+            [
+                row["user_uuid"],
+                row["inbound_id"],
+                *(int(row[field]) for field in ("uplink", "downlink", "billed_bytes", "remainder")),
+                millis(row["period_start"]),
+                millis(row["next_reset"]),
+                row["reset_sequence"],
+                row["connections"],
+                row["state"],
+            ]
+        )
+    return digest.hexdigest()
+
+
+def recovery_page(recovery, data):
+    if "digest" not in recovery:
+        return recovery
+    offset = data.get("recovery_cursor", 0) if data.get("recovery_cursor_id") == recovery["id"] else 0
+    if type(offset) is not int or not 0 <= offset < recovery["total"] or offset % MAX_RECORDS:
+        raise Conflict("恢复分片游标无效", code="ledger_recovery_ack_mismatch")
+    return {**recovery, "offset": offset, "records": recovery["records"][offset : offset + MAX_RECORDS]}
 
 
 def audit(session, cid, recovery, phase):
@@ -47,6 +86,8 @@ def matches_baseline(data, recovery):
     if "client_traffic_days" in recovery and data.get("client_traffic_days") != recovery["client_traffic_days"]:
         return False
     rows = data.get("records")
+    if "digest" in recovery:
+        return rows == [] and data.get("recovery_digest") == recovery["digest"]
     if not isinstance(rows, list) or len(rows) != len(recovery["records"]):
         return False
     indexed = {}
@@ -77,7 +118,15 @@ async def reconcile(session: AsyncSession, cid, auth, data):
     previous = dict(auth.report or {})
     generation = data["generation"]
     retired = list(previous.get("retired_generations", []))
-    if generation in retired:
+    if generation in retired or (
+        (generation != previous.get("generation") or previous.get("recovery_pending"))
+        and re.fullmatch(r"[0-9a-f]{32}", generation)
+        and await session.scalar(
+            select(RetiredLedger.generation).where(
+                RetiredLedger.client_id == cid, RetiredLedger.generation == generation
+            )
+        )
+    ):
         raise Conflict("旧账本代次已退役", code="ledger_generation_retired")
     pending = previous.get("recovery_pending")
     recovery = pending
@@ -126,17 +175,20 @@ async def reconcile(session: AsyncSession, cid, auth, data):
                 error="授权尚未应用",
                 ledger_error="",
                 client_traffic_fault=False,
+                client_traffic_sample_error=data.get("client_traffic_sample_error") is True,
                 client_traffic_supported="client_traffic_days" in data,
+                client_traffic_source="interface" if data.get("client_traffic_source") == "interface" else "xray",
                 client_traffic_days=data.get("client_traffic_days", {}),
                 client_traffic_since=previous.get("client_traffic_since") or utc_now(),
                 source_geoip=data.get("source_geoip") is True,
+                inbound_ip_filter=data.get("inbound_ip_filter") is True,
                 ip_policy_version=data.get("ip_policy_version", 0),
             )
             auth.report = previous
             audit(session, cid, recovery, "confirmed")
             return None
         if fresh:
-            return recovery
+            return recovery_page(recovery, data)
         raise Conflict("恢复账本回执不匹配", code="ledger_recovery_ack_mismatch")
     old_generation = previous.get("generation")
     # A fresh install also seeds any existing usage when no generation was yet
@@ -162,11 +214,10 @@ async def reconcile(session: AsyncSession, cid, auth, data):
         raise Conflict("账本代次变化，请人工核对", code="ledger_generation_changed")
     # A second reinstall before ACK can replace only a pristine target; retire
     # the abandoned target as well so delayed reports cannot reverse recovery.
-    for old in (old_generation, recovery["generation"] if recovery else None):
-        if old and old not in retired:
-            retired.append(old)
-    if len(retired) > MAX_GENERATIONS:
-        raise Conflict("账本恢复历史达到上限", code="ledger_recovery_history_limit")
+    old = recovery["generation"] if recovery else old_generation
+    if old:
+        retired.append(old)
+    session.add_all(RetiredLedger(client_id=cid, generation=old) for old in set(retired))
     rows = (
         await session.execute(
             select(PlanUsage, User.uuid)
@@ -174,11 +225,13 @@ async def reconcile(session: AsyncSession, cid, auth, data):
             .join(User, User.id == PlanUsage.user_id)
             .where(InboundIdentity.client_id == cid)
             .order_by(PlanUsage.user_id, PlanUsage.inbound_id)
-            .limit(MAX_RECORDS + 1)
+            .limit(100001)
         )
     ).all()
-    if len(rows) > MAX_RECORDS:
+    if len(rows) > 100000:
         raise Conflict("恢复账本超过限制", code="ledger_recovery_limit")
+    if len(rows) > MAX_RECORDS and data.get("recovery_chunks") is not True:
+        raise Conflict("请升级 Agent 以分批恢复账本", code="agent_upgrade_required")
     sequence = max([int(previous.get("sequence", "0")), 1] + [u.report_sequence for u, _ in rows]) + 1
     if sequence >= 2**63:
         raise Conflict("恢复账本超过限制", code="ledger_recovery_limit")
@@ -213,15 +266,25 @@ async def reconcile(session: AsyncSession, cid, auth, data):
     if previous.get("client_traffic_days"):
         if "client_traffic_days" not in data:
             raise Conflict("恢复客户端流量需要支持该策略的 Agent", code="agent_upgrade_required")
-        recovery["client_traffic_days"] = previous["client_traffic_days"]
-    encoded = encode(recovery)
-    if len(encoded.encode()) > 2 * 1024 * 1024:
+        interface = data.get("client_traffic_source") == "interface"
+        days = {}
+        for day, row in previous["client_traffic_days"].items():
+            if interface and "bytes" in row:
+                row = {"rx": "0", "tx": "0", **({"legacy": row["bytes"]} if int(row["bytes"]) else {})}
+            if (not interface and "rx" in row) or ("legacy" in row and data.get("recovery_chunks") is not True):
+                raise Conflict("当前 Agent 无法无损恢复客户端流量，请升级", code="agent_upgrade_required")
+            days[day] = row
+        recovery["client_traffic_days"] = days
+    if len(baseline) > MAX_RECORDS:
+        recovery.update(total=len(baseline), digest=baseline_digest(recovery))
+    page = recovery_page(recovery, data)
+    if len(encode(page).encode()) > 2 * 1024 * 1024:
         raise Conflict("恢复账本超过限制", code="ledger_recovery_limit")
     auth.report = {
         **previous,
-        "retired_generations": retired,
+        "retired_generations": [],
         "recovery_pending": recovery,
         "error": "账本初始化或恢复中，等待 Agent 持久化确认",
     }
     audit(session, cid, recovery, "prepared")
-    return recovery
+    return page

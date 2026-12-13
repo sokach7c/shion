@@ -15,7 +15,12 @@ from app.services.clash.builder.names import (
     is_disabled_custom_group_target,
     resolve_module_name,
 )
-from app.services.clash.builder.rules import EXPERIMENTAL_CN_RULE, build_rule_set_url, module_rule_key
+from app.services.clash.builder.rules import (
+    EXPERIMENTAL_CN_RULE,
+    build_rule_set_url,
+    module_rule_key,
+    validate_rule_ids_and_targets,
+)
 
 # Clash 客户端中的分组排列顺序
 PROXY_GROUP_ORDER = [
@@ -229,6 +234,7 @@ def _http_provider(behavior: str, url: str, path: str, fmt: str = "mrs") -> Json
 
 
 def generate_rule_providers(options: Json) -> Json:
+    validate_rule_ids_and_targets([], options.get("customRuleSets") or [])
     enabled = set(options.get("enabledModules") or [])
     base_url: str = options["ruleProviderBaseUrl"]
     edits: Json = options.get("builtinRuleEdits") or {}

@@ -39,8 +39,10 @@ def client_host(client):
     return client.domain or (runtime.ipv4 or (runtime.ipv6 if client.show_ipv6 else "") if runtime else "")
 
 
-async def published_endpoints(session: AsyncSession):
+async def published_endpoints(session: AsyncSession, client_ids=None):
     latest = select(func.max(XrayPublication.id)).group_by(XrayPublication.client_id)
+    if client_ids is not None:
+        latest = latest.where(XrayPublication.client_id.in_(client_ids))
     rows = await session.execute(
         select(Client, XrayPublication, XrayVersion)
         .join(XrayPublication, XrayPublication.client_id == Client.id)

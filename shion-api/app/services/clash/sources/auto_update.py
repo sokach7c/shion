@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from app.common.errors import Invalid
 from app.models.base import utc_now
 from app.models.storage_types import parse_utc
 from app.parsers.util import Json
@@ -55,6 +56,9 @@ async def scan(runtime_state: ClashState) -> Json:
             except TimeoutError:
                 counts["failed"] += 1
                 logger.warning("订阅 {} 自动刷新超时", subscription_id)
+            except (Invalid, ValueError, TypeError, OverflowError, KeyError) as error:
+                counts["failed"] += 1
+                logger.warning("订阅 {} 自动刷新输入或生成失败：{}", subscription_id, type(error).__name__)
     if any(counts.values()):
         logger.debug(
             "配置订阅自动刷新扫描完成：更新={}，失败={}，跳过={}",

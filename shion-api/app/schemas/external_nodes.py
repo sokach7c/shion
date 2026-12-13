@@ -12,6 +12,14 @@ class Proxy(BaseModel):
     server: str = Field(min_length=1, max_length=253)
     port: int = Field(ge=1, le=65535, strict=True)
 
+    @model_validator(mode="after")
+    def bounded_options(self):
+        for key, value in (self.model_extra or {}).items():
+            limit = 16384 if key in {"ws-opts", "grpc-opts", "reality-opts"} else 4096
+            if len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode()) > limit:
+                raise ValueError("节点凭据或传输选项过长")
+        return self
+
     @field_validator("name", "type", "server")
     @classmethod
     def clean(cls, value):

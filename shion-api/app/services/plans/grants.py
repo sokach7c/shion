@@ -245,7 +245,10 @@ async def renew_assignment(runtime_state: PlanResources, aid, days):
         a = await require(session, UserPlan, aid)
         current = datetime.fromisoformat(a.expires_at)
         base = max(current, datetime.now(UTC)) if days > 0 else current
-        expires = base + timedelta(days=days)
+        try:
+            expires = base + timedelta(days=days)
+        except OverflowError:
+            raise Invalid("到期时间超出可用范围") from None
         if expires <= datetime.fromisoformat(a.starts_at):
             raise Invalid("到期时间无效")
         a.expires_at = utc_timestamp(expires)

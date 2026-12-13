@@ -6,11 +6,11 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sqlalchemy import Table, event
+from sqlalchemy import Table, event, select
 from sqlalchemy.orm import Session
 from support import DomainCase, MemoryCase, required_row
 
-from app.common.errors import Invalid, NotFound
+from app.common.errors import Conflict, Invalid, NotFound
 from app.models import Client, ClientRuntime, Notification, XrayPublication, XrayVersion
 from app.schemas.persistent_settings import GeoDataSetting
 from app.schemas.xray import Save
@@ -217,10 +217,51 @@ class DirectoryTests(MemoryCase):
 
 
 class EditorTests(MemoryCase):
+    async def test_disabled_external_target_must_still_exist(self):
+        data = editor_payload()
+        data["outbounds"].append(
+            {
+                **data["outbounds"][0],
+                "tag": "old",
+                "id": "old",
+                "enabled": False,
+                "target": {"kind": "external", "resource_id": "800"},
+            }
+        )
+        with self.assertRaises(Conflict):
+            await self.save_editor(data)
+
     async def save_editor(self, payload):
         # Avoid filesystem ID reservations; all actual validation and config generation run.
         with patch.object(self.id_generator, "next", return_value="999"):
             return await xray.save(self.state, "1", 1, payload, "save", "tester")
+
+    async def test_inbound_filter_is_versioned_separately_from_native_config(self):
+        payload = editor_payload()
+        payload["inbounds"] = [inbound_payload(id="inbound")]
+        first = await self.save_editor(payload)
+        self.assertEqual(first["editor"]["inbounds"][0]["ip_filter"], {"mode": "off", "entries": []})
+        payload["inbounds"][0]["ip_filter"] = {
+            "mode": "allow",
+            "entries": ["::ffff:192.0.2.1", "2001:db8::1/64", "GeoIP:CN", "geoip:cn"],
+        }
+        second = await xray.save(self.state, "1", first["version"], payload, "filter", "tester")
+        self.assertEqual(second["version"], first["version"] + 1)
+        self.assertEqual(first["config"], second["config"])
+        with Session(self.engine) as session:
+            row = session.scalar(select(XrayVersion).where(XrayVersion.version == second["version"]))
+            assert row
+            self.assertEqual(
+                row.editor["inbounds"][0]["ipFilter"],
+                {"mode": "allow", "entries": ["192.0.2.1/32", "2001:db8::/64", "geoip:cn"]},
+            )
+
+    async def test_inbound_filter_errors(self):
+        payload = editor_payload()
+        for entries, message in [([], "白名单至少"), (["::1", "bad"], "第 2 行"), (["::1"] * 257, "最多 256")]:
+            payload["inbounds"] = [inbound_payload(ipFilter={"mode": "allow", "entries": entries})]
+            with self.assertRaisesRegex(Invalid, message):
+                await self.save_editor(payload)
 
     async def test_raw_save_validates_and_dumps_editor_once(self):
         original_dump = Editor.model_dump
@@ -239,23 +280,6 @@ class EditorTests(MemoryCase):
             self.assertEqual(xray.redact(json.loads(stored.config)), result["config"])
             self.assertEqual(hashlib.sha256(stored.config.encode()).hexdigest(), stored.digest)
             self.assertEqual(xray.wire_config(stored.config), stored.config)
-
-    async def test_stored_editor_returns_only_supported_fields_and_can_be_saved(self):
-        editor = Editor.model_validate(editor_payload()).model_dump(by_alias=True)
-        editor["forwards"] = [{"id": "old", "port": 8443}]
-        with Session(self.engine) as session:
-            required_row(session, XrayVersion, "101").editor = editor
-            session.commit()
-        for result in (await xray.get_detail(self.state, "1", 1), await xray.get_state(self.state, "1")):
-            self.assertNotIn("forwards", result["editor"])
-            self.assertEqual(
-                Editor.model_validate(result["editor"]).model_dump(),
-                Editor.model_validate(editor_payload()).model_dump(),
-            )
-        with Session(self.engine) as session:
-            self.assertEqual(required_row(session, XrayVersion, "101").editor, editor)
-        saved = await self.save_editor(result["editor"])
-        self.assertEqual(saved["config"]["inbounds"], [])
 
     async def test_api_validated_editor_is_not_revalidated_or_dumped_twice(self):
         request = Save.model_validate({"base": 1, "editor": editor_payload()})

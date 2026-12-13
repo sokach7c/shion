@@ -30,6 +30,8 @@ export type ClientConfig = {
   trafficLimitBytes: string | null;
   trafficBlockPercent: number;
   trafficResetDay: number;
+  /** one_way：网卡上下行取较大者；two_way：上下行相加。 */
+  trafficCountMode: 'one_way' | 'two_way';
   maintenance: boolean;
   sortOrder: number;
 };
@@ -119,6 +121,7 @@ export const emptyConfig = (): ClientConfig => ({
   trafficLimitBytes: null,
   trafficBlockPercent: 0,
   trafficResetDay: 1,
+  trafficCountMode: 'two_way',
   maintenance: false,
   sortOrder: 0,
 });

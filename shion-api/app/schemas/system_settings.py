@@ -7,6 +7,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.common.urls import http_url
 from app.schemas.ids import ID
+from app.schemas.setup import normalize_public_origin
+
+CDN_PRESETS: tuple[dict[str, str], ...] = (
+    {"id": "gh-proxy-org", "label": "gh-proxy.org", "prefix": "https://gh-proxy.org/"},
+    {"id": "ghfast", "label": "ghfast.top", "prefix": "https://ghfast.top/"},
+    {"id": "v4-gh-proxy-org", "label": "v4.gh-proxy.org", "prefix": "https://v4.gh-proxy.org/"},
+    {"id": "v6-gh-proxy-org", "label": "v6.gh-proxy.org", "prefix": "https://v6.gh-proxy.org/"},
+    {"id": "cdn-gh-proxy-org", "label": "cdn.gh-proxy.org", "prefix": "https://cdn.gh-proxy.org/"},
+)
+DEFAULT_CDN_PREFIX = CDN_PRESETS[0]["prefix"]
 
 
 class StrictModel(BaseModel):
@@ -44,25 +54,44 @@ class SecuritySettings(StrictModel):
     external_link_requests: int = Field(default=60, ge=1, le=10000, strict=True)
 
 
-class GeoSettings(StrictModel):
-    geoip_url: str = Field(
-        default="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat", max_length=4096
-    )
-    geosite_url: str = Field(
-        default="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat", max_length=4096
-    )
-    geoip_city_url: str = Field(
-        default="https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb", max_length=4096
-    )
-    geo_auto_sync: bool = Field(default=False, strict=True)
-    geo_sync_hours: int = Field(default=24, ge=1, le=8760, strict=True)
-    _urls = field_validator("geoip_url", "geosite_url", "geoip_city_url")(http_url)
+class CdnPreset(StrictModel):
+    id: str
+    label: str
+    prefix: str
+
+
+class CdnSettings(StrictModel):
+    enabled: bool = Field(default=False, strict=True)
+    base_url: str = Field(default=DEFAULT_CDN_PREFIX, max_length=2048)
+
+    @field_validator("base_url")
+    @classmethod
+    def valid_base_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        normalized = http_url(cleaned)
+        parts = urlsplit(normalized)
+        if parts.scheme != "https":
+            raise ValueError("CDN 加速地址必须为 HTTPS 链接")
+        if parts.query or parts.fragment:
+            raise ValueError("CDN 加速地址不能包含查询参数或锚点")
+        return normalized.rstrip("/") + "/"
 
     @model_validator(mode="after")
-    def source_required(self):
-        if self.geo_auto_sync and not (self.geoip_url or self.geosite_url or self.geoip_city_url):
-            raise ValueError("开启自动同步需要至少一个下载地址")
+    def require_base_url_when_enabled(self):
+        if self.enabled and not self.base_url:
+            raise ValueError("开启 CDN 加速时必须填写加速地址前缀")
         return self
+
+
+class CdnSettingsView(CdnSettings):
+    presets: list[CdnPreset]
+
+
+class GeoSettings(StrictModel):
+    geo_auto_sync: bool = Field(default=False, strict=True)
+    geo_sync_hours: int = Field(default=24, ge=1, le=8760, strict=True)
 
 
 class AgentUpdateSettings(StrictModel):
@@ -82,10 +111,7 @@ class AccessSettings(StrictModel):
     @field_validator("public_url", "subscription_url")
     @classmethod
     def valid_url(cls, value):
-        value = http_url(value, base=True)
-        if value and (urlsplit(value).path or "?" in value or "#" in value or "\\" in value):
-            raise ValueError("公共地址不能包含路径、查询参数或片段")
-        return value
+        return normalize_public_origin(value, allow_empty=True)
 
 
 class TurnstileSettings(StrictModel):
@@ -148,12 +174,11 @@ class GeoSyncCreated(StrictModel):
 
 
 class GeoLocation(StrictModel):
-    ip: str
-    # request: the request's own public address; egress: the controller's public egress address,
-    # used when the request came from the controller's own network (loopback / LAN / dev proxy).
-    source: Literal["request", "egress"] = "request"
+    # probe: derived from the configured network probe province; default: unconfigured, pinned to Shanghai.
+    source: Literal["probe", "default"] = "default"
+    province: str | None = None
+    province_name: str = ""
     country: str
     city: str
-    latitude: float | None
-    longitude: float | None
-    error: str
+    latitude: float
+    longitude: float

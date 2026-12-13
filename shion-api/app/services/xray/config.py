@@ -1,7 +1,6 @@
 """从编辑模型生成发布快照；前端 JSON 只用于预览，不作为发布输入。"""
 
 import base64
-import copy
 import hashlib
 import ipaddress
 import json
@@ -14,6 +13,11 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from app.common.errors import Invalid
 
 USER_PROTOCOLS = frozenset({"vless", "vmess", "trojan", "hysteria", "shadowsocks", "mixed", "http"})
+CONFIG_LIMIT = 2 * 1024**2
+
+
+def config_size(value):
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode())
 
 
 def target_key(ref):
@@ -21,6 +25,8 @@ def target_key(ref):
 
 
 def validate_user_inbound(item):
+    if item["protocol"] in {"http", "mixed", "shadowsocks"} and item.get("security", "none") != "none":
+        raise Invalid("此入站协议不支持 TLS/REALITY")
     if item["protocol"] in USER_PROTOCOLS and (item.get("clients") or item.get("accounts")):
         raise Invalid("入站仅接受套餐用户授权，不允许手工客户端或账号")
     if item["protocol"] == "shadowsocks" and not item["ss"]["method"].startswith("2022-") and item["ss"]["password"]:
@@ -36,18 +42,26 @@ def compact(value):
 
 
 def parse(value, kind, label):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError()
+        return result
+
     try:
-        result = json.loads(value or ("[]" if kind is list else "{}"))
+        result = json.loads(value or ("[]" if kind is list else "{}"), object_pairs_hook=unique)
         if not isinstance(result, kind):
             raise ValueError()
         json.dumps(result, allow_nan=False)
         return result
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         raise Invalid(f"{label} 格式无效") from None
 
 
 def validate_item(item, inbound):
     protocol, security = item["protocol"], item["security"]
+    if item["tls"]["allowInsecure"]:
+        raise Invalid("当前内核不支持 allowInsecure")
     if inbound:
         validate_user_inbound(item)
     if protocol in {"vless", "vmess", "trojan"}:
@@ -90,17 +104,19 @@ def validate_item(item, inbound):
             raise Invalid("REALITY 需要目标地址和 serverNames")
         try:
             key = reality["privateKey"] if inbound else reality["publicKey"]
-            decoded = base64.b64decode(key + "=" * (-len(key) % 4), altchars=b"-_", validate=True)
-            if len(decoded) != 32:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
                 raise ValueError()
-            if inbound and reality["publicKey"]:
+            decoded = base64.urlsafe_b64decode(key + "=")
+            if inbound:
                 public = (
                     X25519PrivateKey.from_private_bytes(decoded)
                     .public_key()
                     .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
                 )
-                if base64.urlsafe_b64encode(public).decode().rstrip("=") != reality["publicKey"].rstrip("="):
+                derived = base64.urlsafe_b64encode(public).decode().rstrip("=")
+                if reality["publicKey"] and derived != reality["publicKey"]:
                     raise ValueError()
+                reality["publicKey"] = derived
         except (ValueError, TypeError):
             raise Invalid("REALITY 密钥格式无效") from None
         ids = reality["shortIds"] if inbound else [reality["shortId"]]
@@ -158,7 +174,6 @@ def stream(item, inbound):
                     if inbound
                     else {
                         "fingerprint": tls["fingerprint"] if protocol != "hysteria" else "",
-                        "allowInsecure": tls["allowInsecure"] or None,
                     }
                 ),
             }
@@ -217,42 +232,18 @@ def outbound(item, strategy):
     if p in {"freedom", "blackhole"}:
         settings = {}
     elif p in {"vless", "vmess"}:
-        settings = {
-            "vnext": [
-                {
-                    **server,
-                    "users": [
-                        compact(
-                            {
-                                "id": item["secret"],
-                                **(
-                                    {"encryption": "none", "flow": item["flow"]}
-                                    if p == "vless"
-                                    else {"security": "auto"}
-                                ),
-                            }
-                        )
-                    ],
-                }
-            ]
-        }
+        settings = {**server, "id": item["secret"]}
+        settings.update(compact({"encryption": "none", "flow": item["flow"]}) if p == "vless" else {"security": "auto"})
     elif p in {"trojan", "shadowsocks"}:
-        settings = {
-            "servers": [
-                {**server, "password": item["secret"], **({"method": item["method"]} if p == "shadowsocks" else {})}
-            ]
-        }
+        settings = {**server, "password": item["secret"]}
+        if p == "shadowsocks":
+            settings["method"] = item["method"]
     elif p == "hysteria":
         settings = {"version": 2, **server}
     else:
-        settings = {
-            "servers": [
-                {
-                    **server,
-                    **({"users": [{"user": item["username"], "pass": item["secret"]}]} if item["username"] else {}),
-                }
-            ]
-        }
+        settings = server
+        if item["username"]:
+            settings.update({"user": item["username"], "pass": item["secret"]})
     return compact(
         {
             "tag": item["tag"],
@@ -264,14 +255,22 @@ def outbound(item, strategy):
                 if p == "freedom"
                 else stream(item, False)
             ),
-            "mux": item["mux"] if item["mux"]["enabled"] else None,
         }
     )
 
 
+RESERVED_PREFIXES = ("shion-auto-",)
+
+
 def listening_networks(item):
     if item["protocol"] == "hysteria" or (
-        item["protocol"] in {"vless", "vmess", "trojan"} and item["transport"]["network"] == "kcp"
+        item["protocol"] in {"vless", "vmess", "trojan"}
+        and (
+            item["transport"]["network"] == "kcp"
+            or item["transport"]["network"] == "xhttp"
+            and item["security"] == "tls"
+            and item["tls"]["alpn"] == ["h3"]
+        )
     ):
         return {"udp"}
     if item["protocol"] == "shadowsocks":
@@ -335,6 +334,15 @@ def generate(data: dict, resolved=None):
         outs.sort(key=lambda i: i["tag"] != s["defaultOutbound"])
     resolved = resolved or {"targets": {}, "users": {}, "hashes": {}}
     out_configs = []
+    remaining = CONFIG_LIMIT
+
+    def append_out(value):
+        nonlocal remaining
+        remaining -= config_size(value)
+        if remaining < 0:
+            raise Invalid("配置超过 2 MiB")
+        out_configs.append(value)
+
     route_outbounds = set()
     for item in outs:
         if item.get("target"):
@@ -345,15 +353,16 @@ def generate(data: dict, resolved=None):
                 raise Invalid("WARP 出站不能同时引用代理资源")
             if item["target"]["kind"] == "inbound":
                 route_outbounds.add(item["tag"])
-            out_configs.append(
-                {
-                    **copy.deepcopy(value["proxy"]),
-                    "tag": item["tag"],
-                    **({"sendThrough": item["sendThrough"]} if item["sendThrough"] else {}),
-                }
-            )
+            compiled = {**value["proxy"], "tag": item["tag"]}
+            if item["sendThrough"]:
+                compiled["sendThrough"] = item["sendThrough"]
         else:
-            out_configs.append(outbound(item, s["freedomStrategy"]))
+            compiled = outbound(item, s["freedomStrategy"])
+        if item["mux"]["enabled"]:
+            if compiled["protocol"] not in {"vless", "vmess"}:
+                raise Invalid("仅 VLESS/VMess 出站支持 Mux")
+            compiled["settings"] = {**compiled["settings"], "multiplex": {"concurrency": item["mux"]["concurrency"]}}
+        append_out(compiled)
     managed = {}
 
     def auto_out(ref, owner):
@@ -367,7 +376,7 @@ def generate(data: dict, resolved=None):
         if ref["kind"] == "inbound":
             route_outbounds.add(tag)
         if existing is None:
-            out_configs.append({**copy.deepcopy(config), "tag": tag})
+            append_out({**config, "tag": tag})
         entry = managed.setdefault(
             tag, {"tag": tag, "label": value["label"], "references": [], "resourceKeys": [], "reused": tag in tags}
         )
@@ -444,6 +453,9 @@ def generate(data: dict, resolved=None):
     pinned = [r for r in rules if r.get("ruleTag") in user_routes]
     rules = [r for r in rules if r.get("ruleTag") not in user_routes]
     rules[block_count:block_count] = pinned
+    rule_tags = [rule["ruleTag"] for rule in rules if rule.get("ruleTag")]
+    if len(set(rule_tags)) != len(rule_tags):
+        raise Invalid("路由 ruleTag 重复")
     dns_hosts = parse(s["dnsHosts"], dict, "DNS Hosts")
     config = {
         "log": compact(
@@ -501,12 +513,20 @@ def generate(data: dict, resolved=None):
             "enableConcurrency": ob["concurrency"],
         }
     extra = parse(s["advancedJson"], dict, "高级 JSON")
-    if set(extra) & {"inbounds", "outbounds", "routing", "api", "metrics", "_shion"}:
-        raise Invalid("高级 JSON 不能覆盖入站、出站、路由或声明管理监听/内部状态")
+    if set(extra) - {"log", "dns", "policy", "stats", "fakeDns", "observatory", "burstObservatory", "version"}:
+        raise Invalid("高级 JSON 包含未知或受管字段")
     for key, value in extra.items():
         config[key] = (
             {**config[key], **value} if isinstance(config.get(key), dict) and isinstance(value, dict) else value
         )
+    if not isinstance(config["dns"], dict) or not isinstance(config["dns"].get("servers", []), list):
+        raise Invalid("DNS 服务器必须是数组")
+    if not isinstance(config["dns"].get("hosts", {}), dict):
+        raise Invalid("DNS Hosts 必须是对象")
+    for server in config["dns"].get("servers", []):
+        address = server.get("address") if isinstance(server, dict) else server
+        if not isinstance(address, str) or not address.strip():
+            raise Invalid("DNS 服务器地址无效")
     policy = config.setdefault("policy", {})
     if not isinstance(policy, dict):
         raise Invalid("policy 必须为对象")

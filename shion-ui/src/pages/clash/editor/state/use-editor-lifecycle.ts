@@ -40,9 +40,10 @@ export function useLoadDraft(subscriptionId: string | null) {
       started.current = true;
       const d = detail.data;
       const stored = readStoredDraft(userId, d.id);
-      const recoverable = stored && stored.serverUpdatedAt === d.updatedAt;
+      const recoverable = stored && stored.serverVersion === d.version;
       load(recoverable ? stored.draft : { config: d.config, nodes: d.nodes }, {
         id: d.id,
+        version: d.version,
         name: d.name,
         token: d.token,
         subscriptionUrl: d.subscriptionUrl,
@@ -57,7 +58,9 @@ export function useLoadDraft(subscriptionId: string | null) {
           action: {
             label: '恢复本地草稿',
             onClick: () => {
-              if (useEditorStore.getState().subscription?.id !== d.id) return;
+              const current = useEditorStore.getState().subscription;
+              if (current?.id !== d.id || !stored.serverVersion) return;
+              useEditorStore.setState({ subscription: { ...current, version: stored.serverVersion } });
               useEditorStore.getState().update(() => stored.draft);
             },
           },
@@ -106,12 +109,11 @@ export function useLoadDraft(subscriptionId: string | null) {
   return {
     ready,
     retry,
-    serverUpdatedAt: detail.data?.updatedAt ?? null,
     error: error ?? meta.error?.message ?? detail.error?.message ?? null,
   };
 }
 
-export function useDraftPersistence(ready: boolean, serverUpdatedAt: string | null) {
+export function useDraftPersistence(ready: boolean) {
   useEffect(() => {
     const { user, sessionEpoch } = useAuthStore.getState();
     if (!ready || !user) return;
@@ -125,7 +127,10 @@ export function useDraftPersistence(ready: boolean, serverUpdatedAt: string | nu
         useAuthStore.getState().user?.id !== user.id
       )
         return;
-      if (!writeStoredDraft(user.id, subscription?.id ?? null, { config, nodes }, serverUpdatedAt) && !warned) {
+      if (
+        !writeStoredDraft(user.id, subscription?.id ?? null, { config, nodes }, subscription?.version ?? null) &&
+        !warned
+      ) {
         warned = true;
         toast.warning('浏览器无法保存草稿，请及时保存订阅');
       }
@@ -144,7 +149,7 @@ export function useDraftPersistence(ready: boolean, serverUpdatedAt: string | nu
       window.removeEventListener('beforeunload', persist);
       persist();
     };
-  }, [ready, serverUpdatedAt]);
+  }, [ready]);
 }
 
 /** 撤销 / 重做快捷键；输入框内保留浏览器原生行为 */

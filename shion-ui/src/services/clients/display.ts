@@ -260,7 +260,7 @@ export function presentClient(client: ClientAsset, points: LatestMetric[] = [], 
   const memoryAvailable = memoryUsed !== null && memoryTotal !== null && memoryTotal > 0,
     diskAvailable = diskUsed !== null && diskTotal !== null && diskTotal > 0,
     networkAvailable = netIn !== null && netOut !== null;
-  const trafficUsedGb = gib(traffic?.xray_used_bytes ?? null);
+  const trafficUsedGb = gib(traffic?.cycle_used_bytes ?? null);
   return {
     ...client,
     cores: client.cores,
@@ -288,7 +288,7 @@ export function presentClient(client: ClientAsset, points: LatestMetric[] = [], 
     netIn,
     netOut,
     trafficUsedGb,
-    trafficIncomplete: traffic?.xray_incomplete ?? true,
+    trafficIncomplete: traffic?.cycle_incomplete ?? true,
     displayTrafficGb:
       traffic?.display.length && traffic.display.every((p) => p.status === 'ok' && p.value !== null)
         ? traffic.display.reduce((sum, p) => sum + Number(p.value), 0) / 1024 ** 3

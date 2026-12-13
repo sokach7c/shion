@@ -204,7 +204,7 @@ export function OutboundEditor({
 
       <OutboundConnectionFields draft={draft} onChange={set} fieldError={fieldError} />
 
-      {hasTransport(protocol) && (
+      {(protocol === 'vless' || protocol === 'vmess' || draft.mux.enabled) && (
         <SettingsCard
           title="多路复用"
           icon={Shuffle}
