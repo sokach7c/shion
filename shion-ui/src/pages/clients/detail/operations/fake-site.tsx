@@ -117,8 +117,18 @@ function runtimeOf(
       label: '运行中',
       tone: 'teal',
     };
+  if (!row.live.digest)
+    return {
+      label: '未部署',
+      tone: 'muted',
+    };
+  if (row.live.enabled)
+    return {
+      label: '未运行',
+      tone: 'unknown',
+    };
   return {
-    label: row.live.digest ? '已停止' : '未部署',
+    label: '已停止',
     tone: 'muted',
   };
 }
@@ -261,6 +271,13 @@ function SiteOverview({
       });
   const switching = row.pending_site_id && row.pending_site_id !== row.site_id;
   const reconcilable = !row.syncing && row.operation_id && ['pending', 'unknown', 'failed'].includes(row.status);
+  const missingOnAgent = !stale && row.status === 'confirmed' && row.live.status === 'confirmed' && !row.live.digest;
+  const listenerDown =
+    !stale &&
+    row.live.status === 'confirmed' &&
+    Boolean(row.live.digest) &&
+    Boolean(row.live.enabled) &&
+    !row.live.running;
   const { applied_access: applied, desired_access: desired, certificate_installation: installation } = row;
   // 启动需要客户端已确认部署了网站文件；不可用时说明原因。
   const startHint = blocked
@@ -355,6 +372,16 @@ function SiteOverview({
           </InfoRow>
         )}
       </dl>
+      {missingOnAgent && (
+        <div className="border-b border-line-subtle bg-inset/30 px-3.5 py-2 text-12 text-amber">
+          客户端未检测到已部署站点文件（可能已重装或清理状态目录），可点击「编辑网站」重新发布或移除记录。
+        </div>
+      )}
+      {listenerDown && (
+        <div className="border-b border-line-subtle bg-inset/30 px-3.5 py-2 text-12 text-amber">
+          网站已启用但当前未监听，请检查端口占用、证书有效期或尝试重新启动。
+        </div>
+      )}
       <footer className="flex flex-wrap items-center gap-1.5 bg-inset/40 px-3.5 py-2">
         {row.live.running ? (
           <ConfirmPopover
@@ -429,11 +456,18 @@ export function FakeSiteBadge({ server }: { server: Client }) {
     ...fakeSitesOptions,
     enabled: open,
   });
-  // 弹窗打开时跟随下发进度，关闭时只低频刷新按钮状态。
+  // 操作进行中高频跟随进度，弹窗打开时适度刷新，关闭时低频刷新按钮状态。
   const state = useQuery({
     queryKey: queryKeys.clients.fakeSite(server.id),
     queryFn: ({ signal }) => getClientFakeSiteApi(server.id, signal),
-    refetchInterval: open ? 5000 : 30000,
+    refetchInterval: (query) => {
+      const current = query.state.data?.site;
+      const active = Boolean(
+        current && (current.syncing || current.status === 'pending' || current.status === 'running'),
+      );
+      if (active) return 2000;
+      return open ? 5000 : 30000;
+    },
   });
   const [instance, setInstance] = useState<ClientFakeSite>();
   const [site, setSite] = useState('');
@@ -454,14 +488,20 @@ export function FakeSiteBadge({ server }: { server: Client }) {
     ) => (data.action === 'reconcile' ? reconcileFakeSiteApi(server.id) : operateFakeSiteApi(server.id, data)),
     onSuccess: async (_, data) => {
       if (data.action === 'deploy' || data.action === 'configure') setEditing(false);
-      await cache.invalidateQueries({
-        queryKey: queryKeys.clients.fakeSite(server.id),
-      });
+      await Promise.all([
+        cache.invalidateQueries({
+          queryKey: queryKeys.clients.fakeSite(server.id),
+        }),
+        cache.invalidateQueries({
+          queryKey: queryKeys.tasks.inbox,
+        }),
+      ]);
     },
   });
   const row = state.data?.site ?? null;
   const library = sites.data ?? [];
-  const blocked = mutation.isPending || Boolean(row && ['pending', 'running', 'unknown'].includes(row.status));
+  const blocked =
+    mutation.isPending || Boolean(row && (row.syncing || ['pending', 'running', 'unknown'].includes(row.status)));
   const full = Boolean(row);
   const find = (id: string | null) => library.find((item) => item.id === id);
   const openManager = () => {
@@ -549,7 +589,9 @@ export function FakeSiteBadge({ server }: { server: Client }) {
   const submit = (forceDeploy = false) => {
     if (mutation.isPending) return;
     if (blocked) return setFormError('该客户端有未完成的操作，请等待或核对结果后再发布。');
-    const action = instance && (instance.site_id ?? '') === site && !forceDeploy ? 'configure' : 'deploy';
+    const missingOnAgent = Boolean(instance && instance.live.status === 'confirmed' && !instance.live.digest);
+    const action =
+      instance && (instance.site_id ?? '') === site && !forceDeploy && !missingOnAgent ? 'configure' : 'deploy';
     if (action === 'deploy' && !chosen) return setFormError('请选择当前仓库中的网站。');
     if (!valid) return setFormError('请填写有效的监听 IP 与 1–65535 的端口。');
     setFormError(null);
@@ -674,7 +716,7 @@ export function FakeSiteBadge({ server }: { server: Client }) {
             <>
               {blocked && (
                 <Notice tone="info">
-                  {row?.syncing
+                  {row?.syncing || mutation.isPending
                     ? '配置正在同步，连接恢复后会自动续接。'
                     : '操作结果未知，系统会自动核对回执，也可手动核对。'}
                 </Notice>

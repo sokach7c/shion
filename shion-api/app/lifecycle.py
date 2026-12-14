@@ -200,6 +200,7 @@ async def start_resources(state: RuntimeState) -> bool:
     async def reconcile_operations():
         state.tasks.track(asyncio.current_task())
         await certificate_service.reconcile_pending(state.certificates)
+        await fake_site_service.reconcile_pending(state.fake_sites)
 
     state.scheduler.every(reconcile_operations, 60, "operations.reconcile")
     state.scheduler.every(maintain_metrics, 15, "monitoring.maintenance")

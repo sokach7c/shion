@@ -5,9 +5,11 @@ import base64
 import io
 import json
 import sqlite3
+import time
 import zipfile
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 from sqlalchemy import select, text
 from support import SQLiteCase
 from test_xray_editor import inbound_payload
@@ -930,6 +932,238 @@ class OperationsIntegrationTests(SQLiteCase):
             row = await sites.binding(session, "1")
             assert row
             self.assertEqual(row.site_id, site["id"])
+
+    async def test_site_reconcile_settles_unapplied_operation_and_preserves_running(self):
+        site = await self.make_site()
+        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
+        payload = await self.job_payload(task)
+        operation = payload["operation"]
+        self.call.side_effect = ConnectionError("offline")
+        with self.assertRaises(ConnectionError):
+            await sites.run(self.sites, payload)
+        await self.finish_job(task)
+
+        # Agent still running the job: reconcile must report running without marking failed.
+        async with self.db.session(write=True) as session:
+            row = await sites.binding(session, "1")
+            assert row
+            row.status = "unknown"
+        self.call.side_effect = None
+        self.call.return_value = {"status": "running"}
+        running = await sites.reconcile(self.sites, "1")
+        self.assertEqual(running["status"], "running")
+        async with self.db.session() as session:
+            row = await sites.binding(session, "1")
+            assert row
+            self.assertEqual(row.status, "unknown")
+
+        # Real Agent behavior when op was never applied: receipt -> unknown, status -> confirmed (older/empty op_id).
+        self.call.side_effect = [
+            {"status": "unknown", "instance_id": operation["instance_id"], "operation_id": ""},
+            {
+                "status": "confirmed",
+                "instance_id": operation["instance_id"],
+                "operation_id": "",
+                "running": False,
+                "removed": True,
+            },
+        ]
+        settled = await sites.reconcile(self.sites, "1")
+        self.assertEqual(settled["status"], "failed")
+        self.assertEqual(settled["error_code"], "fake_site_unconfirmed")
+        async with self.db.session() as session:
+            row = await sites.binding(session, "1")
+            assert row
+            self.assertEqual(row.status, "failed")
+            self.assertEqual(row.result["error_code"], "fake_site_unconfirmed")
+            t = await session.get(Task, task)
+            assert t
+            self.assertEqual(t.status, "failed")
+
+    async def test_site_reconcile_confirms_remove_when_agent_instance_already_absent(self):
+        site = await self.make_site()
+        async with self.db.session(write=True) as session:
+            row = ClientFakeSite(
+                client_id="1", site_id=site["id"], status="confirmed", result={"applied_digest": "f" * 64}
+            )
+            session.add(row)
+            await session.flush()
+            updated, row_id = row.updated_at, row.id
+        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="remove", expected_updated_at=updated))
+        payload = await self.job_payload(task)
+        self.call.side_effect = ConnectionError("offline")
+        with self.assertRaises(ConnectionError):
+            await sites.run(self.sites, payload)
+        await self.finish_job(task)
+
+        # Agent reinstalled or cleared state: status reports removed=True without operation_id.
+        self.call.side_effect = [
+            {"status": "unknown", "instance_id": row_id},
+            {"status": "confirmed", "running": False, "removed": True, "instance_id": row_id},
+        ]
+        confirmed = await sites.reconcile(self.sites, "1")
+        self.assertEqual(confirmed["status"], "confirmed")
+        self.assertTrue(confirmed["removed"])
+        async with self.db.session() as session:
+            self.assertIsNone(await sites.binding(session, "1"))
+            t = await session.get(Task, task)
+            assert t
+            self.assertEqual(t.status, "succeeded")
+
+    async def test_site_client_state_auto_syncs_confirmed_receipt_and_survives_agent_errors(self):
+        site = await self.make_site()
+        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
+        payload = await self.job_payload(task)
+        operation = payload["operation"]
+        self.call.side_effect = ConnectionError("offline")
+        with self.assertRaises(ConnectionError):
+            await sites.run(self.sites, payload)
+        await self.finish_job(task)
+
+        # AgentResponseError and httpx.HTTPError must degrade live status to unknown, not crash GET /fake-site.
+        for err in (AgentResponseError(500), httpx.ConnectError("agent unreachable")):
+            with self.subTest(err=type(err).__name__):
+                self.call.side_effect = err
+                view = await sites.client_state(self.sites, "1")
+                assert view["site"] is not None
+                self.assertEqual(view["site"]["live"]["status"], "unknown")
+                self.assertEqual(view["site"]["status"], "failed")
+
+        confirmed_reply = {
+            "status": "confirmed",
+            "operation_id": operation["id"],
+            "instance_id": operation["instance_id"],
+            "digest": operation["digest"],
+            "address": operation["address"],
+            "port": operation["port"],
+            "enabled": True,
+            "running": True,
+            "removed": False,
+            "access": operation["access"],
+            "https_running": False,
+        }
+        self.call.side_effect = None
+        self.call.return_value = confirmed_reply
+
+        # Even while Xray lock is held, direct RPC status check still returns live state.
+        async with xray.lock(self.resources.xray, "1"):
+            during_lock = await sites.client_state(self.sites, "1")
+            assert during_lock["site"] is not None
+            self.assertEqual(during_lock["site"]["live"]["status"], "confirmed")
+            self.assertTrue(during_lock["site"]["live"]["running"])
+
+        # Once unlocked, matching operation_id in live status auto-reconciles the DB record.
+        synced = await sites.client_state(self.sites, "1")
+        assert synced["site"] is not None
+        self.assertEqual(synced["site"]["status"], "confirmed")
+        self.assertEqual(synced["site"]["site_id"], site["id"])
+        self.assertTrue(synced["site"]["live"]["running"])
+
+    async def test_site_reconcile_pending_syncs_interrupted_operations_and_avoids_repeat_loops(self):
+        site = await self.make_site()
+        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
+        operation = (await self.job_payload(task))["operation"]
+        await sites.recover(self.sites)
+        await self.finish_job(task)
+        self.resources.clients.seen["1"] = time.monotonic()
+
+        self.call.return_value = {
+            "status": "confirmed",
+            "operation_id": operation["id"],
+            "instance_id": operation["instance_id"],
+            "digest": operation["digest"],
+            "address": operation["address"],
+            "port": operation["port"],
+            "enabled": True,
+            "running": True,
+            "removed": False,
+            "access": operation["access"],
+        }
+        await sites.reconcile_pending(self.sites)
+        async with self.db.session() as session:
+            row = await sites.binding(session, "1")
+            assert row
+            self.assertEqual(row.status, "confirmed")
+            self.assertEqual(row.site_id, site["id"])
+            updated = row.updated_at
+
+        # Unapplied failed op is reconciled once and skipped on subsequent periodic ticks.
+        task2 = await sites.enqueue(
+            self.sites, "1", site_dto.Operation(action="configure", port=20669, expected_updated_at=updated)
+        )
+        op2 = (await self.job_payload(task2))["operation"]
+        await sites.recover(self.sites)
+        await self.finish_job(task2)
+        self.call.reset_mock()
+        self.call.side_effect = [
+            {"status": "unknown", "instance_id": op2["instance_id"], "operation_id": operation["id"]},
+            {
+                "status": "confirmed",
+                "instance_id": op2["instance_id"],
+                "operation_id": operation["id"],
+                "running": True,
+                "enabled": True,
+                "digest": operation["digest"],
+            },
+        ]
+        await sites.reconcile_pending(self.sites)
+        self.assertEqual(self.call.call_count, 2)
+        await sites.reconcile_pending(self.sites)
+        self.assertEqual(self.call.call_count, 2)
+
+        # Permanently failed bindings on other clients must not starve an interrupted client behind LIMIT 4.
+        async with self.db.session(write=True) as session:
+            for idx in range(2, 7):
+                cid = str(idx)
+                session.add(
+                    Client(
+                        id=cid,
+                        name=f"node-{cid}",
+                        token_hash=cid * 64,
+                        token_ciphertext="test",
+                        agent_address=f"https://agent-{cid}.example",
+                        runtime=ClientRuntime(),
+                    )
+                )
+                session.add(
+                    ClientFakeSite(
+                        id=str(idx),
+                        client_id=cid,
+                        operation_id=f"900{idx}",
+                        status="failed",
+                        result={"status": "failed", "error_code": "website_download_failed"},
+                    )
+                )
+            row = await sites.binding(session, "1")
+            assert row
+            updated = row.updated_at
+        task3 = await sites.enqueue(
+            self.sites, "1", site_dto.Operation(action="configure", port=20670, expected_updated_at=updated)
+        )
+        op3 = (await self.job_payload(task3))["operation"]
+        await sites.recover(self.sites)
+        await self.finish_job(task3)
+        self.sites.reconcile_cursor = None
+        self.call.reset_mock()
+        self.call.side_effect = None
+        self.call.return_value = {
+            "status": "confirmed",
+            "operation_id": op3["id"],
+            "instance_id": op3["instance_id"],
+            "digest": operation["digest"],
+            "address": op3["address"],
+            "port": op3["port"],
+            "enabled": True,
+            "running": True,
+            "removed": False,
+            "access": op3["access"],
+        }
+        await sites.reconcile_pending(self.sites)
+        async with self.db.session() as session:
+            row = await sites.binding(session, "1")
+            assert row
+            self.assertEqual(row.status, "confirmed")
+            self.assertEqual(row.port, 20670)
 
     async def test_sqlite_online_backup_and_restore(self):
         import tarfile
