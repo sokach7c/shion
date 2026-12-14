@@ -212,6 +212,71 @@ async def notify_publication(state: XrayState, cid):
         logger.debug("发布通知等待重试 client_id={} error_type={}", cid, type(exc).__name__)
 
 
+async def sync_route_targets(state: XrayState, cid):
+    """Best-effort sync of updated route_client grants to referenced relay targets.
+
+    Protected publications include both the newly published pending version and the
+    currently applied version, so newly added relay targets receive route_client
+    immediately while removed targets keep their existing grant until the caller
+    applies and their next periodic sync revokes it.
+    """
+    from app.services.xray import service as operations
+    from app.services.xray.resources import requested
+
+    if state.tasks.closing:
+        return
+    try:
+        async with state.db.session() as session:
+            publications = [row for row in await queries.protected_publications(session) if row.client_id == cid]
+            pairs = {(row.client_id, row.version) for row in publications}
+            versions = await queries.versions_by_pair(session, pairs)
+            target_ids = sorted(
+                {
+                    ref["clientId"]
+                    for version in versions.values()
+                    for mode, ref in requested(version.editor)
+                    if mode == "proxy" and ref.get("clientId") and ref["clientId"] != cid
+                }
+            )
+        if not target_ids:
+            return
+        reachable = []
+        for target_id in target_ids:
+            try:
+                target = await _clients_service.get(state.clients, target_id)
+            except NotFound:
+                continue
+            if (
+                target.enabled
+                and _clients_service.is_online(state.clients, target)
+                and (
+                    target_id in state.transport.peers
+                    or (target.agent_address and target.connection_mode != "websocket")
+                )
+            ):
+                reachable.append(target_id)
+        for index in range(0, len(reachable), 4):
+            batch = reachable[index : index + 4]
+            try:
+                async with asyncio.timeout(10):
+                    await asyncio.gather(
+                        *(operations.sync(state, target_id) for target_id in batch),
+                        return_exceptions=True,
+                    )
+            except TimeoutError:
+                logger.debug("中继目标授权同步超时 caller_id={} targets={}", cid, batch)
+    except Exception as exc:
+        logger.debug("中继目标授权同步跳过 caller_id={} error_type={}", cid, type(exc).__name__)
+
+
+async def notify_published(state: XrayState, cid):
+    """Sync relay targets' route credentials first, then notify the publishing client."""
+    from app.services.xray import service as operations
+
+    await sync_route_targets(state, cid)
+    await operations.notify_publication(state, cid)
+
+
 async def notify_pending(state: XrayState):
     if state.scan_lock.locked():
         return

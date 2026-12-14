@@ -55,8 +55,10 @@ from app.services.xray._synchronization import (
     notification_in_session,
     notify_pending,
     notify_publication,
+    notify_published,
     pull_publication,
     sync,
+    sync_route_targets,
 )
 from app.services.xray._versions import (
     get_detail,
@@ -101,7 +103,9 @@ __all__ = [
     "sync",
     "notification_in_session",
     "notify_publication",
+    "notify_published",
     "notify_pending",
+    "sync_route_targets",
     "pull_publication",
     "command_response",
     "exchange",

@@ -6,6 +6,7 @@ import json
 import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -354,6 +355,63 @@ class SchedulingTests(MemoryCase):
             result = await xray.get_state(self.state, "1")
         self.assertTrue(result["confirmation_overdue"])
         self.assertEqual(result["error_code"], "publication_unconfirmed")
+
+    async def test_notify_published_syncs_relay_targets_before_notifying_caller(self):
+        with Session(self.engine) as session:
+            session.add(
+                Client(
+                    id="3",
+                    name="relay-offline",
+                    token_hash="3" * 64,
+                    token_ciphertext="c",
+                    runtime=ClientRuntime(id="3"),
+                )
+            )
+            target = required_row(session, XrayVersion, "101")
+            target.editor = {
+                "outbounds": [
+                    {"enabled": True, "target": {"kind": "inbound", "clientId": "2", "resourceId": "in-b"}},
+                ],
+                "rules": [
+                    {"enabled": True, "outboundTarget": {"kind": "inbound", "clientId": "3", "resourceId": "in-c"}},
+                ],
+            }
+            session.commit()
+        self.clients.seen["2"] = time.monotonic()
+        self.transport.peers["2"] = cast(Any, object())
+        order: list[tuple[str, str]] = []
+
+        async def fake_sync(state, cid, **kwargs):
+            order.append(("sync", cid))
+
+        async def fake_notify(state, cid):
+            order.append(("notify", cid))
+
+        with (
+            patch.object(xray, "sync", side_effect=fake_sync),
+            patch.object(xray, "notify_publication", side_effect=fake_notify),
+        ):
+            await xray.notify_published(self.state, "1")
+        self.assertEqual(order, [("sync", "2"), ("notify", "1")])
+
+    async def test_managed_once_uses_outbound_command_when_websocket_mode_disconnected(self):
+        from app.services.xray import _commands as xray_commands
+
+        with Session(self.engine) as session:
+            row = required_row(session, Client, "1")
+            row.connection_mode = "websocket"
+            row.agent_address = "https://legacy-agent.example"
+            session.commit()
+        self.clients.seen["1"] = time.monotonic()
+        self.transport.call = AsyncMock(side_effect=AssertionError("must not use HTTP pull in websocket mode"))
+        with patch.object(
+            xray_commands, "_await_command", AsyncMock(return_value={"status": "confirmed"})
+        ) as await_cmd:
+            result = await xray._managed_once(
+                self.state, "1", {"kind": "fake_site", "payload": {"action": "status", "instance_id": "1"}}
+            )
+        self.assertEqual(result, {"status": "confirmed"})
+        await_cmd.assert_awaited_once()
 
 
 class PushChannelTests(MemoryCase):

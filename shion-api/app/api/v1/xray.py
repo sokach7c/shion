@@ -102,7 +102,7 @@ async def publish(xray: XrayStateDep, client_id: ID, data: Publish, request: Req
     return JSONResponse(
         ok(dto.PublicationRecord.model_validate(publication)).model_dump(mode="json"),
         status_code=202,
-        background=BackgroundTask(_xray_service.notify_publication, xray, client_id),
+        background=BackgroundTask(_xray_service.notify_published, xray, client_id),
     )
 
 

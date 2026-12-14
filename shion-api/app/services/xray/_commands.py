@@ -330,7 +330,7 @@ async def send_managed(state: XrayState, cid, payload, timeout=360):
 async def _managed_once(state: XrayState, cid, payload, timeout: float = 25):
     """Caller holds the shared client lock. Commands are sent only once."""
     client = await _clients_service.get(state.clients, cid)
-    if client.agent_address or cid in state.transport.peers:
+    if cid in state.transport.peers or (client.agent_address and client.connection_mode != "websocket"):
         return await state.transport.call(
             cid, "POST", f"/api/v1/operations/{payload['kind']}", payload["payload"], timeout=timeout
         )
