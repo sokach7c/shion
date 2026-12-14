@@ -238,15 +238,15 @@ function outboundSettings(outbound: XrayOutbound): Json {
 }
 
 export function buildOutbound(outbound: XrayOutbound, freedomStrategy = ''): Json {
-  const settings = outboundSettings(outbound);
-  if (outbound.mux.enabled && ['vless', 'vmess'].includes(outbound.protocol)) {
-    settings.multiplex = { concurrency: outbound.mux.concurrency };
-  }
   return compact({
     tag: outbound.tag,
     protocol: outbound.protocol,
     sendThrough: outbound.sendThrough || undefined,
-    settings,
+    settings: outboundSettings(outbound),
+    mux:
+      outbound.mux.enabled && ['vless', 'vmess'].includes(outbound.protocol)
+        ? { enabled: true, concurrency: outbound.mux.concurrency }
+        : undefined,
     targetStrategy:
       outbound.protocol === 'wireguard' ? (outbound.tag === 'warp-v4' ? 'ForceIPv4v6' : 'ForceIPv6v4') : undefined,
     streamSettings:
@@ -338,7 +338,7 @@ export function generateConfig(config: XrayConfig): GeneratedConfig {
   }
   const json: Json = compact({
     log: compact({
-      loglevel: settings.logLevel,
+      logLevel: settings.logLevel,
       access: settings.logLevel === 'none' ? 'none' : settings.accessLog ? './xray-access.log' : 'none',
       maskAddress: settings.maskAddress || undefined,
       dnsLog: settings.dnsLog || undefined,
@@ -373,7 +373,7 @@ export function generateConfig(config: XrayConfig): GeneratedConfig {
     observatory: settings.observatory.enabled
       ? {
           subjectSelector: settings.observatory.selector,
-          probeUrl: settings.observatory.probeUrl,
+          probeURL: settings.observatory.probeUrl,
           probeInterval: settings.observatory.probeInterval,
           enableConcurrency: settings.observatory.concurrency,
         }

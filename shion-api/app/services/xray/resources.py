@@ -26,6 +26,7 @@ from app.core.vault import derive_key
 from app.models import Client, ExternalInbound, XrayPublication
 from app.schemas.xray_dto import editor_dto
 from app.services.xray import queries
+from app.services.xray.addresses import validate_vless_security
 from app.services.xray.config import (
     CONFIG_LIMIT,
     USER_PROTOCOLS,
@@ -116,10 +117,20 @@ def external_proxy(node):
         if (
             not isinstance(opts.get("path", "/"), str)
             or not isinstance(opts.get("headers", {}), dict)
-            or any(not isinstance(v, str) for v in opts.get("headers", {}).values())
+            or any(not isinstance(k, str) or not isinstance(v, str) for k, v in opts.get("headers", {}).items())
         ):
             raise ValueError("invalid websocket option")
-        stream["wsSettings"] = {"path": opts.get("path", "/"), "headers": opts.get("headers", {})}
+        ws = {"path": opts.get("path", "/")}
+        headers = {}
+        for key, value in opts.get("headers", {}).items():
+            if key.lower() == "host":
+                if value:
+                    ws["host"] = value
+            else:
+                headers[key] = value
+        if headers:
+            ws["headers"] = headers
+        stream["wsSettings"] = ws
     if stream["network"] == "grpc":
         opts = node.get("grpc-opts") or {}
         if set(opts) - {"grpc-service-name"}:
@@ -154,6 +165,8 @@ def external_proxy(node):
             "shortId": opts.get("short-id", ""),
             "fingerprint": node.get("client-fingerprint", "chrome"),
         }
+    if kind == "vless":
+        validate_vless_security(node["server"], stream["security"])
     if node.get("flow") and not (
         node["flow"] in {"xtls-rprx-vision", "xtls-rprx-vision-udp443"}
         and kind == "vless"
@@ -165,8 +178,6 @@ def external_proxy(node):
         "auto",
         "aes-128-gcm",
         "chacha20-poly1305",
-        "none",
-        "zero",
     }:
         raise ValueError("unsupported VMess cipher")
     if kind in {"vless", "vmess"} and node.get("uuid"):
@@ -404,6 +415,8 @@ async def directory(state: ResourceState, cid, sources=None):
                         inbound_proxy(
                             item, endpoint["address"], route_credential(state.credential_key, client.id, item)
                         )
+                    except Invalid as exc:
+                        reason = exc.detail
                     except (ValueError, KeyError, TypeError, ServiceError):
                         reason = "目标入站缺少可用的客户端连接参数"
                     result.append({**ref, **endpoint, "proxy_available": not reason, "proxy_reason": reason})
@@ -412,6 +425,8 @@ async def directory(state: ResourceState, cid, sources=None):
             try:
                 external_proxy(_nodes_service.public(state.external, row)["config"])
                 reason = ""
+            except Invalid as exc:
+                reason = exc.detail
             except (ValueError, KeyError, TypeError):
                 reason = "协议或选项无法无损转换为 Xray 出站"
             result.append(

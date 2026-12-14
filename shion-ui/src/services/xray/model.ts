@@ -1,4 +1,5 @@
 import { sourceIPError } from '@/services/plans/model';
+import { isCloudflare, isPrivateAddress, realityTargetHost } from '@/services/xray/addresses';
 import { listenerConflict } from '@/services/xray/diff';
 import {
   generateRealityShortIds,
@@ -81,9 +82,9 @@ export const protocolLabels: Record<InboundProtocol | OutboundProtocol, string> 
 export const protocolHints: Record<InboundProtocol | OutboundProtocol, string> = {
   wireguard: '由 WARP 账户生成，私钥只通过加密通道下发。',
   vless: '轻量无加密协议，推荐配合 REALITY 或 TLS',
-  vmess: '自带加密的经典协议，兼容性好',
-  trojan: '伪装为 HTTPS，需要 TLS',
-  shadowsocks: '支持套餐多用户，推荐 2022 AES 系列加密',
+  vmess: '协议自带加密。Xray 已标记为不推荐，新配置建议优先使用 VLESS。',
+  trojan: '需要 TLS。Xray 已标记为不推荐，新配置建议优先使用 VLESS。',
+  shadowsocks: '支持套餐多用户。Xray 已标记为不推荐，新配置建议优先使用 VLESS。',
   hysteria: '基于 QUIC，弱网下表现好，需要 TLS',
   mixed: '同端口提供 SOCKS5 与 HTTP 代理',
   http: '普通 HTTP 代理',
@@ -109,6 +110,14 @@ export const networkLabels: Record<Network, string> = {
   httpupgrade: 'HTTPUpgrade',
   xhttp: 'XHTTP',
   kcp: 'mKCP',
+};
+
+const deprecatedTransportHint = 'Xray 已标记为不推荐，新配置建议优先使用 XHTTP。';
+export const networkHints: Partial<Record<Network, string>> = {
+  ws: deprecatedTransportHint,
+  grpc: deprecatedTransportHint,
+  httpupgrade: deprecatedTransportHint,
+  kcp: 'mKCP 基于 UDP，抗丢包但流量开销更大。',
 };
 
 export const securityLabels: Record<Security, string> = { none: '无', tls: 'TLS', reality: 'REALITY' };
@@ -422,8 +431,12 @@ export function validateInbound(inbound: XrayInbound, others: XrayInbound[]): Fi
   }
   if (inbound.security === 'reality') {
     const reality = inbound.reality;
-    if (!/^[^\s:]+:\d+$/.test(reality.target))
-      return { field: 'security', message: 'REALITY 目标需为 host:port，例如 www.microsoft.com:443。' };
+    const host = realityTargetHost(reality.target);
+    if (!host)
+      return { field: 'security', message: 'REALITY 目标需为 host:port 或 [IPv6]:port，例如 www.nvidia.com:443。' };
+    if (isCloudflare(host)) return { field: 'security', message: 'REALITY 目标禁止使用 Cloudflare 地址。' };
+    if (reality.serverNames.some(isCloudflare))
+      return { field: 'security', message: 'REALITY serverNames 禁止使用 Cloudflare 地址。' };
     if (!reality.serverNames.length) return { field: 'security', message: 'REALITY 至少需要一个 serverName。' };
     if (!reality.privateKey) return { field: 'security', message: '请生成 REALITY 密钥对。' };
     if (!reality.shortIds.length) return { field: 'security', message: '请填写 short ID 或启用允许空 short ID。' };
@@ -447,6 +460,8 @@ export function validateOutbound(outbound: XrayOutbound, others: XrayOutbound[])
     return outbound.warp ? null : { field: 'protocol', message: '请通过 WARP 管理生成出站。' };
   if (outbound.protocol === 'freedom' || outbound.protocol === 'blackhole') return null;
   if (!outbound.address.trim()) return { field: 'address', message: '请填写服务器地址。' };
+  if (outbound.protocol === 'vless' && outbound.security === 'none' && !isPrivateAddress(outbound.address))
+    return { field: 'security', message: '公网 VLESS 出站需要启用 TLS 或 REALITY。' };
   if (outbound.port === null || !Number.isInteger(outbound.port) || outbound.port < 1 || outbound.port > 65_535)
     return { field: 'port', message: '端口必须是 1–65535 的整数。' };
   if ((outbound.protocol === 'vless' || outbound.protocol === 'vmess') && !uuidPattern.test(outbound.secret)) {

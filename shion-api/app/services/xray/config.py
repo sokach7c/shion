@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from app.common.errors import Invalid
+from app.services.xray.addresses import is_cloudflare, validate_vless_security
 
 USER_PROTOCOLS = frozenset({"vless", "vmess", "trojan", "hysteria", "shadowsocks", "mixed", "http"})
 CONFIG_LIMIT = 2 * 1024**2
@@ -64,6 +65,11 @@ def validate_item(item, inbound):
         raise Invalid("当前内核不支持 allowInsecure")
     if inbound:
         validate_user_inbound(item)
+    else:
+        if protocol not in {"freedom", "blackhole", "wireguard"} and not item["address"].strip():
+            raise Invalid("出站地址不能为空")
+        if protocol == "vless":
+            validate_vless_security(item["address"], security)
     if protocol in {"vless", "vmess", "trojan"}:
         transport = item["transport"]
         if transport["network"] == "grpc" and not transport["serviceName"].strip():
@@ -94,14 +100,23 @@ def validate_item(item, inbound):
                 protocol == "vless" and item["transport"]["network"] == "tcp" and security != "none"
             ):
                 raise Invalid("Vision 仅支持 VLESS TCP TLS/REALITY")
-    if not inbound and protocol not in {"freedom", "blackhole", "wireguard"} and not item["address"].strip():
-        raise Invalid("出站地址不能为空")
     if security == "tls" and inbound and (not item["tls"]["certFile"] or not item["tls"]["keyFile"]):
         raise Invalid("TLS 需要证书和私钥文件路径")
     if security == "reality":
         reality = item["reality"]
-        if inbound and (not reality["target"] or not reality["serverNames"]):
-            raise Invalid("REALITY 需要目标地址和 serverNames")
+        if inbound:
+            if not reality["target"] or not reality["serverNames"]:
+                raise Invalid("REALITY 需要目标地址和 serverNames")
+            target = re.fullmatch(r"(\[[0-9a-fA-F:.]+\]|[^\s:\[\]/?#@]+):([0-9]{1,5})", reality["target"])
+            if not target or not 1 <= int(target[2]) <= 65535:
+                raise Invalid("REALITY 目标需为 host:port 或 [IPv6]:port")
+            if target[1].startswith("["):
+                try:
+                    ipaddress.IPv6Address(target[1][1:-1])
+                except ValueError:
+                    raise Invalid("REALITY 目标 IPv6 地址无效") from None
+            if is_cloudflare(target[1]) or any(map(is_cloudflare, reality["serverNames"])):
+                raise Invalid("REALITY 目标禁止使用 Cloudflare 地址")
         try:
             key = reality["privateKey"] if inbound else reality["publicKey"]
             if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
@@ -361,7 +376,7 @@ def generate(data: dict, resolved=None):
         if item["mux"]["enabled"]:
             if compiled["protocol"] not in {"vless", "vmess"}:
                 raise Invalid("仅 VLESS/VMess 出站支持 Mux")
-            compiled["settings"] = {**compiled["settings"], "multiplex": {"concurrency": item["mux"]["concurrency"]}}
+            compiled["mux"] = {"enabled": True, "concurrency": item["mux"]["concurrency"]}
         append_out(compiled)
     managed = {}
 
@@ -460,7 +475,7 @@ def generate(data: dict, resolved=None):
     config = {
         "log": compact(
             {
-                "loglevel": s["logLevel"],
+                "logLevel": s["logLevel"],
                 "access": "./xray-access.log" if s["accessLog"] and s["logLevel"] != "none" else "none",
                 "maskAddress": s["maskAddress"],
                 "dnsLog": s["dnsLog"] or None,
@@ -508,7 +523,7 @@ def generate(data: dict, resolved=None):
             raise Invalid("观测器选择器未匹配启用的出站")
         config["observatory"] = {
             "subjectSelector": ob["selector"],
-            "probeUrl": ob["probeUrl"],
+            "probeURL": ob["probeUrl"],
             "probeInterval": ob["probeInterval"],
             "enableConcurrency": ob["concurrency"],
         }

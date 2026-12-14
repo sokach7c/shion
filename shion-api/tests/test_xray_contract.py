@@ -32,6 +32,109 @@ def test_reality_derives_required_public_key():
     )
 
 
+@pytest.mark.parametrize(
+    "host",
+    [
+        "cloudflare.com",
+        "www.CloudFlare.COM.",
+        "foo.workers.dev",
+        "one.one.one.one",
+        "1.1.1.1",
+        "104.16.1.1",
+        "[2606:4700:4700::1111]",
+        "[2a06:98c7:ffff::1]",
+        "[::ffff:104.16.0.1]",
+        "[::ffff:6810:1]",
+    ],
+)
+def test_reality_rejects_cloudflare_targets_and_server_names(host):
+    item = Inbound.model_validate(inbound_payload(protocol="vless", security="reality")).model_dump(by_alias=True)
+    for target, name in [(host, "example.org"), ("example.org", host), ("example.org", host.strip("[]"))]:
+        item["reality"].update(
+            target=f"{target}:443", serverNames=["example.org", name], shortIds=[""], privateKey="A" * 43
+        )
+        with pytest.raises(Invalid, match="REALITY 目标禁止使用 Cloudflare 地址"):
+            config.validate_item(item, True)
+
+
+@pytest.mark.parametrize("host", ["notcloudflare.com", "104.28.0.1", "[2a06:98c8::1]", "[2001:db8::1]"])
+def test_reality_allows_unrelated_addresses(host):
+    item = Inbound.model_validate(inbound_payload(protocol="vless", security="reality")).model_dump(by_alias=True)
+    item["reality"].update(
+        target=f"{host}:443", serverNames=["cloudflare.com.example.org"], shortIds=[""], privateKey="A" * 43
+    )
+    config.validate_item(item, True)
+
+
+@pytest.mark.parametrize("address", ["example.org", "8.8.8.8", "192.0.2.1", "2001:4860::1", "::ffff:8.8.8.8"])
+def test_public_vless_requires_tls_or_reality(address):
+    outbound = editor()["outbounds"][0]
+    outbound.update(protocol="vless", address=address, secret="550e8400-e29b-41d4-a716-446655440000")
+    node = {"type": "vless", "server": address, "port": 443, "uuid": outbound["secret"]}
+    with pytest.raises(Invalid, match="TLS 或 REALITY"):
+        config.validate_item(outbound, False)
+    with pytest.raises(Invalid, match="TLS 或 REALITY"):
+        resources.external_proxy(node)
+    outbound["security"] = "tls"
+    config.validate_item(outbound, False)
+    assert resources.external_proxy({**node, "tls": True})["streamSettings"]["security"] == "tls"
+    outbound["security"] = "reality"
+    outbound["reality"]["publicKey"] = "A" * 43
+    config.validate_item(outbound, False)
+    proxy = resources.external_proxy({**node, "reality-opts": {"public-key": "A" * 43}})
+    assert proxy["streamSettings"]["security"] == "reality"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "localhost",
+        "router",
+        "a.local",
+        "a.LAN.",
+        "a.internal",
+        "a.home.arpa",
+        "10.0.0.1",
+        "192.168.1.1",
+        "172.31.0.1",
+        "127.0.0.1",
+        "169.254.1.2",
+        "::1",
+        "[fd00::1]",
+        "fe80::1",
+        "::ffff:10.0.0.1",
+    ],
+)
+def test_private_vless_allows_plaintext(address):
+    outbound = editor()["outbounds"][0]
+    outbound.update(protocol="vless", address=address, secret="550e8400-e29b-41d4-a716-446655440000")
+    config.validate_item(outbound, False)
+    node = {"type": "vless", "server": address, "port": 443, "uuid": outbound["secret"]}
+    assert resources.external_proxy(node)["streamSettings"]["security"] == "none"
+
+
+def test_external_vmess_websocket_host_and_cipher():
+    headers = {"hOsT": "ws.example.org"}
+    node = {
+        "type": "vmess",
+        "server": "example.org",
+        "port": 443,
+        "uuid": "550e8400-e29b-41d4-a716-446655440000",
+        "network": "ws",
+        "ws-opts": {"headers": headers},
+    }
+    ws = {"path": "/", "host": "ws.example.org"}
+    assert resources.external_proxy(node)["streamSettings"]["wsSettings"] == ws
+    assert headers == {"hOsT": "ws.example.org"}
+    headers["X-Test"] = "1"
+    assert resources.external_proxy(node)["streamSettings"]["wsSettings"] == {**ws, "headers": {"X-Test": "1"}}
+    for cipher in ("none", "zero"):
+        with pytest.raises(ValueError, match="VMess cipher"):
+            resources.external_proxy({**node, "cipher": cipher})
+    for cipher in ("auto", "aes-128-gcm", "chacha20-poly1305"):
+        assert resources.external_proxy({**node, "cipher": cipher})["settings"]["security"] == cipher
+
+
 @pytest.mark.parametrize("protocol", ["http", "mixed", "shadowsocks"])
 def test_tls_is_never_silently_dropped(protocol):
     with pytest.raises(ValidationError):
@@ -74,7 +177,18 @@ def test_invalid_dns_servers(value):
         config.generate(data)
 
 
-def test_mux_resolved_protocol_and_immutable_resources():
+def test_kernel_log_and_observatory_keys():
+    data = editor()
+    data["settings"]["observatory"].update(enabled=True, selector=["direct"], probeUrl="https://example.org")
+    _, compiled = config.generate(data)
+    assert compiled["log"]["logLevel"] == "warning"
+    assert "loglevel" not in compiled["log"]
+    assert compiled["observatory"]["probeURL"] == "https://example.org"
+    assert "probeUrl" not in compiled["observatory"]
+
+
+@pytest.mark.parametrize("protocol", ["vless", "vmess"])
+def test_mux_resolved_protocol_and_immutable_resources(protocol):
     data = editor()
     ref = {"kind": "external", "resourceId": "42"}
     item = data["outbounds"][0]
@@ -82,10 +196,12 @@ def test_mux_resolved_protocol_and_immutable_resources():
     with pytest.raises(Invalid):
         config.generate(data)
     item["target"] = ref
-    proxy = {"protocol": "vless", "settings": {"address": "example.org", "port": 443}}
+    proxy = {"protocol": protocol, "settings": {"address": "example.org", "port": 443}}
     resolved = {"hashes": {}, "targets": {"proxy:" + config.target_key(ref): {"proxy": proxy}}}
     _, compiled = config.generate(data, resolved)
-    assert compiled["outbounds"][0]["settings"]["multiplex"] == {"concurrency": 8}
+    assert compiled["outbounds"][0]["mux"] == {"enabled": True, "concurrency": 8}
+    assert "multiplex" not in compiled["outbounds"][0]["settings"]
+    assert "mux" not in proxy
     assert "multiplex" not in proxy["settings"]
     proxy["protocol"] = "http"
     with pytest.raises(Invalid):

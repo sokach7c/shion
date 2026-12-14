@@ -73,7 +73,7 @@ const sections: {
     label: '高级 JSON',
     icon: Braces,
     description:
-      '补充表单未覆盖的顶层字段（如 fakedns、reverse）；inbounds、outbounds、routing 由表单管理，写入会被忽略。',
+      '补充表单未覆盖的顶层字段（如 fakeDns、burstObservatory、version）。inbounds、outbounds、routing 由表单管理，写入后无法保存。',
     fields: ['advancedJson'],
   },
 ];

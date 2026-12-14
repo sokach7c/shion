@@ -5,8 +5,9 @@ import { SecretInput, TextInput, TokenInput } from '@/components/form/fields';
 import { Row, SettingsCard, SwitchRow } from '@/components/panels/settings';
 import { Button } from '@/components/ui/button';
 import { SegmentFilter } from '@/components/ui/segmented';
+import { isCloudflare, realityTargetHost } from '@/services/xray/addresses';
 import { generateRealityShortIds, generateX25519KeyPair } from '@/services/xray/keys';
-import { ALPNS, FINGERPRINTS, NETWORKS, networkLabels, securityLabels } from '@/services/xray/model';
+import { ALPNS, FINGERPRINTS, NETWORKS, networkHints, networkLabels, securityLabels } from '@/services/xray/model';
 import type {
   Fingerprint,
   Network,
@@ -18,14 +19,7 @@ import type {
   XhttpMode,
 } from '@/services/xray/types';
 
-const realityTargets = [
-  'www.microsoft.com:443',
-  'www.apple.com:443',
-  'www.nvidia.com:443',
-  'amd.com:443',
-  'aws.com:443',
-  'www.amazon.com:443',
-];
+const realityTargets = ['www.nvidia.com:443', 'amd.com:443', 'aws.com:443', 'www.amazon.com:443', 'www.yahoo.com:443'];
 
 const fingerprintOptions = FINGERPRINTS.map((value) => ({ value, label: value }));
 const selectClass = 'h-8 w-full';
@@ -46,7 +40,7 @@ export function TransportCard({
   const hasPath = network === 'ws' || network === 'httpupgrade' || network === 'xhttp';
   return (
     <SettingsCard title="传输" icon={NetworkIcon} description="客户端与服务端需使用相同的传输方式与路径。">
-      <Row label="传输方式" hint={network === 'kcp' ? 'mKCP 基于 UDP，抗丢包但流量开销更大。' : undefined}>
+      <Row label="传输方式" hint={networkHints[network]}>
         <SelectMenu
           value={network}
           onChange={(value) => set('network', value)}
@@ -171,6 +165,7 @@ export function ServerSecurityCard({
     onChange({ tls: { ...tls, [key]: value } });
   const setReality = <K extends keyof RealityServer>(key: K, value: RealityServer[K]) =>
     onChange({ reality: { ...reality, [key]: value } });
+  const targetHost = realityTargetHost(reality.target);
   return (
     <SettingsCard
       title="安全"
@@ -219,7 +214,10 @@ export function ServerSecurityCard({
       )}
       {security === 'reality' && (
         <>
-          <Row label="目标网站" hint="输入或选择 host:port；候选网站需在 Agent 所在网络核对 TLS 1.3、H2 与证书域名。">
+          <Row
+            label="目标网站"
+            hint="输入 host:port 或 [IPv6]:port，禁止使用 Cloudflare 地址。请在 Agent 所在网络核对 TLS 1.3、H2 与证书域名。"
+          >
             <SuggestInput
               className="font-mono"
               value={reality.target}
@@ -237,7 +235,7 @@ export function ServerSecurityCard({
               value={reality.serverNames}
               onChange={(value) => setReality('serverNames', value)}
               placeholder="输入域名后回车"
-              suggestions={reality.target ? [reality.target.split(':')[0]].filter(Boolean) : []}
+              suggestions={targetHost && !isCloudflare(targetHost) ? [targetHost] : []}
             />
           </Row>
           <Row label="密钥对" hint="私钥保存在服务端，公钥发给客户端。" stacked>
@@ -385,7 +383,7 @@ export function ClientSecurityCard({
               mono
               value={reality.serverName}
               onChange={(event) => setReality('serverName', event.target.value)}
-              placeholder="www.microsoft.com"
+              placeholder="www.nvidia.com"
               aria-label="SNI"
             />
           </Row>
