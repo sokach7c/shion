@@ -315,7 +315,8 @@ export default function AuditPage() {
   const query = useQuery({
     queryKey: queryKeys.audit(filters, page),
     queryFn: ({ signal }) => listAuditRecordsApi(filters, page, signal),
-    refetchInterval: 15_000,
+    refetchInterval: page === 1 && !range.until ? 15_000 : false,
+    refetchIntervalInBackground: false,
     placeholderData: (previous) => previous,
   });
   const rows = query.data?.items ?? [];

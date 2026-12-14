@@ -14,7 +14,7 @@ from app.models.enums import UserRole
 from app.schemas.config import AppConfig, AuthConfig, ServerConfig
 from app.schemas.persistent_settings import AccessSetting
 from app.schemas.users import UserCreate
-from app.services.fleet import master_migration, transport
+from app.services.fleet import master_migration
 from app.services.identity import users as users_service
 from app.services.system.settings import write_setting
 
@@ -65,7 +65,7 @@ class CamouflageRuntimeTests(SQLiteCase):
             server=ServerConfig(port=29880, route_prefix=prefix, data_dir=str(self.root / "data")),
         )
         resources = build_resources(config, self.db)
-        with patch.object(transport.httpx, "AsyncClient", side_effect=_offline_client):
+        with patch.object(httpx, "AsyncClient", side_effect=_offline_client):
             await start_resources(resources)
         try:
             workspace = self.root / "workspace"
@@ -354,7 +354,7 @@ class SubscriptionDomainMaskingTests(SQLiteCase):
             server=ServerConfig(port=29880, data_dir=str(self.root / "data")),
         )
         resources = build_resources(config, self.db)
-        with patch.object(transport.httpx, "AsyncClient", side_effect=_offline_client):
+        with patch.object(httpx, "AsyncClient", side_effect=_offline_client):
             await start_resources(resources)
         try:
             with patch("app.main.setup_logger"):

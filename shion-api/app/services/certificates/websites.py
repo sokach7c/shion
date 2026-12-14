@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -83,7 +84,7 @@ async def prepare(session: AsyncSession, state, row, access):
     }
 
 
-async def installation(state: CertificateState, access, *, reconcile=False):
+async def installation(state: CertificateState, access):
     """Caller owns the client's maintenance lock; never acquire it recursively."""
     eid = access["execution_id"]
     async with state.db.session(write=True, lock_key="resources") as session:
@@ -94,21 +95,14 @@ async def installation(state: CertificateState, access, *, reconcile=False):
             raise Conflict("证书回执已淘汰，请创建新部署", code="receipt_expired")
         cid = execution.client_id
         snapshot = execution.snapshot
-        execution.status = "unknown"
+        execution.status = "running"
     try:
-        message = (
-            {"kind": "certificate_receipt", "payload": {"id": eid}}
-            if reconcile
-            else {
-                "kind": "certificate",
-                "payload": {"id": eid, **snapshot},
-            }
-        )
+        message = {"kind": "certificate", "payload": {"id": eid, **snapshot}}
         result = await xray_service.send_managed(state.xray, cid, message, timeout=120)
-    except Exception:
-        await apply_result(state, eid, {"status": "unknown", "error_code": "deployment_unconfirmed"})
+        await apply_result(state, eid, result)
+    except (Exception, asyncio.CancelledError):
+        await apply_result(state, eid, {"status": "failed", "error_code": "deployment_unconfirmed"})
         raise
-    await apply_result(state, eid, result)
     return result
 
 

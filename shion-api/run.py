@@ -10,7 +10,7 @@ from pathlib import Path
 from loguru import logger
 
 import app.services.identity.auth as _auth_service
-from app.core.config import ConfigError, default_config_path, load_config
+from app.core.config import ConfigError, default_env_file, load_config
 from app.core.database import Database
 from app.core.logging import setup_logger
 from app.core.vault import configure, resolve_secret_key
@@ -47,16 +47,15 @@ async def wait_for_exit(listener, stop: asyncio.Event):
 def main():
     parser = argparse.ArgumentParser(description="Shion API")
     parser.add_argument(
-        "--config",
-        help="优先使用 SHION_CONFIG，否则依次查找当前目录、上级目录、后端目录的 config.yml",
+        "--env-file",
+        help="优先使用 SHION_ENV_FILE，否则依次查找当前目录、上级目录、后端目录的 .env，未找到时直接读取环境变量",
     )
     parser.add_argument("--reset-admin", action="store_true")
     args = parser.parse_args()
     try:
-        args.config = str(
-            Path(args.config).expanduser().resolve() if args.config is not None else default_config_path()
-        )
-        config = load_config(args.config)
+        env_path = Path(args.env_file).expanduser().resolve() if args.env_file is not None else default_env_file()
+        config_source = str(env_path) if env_path is not None else "环境变量"
+        config = load_config(env_path)
     except ConfigError as error:
         parser.error(str(error))
     if args.reset_admin:
@@ -82,7 +81,7 @@ def main():
     async def serve():
 
         app = create_app(config)
-        logger.info("使用配置文件：{}", args.config)
+        logger.info("配置来源：{}", config_source)
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGTERM, signal.SIGINT):
@@ -107,7 +106,7 @@ def main():
     try:
         asyncio.run(serve())
     except ConfigError as error:
-        parser.error(f"配置文件 {args.config}：{error}")
+        parser.error(f"配置来源 {config_source}：{error}")
 
 
 if __name__ == "__main__":

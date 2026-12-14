@@ -12,13 +12,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from cryptography.fernet import InvalidToken
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from loguru import logger
 from sqlalchemy import delete as sql_delete
 from sqlalchemy import select
 
 from app.common.errors import Conflict, Forbidden, Invalid
-from app.core import ids
 from app.core.blocking import run_blocking
 from app.core.vault import VAULT_KEY_FILENAME, configure, derive_key, persist_secret_key
 from app.models import AuthSession, User
@@ -71,7 +69,6 @@ def _apply_runtime_secret(resources: RuntimeState, secret: str) -> None:
     configure(secret)
     resources.auth.config.secret_key = secret
     resources.backups.config.auth.secret_key = secret
-    resources.transport.identity = Ed25519PrivateKey.from_private_bytes(derive_key("server-identity:"))
     resources.plans.credential_key = derive_key("plan-credentials:")
     resources.xray.resources.credential_key = derive_key("route-credential")
     resources.fake_sites.secret = derive_key("fake-site-download")
@@ -162,18 +159,6 @@ def _copy_file_atomic(source: Path, destination: Path) -> None:
     os.replace(tmp, destination)
 
 
-def _collect_leases(data_root: Path) -> dict[int, bytes]:
-    leases: dict[int, bytes] = {}
-    if not data_root.is_dir():
-        return leases
-    for path in data_root.glob("*.json"):
-        if path.is_file() and not path.is_symlink() and path.stem.isdigit() and int(path.stem) <= 1023:
-            if path.stat().st_size > 65536:
-                raise ValueError("ID 状态文件过大")
-            leases[int(path.stem)] = path.read_bytes()
-    return leases
-
-
 async def restore_from_backup(
     resources: RuntimeState,
     archive_path: Path,
@@ -222,22 +207,24 @@ async def restore_from_backup(
             snapshot_file = extracted / snapshot_name
             try:
                 await run_blocking(_verify_sqlite_snapshot, snapshot_file)
-                restored_leases = await run_blocking(_collect_leases, extracted / "data")
             except ValueError as error:
                 raise Invalid(str(error), code="invalid_backup") from None
 
-            async with resources.database.exclusive():
-                return await _activate(
-                    resources,
-                    extracted,
-                    rollback_dir,
-                    snapshot_file,
-                    backup_config["auth"]["secret_key"],
-                    restored_leases,
-                    public_url_override,
-                    source_ip,
-                    manifest,
-                )
+            try:
+                await notifications.close(resources.notifications)
+                async with resources.database.exclusive():
+                    return await _activate(
+                        resources,
+                        extracted,
+                        rollback_dir,
+                        snapshot_file,
+                        backup_config["auth"]["secret_key"],
+                        public_url_override,
+                        source_ip,
+                        manifest,
+                    )
+            finally:
+                resources.notifications.closing = False
 
 
 async def _activate(
@@ -246,7 +233,6 @@ async def _activate(
     rollback_dir: Path,
     snapshot_file: Path,
     restored_secret: str,
-    restored_leases: dict[int, bytes],
     public_url_override: str,
     source_ip: str | None,
     manifest: dict[str, Any],
@@ -254,7 +240,6 @@ async def _activate(
     data_dir = resources.database.data_dir
     backup_engine = manifest["engine"]
     old_secret = resources.auth.config.secret_key
-    old_leases = await run_blocking(_collect_leases, data_dir)
     vault_key_path = data_dir / VAULT_KEY_FILENAME
     old_vault_key = (
         vault_key_path.read_bytes() if vault_key_path.is_file() and not vault_key_path.is_symlink() else None
@@ -262,7 +247,6 @@ async def _activate(
 
     was_scheduler_running = resources.scheduler.running
     was_transport_running = resources.transport.worker is not None
-    was_ids_running = ids.is_running()
 
     old_sqlite_backup = rollback_dir / "old.db"
     had_sqlite = False
@@ -285,10 +269,9 @@ async def _activate(
             moved, installed = _replace_directory(target, extracted / "data" / name, previous)
             directories.append((target, previous, moved, installed))
 
-        # 3. Persist & activate restored vault root secret and Snowflake leases
+        # 3. Persist & activate restored vault root secret
         persist_secret_key(data_dir, restored_secret, resources.backups.configured_secret_key)
         _apply_runtime_secret(resources, restored_secret)
-        await run_blocking(ids.restore_leases, data_dir, resources.backups.config.ids.worker_id, restored_leases)
 
         # 4. Run migrations & verify restored DB integrity, admin, and vault decryption
         await resources.database.initialize()
@@ -406,17 +389,6 @@ async def _activate(
             vault_key_path.write_bytes(old_vault_key)
             vault_key_path.chmod(0o600)
         _apply_runtime_secret(resources, old_secret)
-        try:
-            await run_blocking(
-                ids.restore_leases,
-                data_dir,
-                resources.backups.config.ids.worker_id,
-                old_leases,
-                restart=was_ids_running,
-                replace_all=True,
-            )
-        except Exception:  # noqa: BLE001 - best-effort rollback
-            logger.opt(exception=True).warning("恢复回滚时重置雪花 ID 状态失败")
         try:
             await resources.database.initialize()
             await turnstile.initialize(resources.database)

@@ -13,7 +13,7 @@ from support import SQLiteCase
 
 from app.common.errors import AgentResponseError, Invalid
 from app.core.blocking import run_blocking
-from app.models import Client, Log, Schedule, Task
+from app.models import Log, Schedule, Task
 from app.schemas.history import HistorySettings
 from app.services.fleet import installation, master_migration, transport, upgrades
 from app.services.system import backups, geodata, history, notifications, scheduler, setup
@@ -131,7 +131,7 @@ class OperationsSafetyTests(SQLiteCase):
     async def test_bark_disabled_has_business_error(self):
         state = notifications.NotificationState(self.db, self.tasks)
         with self.assertRaises(Invalid):
-            await notifications.send_test(state, None, None)
+            await notifications.send_test(state)
 
     async def test_maintenance_history_retires_only_confirmed_cancellations(self):
         old = "2020-01-01T00:00:00.000Z"
@@ -193,17 +193,6 @@ class OperationsSafetyTests(SQLiteCase):
 
     async def test_migration_retries_only_explicit_sync_failure_with_same_id(self):
         payload = {"client_id": "1", "target": "https://new.example.com", "migration_id": "a" * 32}
-        async with self.db.session(write=True) as session:
-            session.add(
-                Task(
-                    id="23",
-                    kind=master_migration.KIND,
-                    source="request",
-                    status="running",
-                    lock_key=f"{master_migration.KIND}:1",
-                    payload=payload,
-                )
-            )
         before = {"digest": "old", "stored_digest": "old", "boot_id": "b" * 32}
         for code, attempts in (("config_sync_failed", 2), ("config_write_failed", 1)):
             self.assertIn(code, transport.MIGRATION_ERRORS)
@@ -218,6 +207,52 @@ class OperationsSafetyTests(SQLiteCase):
             self.assertEqual(call.await_count, attempts + 1)
             self.assertEqual(call.await_args_list[1].args[3]["migration_id"], payload["migration_id"])
             self.assertEqual(call.await_args_list[1], call.await_args_list[-1])
+
+    async def test_migration_only_polls_after_lost_write_reply_and_checks_restarted_process(self):
+        payload = {"client_id": "1", "target": "https://new.example.com", "migration_id": "a" * 32}
+        before = {"digest": "old", "stored_digest": "old", "boot_id": "b" * 32}
+        current = {"digest": master_migration.url_digest(payload["target"]), "boot_id": "c" * 32}
+        for last in (current, {**current, "migration_id": payload["migration_id"]}):
+            reports = [
+                ConnectionError(),
+                TimeoutError(),
+                {**current, "digest": "old"},
+                {**current, "migration_id": "d" * 32},
+                {**current, "boot_id": before["boot_id"]},
+                {"digest": current["digest"]},
+                last,
+            ]
+            call = AsyncMock(side_effect=[before, ConnectionError(), *reports])
+            state: Any = SimpleNamespace(transport=SimpleNamespace(call=call), xray=Mock())
+            with (
+                patch.object(master_migration, "_target_url", return_value=payload["target"]),
+                patch.object(master_migration._xray_service, "lock", return_value=asyncio.Lock()),
+                patch.object(master_migration.asyncio, "sleep", new_callable=AsyncMock) as sleep,
+            ):
+                result = await master_migration.execute(state, payload)
+            self.assertTrue(result["confirmed"])
+            self.assertEqual(sleep.await_count, len(reports))
+            sleep.assert_awaited_with(2)
+            self.assertEqual(call.await_count, 2 + len(reports))
+            for query in call.await_args_list[2:]:
+                self.assertEqual(query.args, ("1", "GET", master_migration.PATH))
+                self.assertEqual(query.kwargs, {"migration": True, "timeout": 5})
+
+    async def test_migration_confirmation_timeout_keeps_manual_recovery(self):
+        payload = {"client_id": "1", "target": "https://new.example.com", "migration_id": "a" * 32}
+        before = {"digest": "old", "stored_digest": "old", "boot_id": "b" * 32}
+        call = AsyncMock(side_effect=[before, {"accepted": True}])
+        state: Any = SimpleNamespace(transport=SimpleNamespace(call=call), xray=Mock())
+        with (
+            patch.object(master_migration, "_target_url", return_value=payload["target"]),
+            patch.object(master_migration._xray_service, "lock", return_value=asyncio.Lock()),
+            patch.object(master_migration.asyncio, "timeout", return_value=asyncio.timeout(0)) as timeout,
+        ):
+            result = await master_migration.execute(state, payload)
+        timeout.assert_called_once_with(60)
+        self.assertFalse(result["confirmed"])
+        self.assertIn("--set-master-url", result["message"])
+        self.assertEqual(call.await_count, 2)
 
     async def test_upgrade_409_does_not_poll_for_version(self):
         with self.assertRaises(AgentResponseError) as rejected:
@@ -237,37 +272,3 @@ class OperationsSafetyTests(SQLiteCase):
             await upgrades.perform(state, {"client_id": "1", "version": "1.1.0"})
         self.assertEqual(failure.exception.code, "agent_upgrade_rejected")
         self.assertEqual(call.await_count, 2)
-
-    async def test_pull_workers_continue_while_first_node_is_blocked(self):
-        async with self.db.session(write=True) as session:
-            for number in range(1, 7):
-                session.add(
-                    Client(
-                        id=str(number),
-                        name=str(number),
-                        token_hash=str(number) * 64,
-                        token_ciphertext="token",
-                        agent_address="https://agent.example",
-                    )
-                )
-        state: Any = SimpleNamespace(
-            service=SimpleNamespace(database=self.db), peers={}, push_channels={}, refresh_at={}
-        )
-        slow, healthy = asyncio.Event(), asyncio.Event()
-        seen = []
-
-        async def refresh(server_id):
-            seen.append(server_id)
-            if len(seen) == 1:
-                await slow.wait()
-            if len(seen) == 6:
-                healthy.set()
-
-        state.refresh = refresh
-        with patch.object(transport._clients_service, "expire"):
-            worker = asyncio.create_task(transport.TransportState.poll(state))
-            try:
-                await asyncio.wait_for(healthy.wait(), 2)
-            finally:
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)

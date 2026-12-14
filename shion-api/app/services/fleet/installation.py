@@ -70,8 +70,13 @@ async def release(state: StorageState):
         raise Conflict("Agent latest.json 格式或内容无效，请使用 scripts/build.sh 发布签名安装包") from exc
 
 
-async def installation(state: ClientState, storage, server_id: str, origin: str):
+def require_https(origin: str):
+    if not origin.startswith("https://"):
+        raise Conflict("请先为主控配置 HTTPS 公共访问地址，再安装 Agent")
 
+
+async def installation(state: ClientState, storage, server_id: str, origin: str):
+    require_https(origin)
     row = await clients_service.get(state, server_id)
     config = await _system_storage.configuration(storage)
     if not _system_storage.configured(config):
@@ -84,8 +89,9 @@ async def installation(state: ClientState, storage, server_id: str, origin: str)
     return {"command": f"curl -fsSL {shlex.quote(url)} | bash -s -- {args}", "script_url": url}
 
 
-async def bootstrap(state: ClientState, storage, master_public_key, token, origin, arch):
-    row = await clients_service.authenticate(state, token)
+async def bootstrap(state: ClientState, storage, token, origin, arch):
+    await clients_service.authenticate(state, token)
+    require_https(origin)
     if arch not in {"amd64", "arm64"}:
         raise Invalid("仅支持 amd64 / arm64 架构")
     options, signed, manifest = await release(storage)
@@ -94,14 +100,7 @@ async def bootstrap(state: ClientState, storage, master_public_key, token, origi
         download_url = await _system_storage.download_url(storage, options, key)
     except StorageError as exc:
         raise Conflict(str(exc)) from exc
-    config = {
-        "master_url": origin,
-        "master_public_key": master_public_key,
-        "token": token,
-        "connection_mode": row.connection_mode,
-        "listen_port": "23889",
-        "hide_port_on_ws": True,
-    }
+    config = {"master_url": origin, "token": token}
     return {
         "release": signed,
         "config": yaml.safe_dump(config, allow_unicode=True, sort_keys=False),

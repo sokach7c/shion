@@ -3,7 +3,6 @@ import {
   Copy01Icon as Copy,
   EyeIcon as Eye,
   EyeOffIcon as EyeOff,
-  KeyRoundIcon as KeyRound,
   LockIcon as Lock,
   LockPasswordIcon as LockPassword,
   MagicWand01Icon as MagicWand,
@@ -48,7 +47,7 @@ export type UserEditing = { mode: 'create' | 'edit' | 'password'; user?: User };
 const USERNAME_PATTERN = /^[A-Za-z0-9_-]{3,64}$/;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-type Field = 'username' | 'password' | 'confirm' | 'email';
+type Field = 'username' | 'password' | 'email';
 
 const roles: { id: User['role']; icon: typeof ShieldCheck; hint: string }[] = [
   { id: 'user', icon: UserRound, hint: '可查看个人资料、通知与我的订阅' },
@@ -219,7 +218,6 @@ function UserForm({ open, editing, onClose }: { open: boolean; editing: UserEdit
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const [password, setPassword] = useState('');
-  const [confirm, setConfirm] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   // Set while the fields hold an untouched generated password, so the copy hint can show.
   const [generated, setGenerated] = useState(false);
@@ -266,7 +264,6 @@ function UserForm({ open, editing, onClose }: { open: boolean; editing: UserEdit
   if (mode === 'create' && !USERNAME_PATTERN.test(username.trim()))
     errors.username = '用户名需为 3–64 位字母、数字、下划线或短横线。';
   if (needsPassword && (password.length < 8 || password.length > 256)) errors.password = '密码长度需为 8–256 位。';
-  else if (needsPassword && confirm !== password) errors.confirm = '两次输入的密码不一致。';
   if (hasProfile && email.trim() && !EMAIL_PATTERN.test(email.trim())) errors.email = '邮箱格式不正确。';
   const firstError = Object.values(errors)[0];
   const invalid = (field: Field) => (touched && errors[field] ? true : undefined);
@@ -275,7 +272,6 @@ function UserForm({ open, editing, onClose }: { open: boolean; editing: UserEdit
   function fillGenerated() {
     const next = generatePassword();
     setPassword(next);
-    setConfirm(next);
     setShowPassword(true);
     setGenerated(true);
   }
@@ -494,56 +490,36 @@ function UserForm({ open, editing, onClose }: { open: boolean; editing: UserEdit
                 </Button>
               }
             >
-              <div className="grid gap-x-3 gap-y-4 sm:grid-cols-2">
-                <Field label="密码" htmlFor={`${formId}-password`}>
-                  <IconInput
-                    id={`${formId}-password`}
-                    icon={Lock}
-                    type={showPassword ? 'text' : 'password'}
-                    value={password}
-                    onChange={(e) => {
-                      setPassword(e.target.value);
-                      setGenerated(false);
-                    }}
-                    placeholder="至少 8 位"
-                    aria-invalid={invalid('password')}
-                    autoComplete="new-password"
-                    spellCheck={false}
-                    maxLength={256}
-                    className={cn(showPassword && 'font-mono text-12')}
-                    ref={mode === 'password' ? firstFieldRef : undefined}
-                    trailing={
-                      <IconButton
-                        size="xs"
-                        label={showPassword ? '隐藏密码' : '显示密码'}
-                        title={showPassword ? '隐藏密码' : '显示密码'}
-                        aria-pressed={showPassword}
-                        onClick={() => setShowPassword((v) => !v)}
-                      >
-                        <HugeiconsIcon aria-hidden="true" icon={showPassword ? EyeOff : Eye} strokeWidth={1.5} />
-                      </IconButton>
-                    }
-                  />
-                </Field>
-                <Field label="确认密码" htmlFor={`${formId}-confirm`}>
-                  <IconInput
-                    id={`${formId}-confirm`}
-                    icon={KeyRound}
-                    type={showPassword ? 'text' : 'password'}
-                    value={confirm}
-                    onChange={(e) => {
-                      setConfirm(e.target.value);
-                      setGenerated(false);
-                    }}
-                    placeholder="再次输入密码"
-                    aria-invalid={invalid('confirm')}
-                    autoComplete="new-password"
-                    spellCheck={false}
-                    maxLength={256}
-                    className={cn(showPassword && 'font-mono text-12')}
-                  />
-                </Field>
-              </div>
+              <Field label="密码" htmlFor={`${formId}-password`}>
+                <IconInput
+                  id={`${formId}-password`}
+                  icon={Lock}
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    setGenerated(false);
+                  }}
+                  placeholder="至少 8 位"
+                  aria-invalid={invalid('password')}
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  maxLength={256}
+                  className={cn(showPassword && 'font-mono text-12')}
+                  ref={mode === 'password' ? firstFieldRef : undefined}
+                  trailing={
+                    <IconButton
+                      size="xs"
+                      label={showPassword ? '隐藏密码' : '显示密码'}
+                      title={showPassword ? '隐藏密码' : '显示密码'}
+                      aria-pressed={showPassword}
+                      onClick={() => setShowPassword((v) => !v)}
+                    >
+                      <HugeiconsIcon aria-hidden="true" icon={showPassword ? EyeOff : Eye} strokeWidth={1.5} />
+                    </IconButton>
+                  }
+                />
+              </Field>
               <PasswordMeter value={password} />
               {generated ? (
                 <div className="flex items-center gap-2 rounded-control bg-accent-soft py-1 pr-1 pl-2.5 text-12 text-accent-text">

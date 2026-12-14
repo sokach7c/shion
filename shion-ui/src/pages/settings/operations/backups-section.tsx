@@ -40,8 +40,7 @@ import { formatBytes, formatDateTime, relativeTime } from '@/utils/format';
 import { GENERATED_PASSWORD_LENGTH, generateBackupPassphrase, validBackupPassphrase } from '@/utils/password';
 
 const queryKey = queryKeys.settings.backups;
-const restoreCommand =
-  'uv run python -m app.services.system.backups /path/to/backup.shionbak /path/to/new-data --worker-id <新节点号>';
+const restoreCommand = 'uv run python -m app.services.system.backups /path/to/backup.shionbak /path/to/new-data';
 
 function BackupRow({ row }: { row: Backup }) {
   const cache = useQueryClient();
@@ -160,7 +159,7 @@ function RestoreGuide() {
         <li>
           离线恢复 PostgreSQL 时，需另行使用 <code className="font-mono text-fg-2">pg_restore</code> 将{' '}
           <code className="font-mono text-fg-2">postgresql.dump</code> 导入空库并核对{' '}
-          <code className="font-mono text-fg-2">config.yml</code> 后再启动。
+          <code className="font-mono text-fg-2">.env</code> 后再启动。
         </li>
       </ol>
     </Disclosure>
@@ -206,7 +205,7 @@ export function BackupsSection() {
       id="backups"
       icon={Archive}
       title="系统备份"
-      description="将系统设置、业务数据（不含监控指标历史）、运行配置（含认证密钥）、伪装站点、ACME 账户与雪花 ID 状态打包为 .shionbak 加密归档，SQLite 可在线恢复，PostgreSQL 须离线恢复。"
+      description="将系统设置、业务数据（不含监控指标历史）、运行配置（含认证密钥）、伪装站点与 ACME 账户打包为 .shionbak 加密归档，SQLite 可在线恢复，PostgreSQL 须离线恢复。"
       status={
         count === undefined ? undefined : (
           <SettingsStatus tone={count ? 'ok' : 'idle'}>{count ? `${count} 份备份` : '暂无备份'}</SettingsStatus>

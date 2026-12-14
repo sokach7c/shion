@@ -1,22 +1,19 @@
-"""Agent ↔ master Xray exchange, observation, scheduling and pull/push channels."""
+"""Agent ↔ master Xray exchange, observation, scheduling and WebSocket RPC."""
 
 import asyncio
-import copy
-import json
+import base64
+import gzip
+import hashlib
 import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
-import httpx
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-from fastapi import Request
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 from support import DomainCase, MemoryCase, production_authorization, required_row
 
-from app.common.errors import Conflict
+from app.common.errors import Conflict, Invalid
 from app.models import (
     Client,
     ClientAuthorization,
@@ -28,54 +25,89 @@ from app.models import (
 from app.schemas.authorization import LeaseSettings
 from app.schemas.persistent_settings import GeoDataSetting
 from app.services.fleet import clients, config_sync, upgrades
-from app.services.fleet.channel import Channel, encoded, push_aad, push_identity, raw
-from app.services.fleet.transport import (
-    PULL_PROOF_REQUEST,
-    USER_AGENT,
-    AgentResponseError,
-    PushChannelState,
-    pack,
-    pull_proof,
-    unpack,
-)
 from app.services.system.settings import read_setting, write_setting
 from app.services.xray import policies as authorization
 from app.services.xray import service as xray
 
 
 class ExchangeTests(MemoryCase):
-    async def test_ledger_ack_follows_ingest_without_mutating_grant(self):
-        _, ingest, grant = self.exchange_mocks()
-        payload = {"state": self.status(), "usage": {"sequence": "44", "ledger_ack_supported": True}}
+    async def test_lease_only_requires_canonical_matching_revision(self):
+        _, _, compile_grant = self.exchange_mocks()
+        grant = {
+            "revision": "42",
+            "entries": [],
+            "client_traffic": {"limit_bytes": "100"},
+            "offline_tolerance_seconds": 900,
+            "offline_action": "keep_running",
+        }
+        compile_grant.return_value = grant
+        payload: dict[str, Any] = {"state": self.status(), "usage": {"records": []}}
+        for flags in (
+            {},
+            *({"known_authorization_revision": rev} for rev in (42, "042", "", "41")),
+        ):
+            result = await xray.exchange(self.state, "1", {**payload, **flags})
+            self.assertEqual(result["authorization"], grant)
+        payload["known_authorization_revision"] = "42"
         result = await xray.exchange(self.state, "1", payload)
-        self.assertEqual(result["authorization"], {"revision": "g1", "ledger_ack": "44"})
-        self.assertEqual(grant.return_value, {"revision": "g1"})
-        ingest.side_effect = Conflict("rejected")
-        self.assertIsNone((await xray.exchange(self.state, "1", payload))["authorization"])
+        self.assertEqual(
+            result["authorization"],
+            {
+                "revision": "42",
+                "lease_only": True,
+                "offline_tolerance_seconds": 900,
+                "offline_action": "keep_running",
+            },
+        )
+        self.assertNotIn("lease_only", grant)
 
-    async def test_control_observes_only_state_with_matching_receipt(self):
+    async def test_ingest_does_not_mutate_grant(self):
         _, ingest, grant = self.exchange_mocks()
+        payload = {"state": self.status(), "usage": {"records": []}}
+        result = await xray.exchange(self.state, "1", payload)
+        self.assertEqual(result["authorization"], {"revision": "g1"})
+        self.assertEqual(grant.return_value, {"revision": "g1"})
+        grant.reset_mock()
+        for error in (Invalid("rejected"), ValueError(), TypeError(), KeyError()):
+            ingest.side_effect = error
+            self.assertIsNone((await xray.exchange(self.state, "1", payload))["authorization"])
+        grant.assert_not_awaited()
+
+    async def test_ingest_conflict_forces_full_grant_until_report_recovers(self):
+        _, ingest, grant = self.exchange_mocks()
+        grant.return_value = {
+            "revision": "42",
+            "entries": [],
+            "offline_tolerance_seconds": 900,
+            "offline_action": "keep_running",
+        }
+        payload = {"state": self.status(), "usage": {"records": []}, "known_authorization_revision": "42"}
+        ingest.side_effect = Conflict("rejected", code="invalid_ledger_time")
+        result = await xray.exchange(self.state, "1", payload)
+        self.assertEqual(result["authorization"], grant.return_value)
+        self.assertEqual(result["authorization_error_code"], "invalid_ledger_time")
+        self.assertEqual(self.state.failures.entries["1", "agent_sync"]["stage"], "ingest_usage")
+        self.assertNotIn("1", self.state.sync_success)
+        ingest.side_effect = None
+        result = await xray.exchange(self.state, "1", payload)
+        renewal = result["authorization"]
+        assert isinstance(renewal, dict)
+        self.assertTrue(renewal["lease_only"])
+        self.assertNotIn(("1", "agent_sync"), self.state.failures.entries)
+        self.assertIn("1", self.state.sync_success)
+
+    async def test_control_reads_back_state_over_rpc(self):
         for action in ("start", "stop", "restart"):
             running = action != "stop"
-            task = asyncio.create_task(xray.control(self.state, {"client_id": "1", "action": action}))
-            await asyncio.sleep(0)
-            first = await xray.exchange(self.state, "1", {"state": self.status(running=not running)})
-            command = first["command"]
-            assert isinstance(command, dict)
-            await xray.exchange(self.state, "1", {"state": self.status(), "receipt": {"id": "wrong", "success": True}})
-            self.assertFalse(task.done())
-            await xray.exchange(
-                self.state,
-                "1",
-                {
-                    "state": self.status(running=running, stopped=not running),
-                    "receipt": {"id": command["id"], "success": True},
-                },
-            )
-            self.assertEqual((await task)["running"], running)
+            call = AsyncMock(side_effect=[{}, self.status(running=running, stopped=not running)])
+            with patch.object(self.transport, "call", call):
+                result = await xray.control(self.state, {"client_id": "1", "action": action})
+            self.assertEqual(result["running"], running)
             self.assertEqual(self.state.observed["1"][1]["running"], running)
-        ingest.assert_not_awaited()
-        grant.assert_not_awaited()
+            self.assertEqual(
+                [c.args for c in call.await_args_list],
+                [("1", "POST", f"/api/v1/xray/{action}"), ("1", "GET", "/api/v1/xray")],
+            )
 
     async def test_busy_exchange_does_not_observe_ingest_or_mark_success(self):
         _, ingest, grant = self.exchange_mocks()
@@ -88,38 +120,6 @@ class ExchangeTests(MemoryCase):
         grant.assert_not_awaited()
         self.assertNotIn("1", self.state.sync_success)
 
-    async def test_waiting_command_is_delivered_once_and_receipt_wakes_locked_caller(self):
-        _, ingest, grant = self.exchange_mocks()
-        queued = asyncio.Event()
-
-        async def caller():
-            async with xray.lock(self.state, "1"):
-                queued.set()
-                return await xray._await_command(
-                    self.state,
-                    "1",
-                    "operation",
-                    1,
-                    diagnostic={"payload": {"kind": "geodata", "payload": {"id": "123", "action": "receipt"}}},
-                )
-
-        task = asyncio.create_task(caller())
-        await queued.wait()
-        first = await xray.exchange(self.state, "1", {"state": self.status()})
-        command = first["command"]
-        assert isinstance(command, dict)
-        self.assertEqual(command["action"], "operation")
-        again = await xray.exchange(self.state, "1", {"state": self.status()})
-        self.assertNotIn("command", again)
-        receipt = {"id": command["id"], "success": True, "result": {"confirmed": True}}
-        response = await xray.exchange(self.state, "1", {"state": self.status(), "receipt": receipt})
-        self.assertEqual(response["acknowledged_receipt"], receipt["id"])
-        self.assertEqual(await task, {"confirmed": True})
-        ingest.assert_not_awaited()
-        grant.assert_not_awaited()
-        self.assertNotIn("1", self.state.commands)
-        self.assertNotIn("1", self.state.sync_success)
-
     async def test_concurrent_exchange_never_writes_ledger_twice(self):
         _, ingest, _ = self.exchange_mocks()
         entered, release = asyncio.Event(), asyncio.Event()
@@ -130,7 +130,7 @@ class ExchangeTests(MemoryCase):
             await release.wait()
 
         ingest.side_effect = blocked
-        first = asyncio.create_task(xray.exchange(self.state, "1", {"state": self.status()}))
+        first = asyncio.create_task(xray.exchange(self.state, "1", {"state": self.status(), "usage": {}}))
         await asyncio.wait_for(entered.wait(), 1)
         second = await asyncio.wait_for(xray.exchange(self.state, "1", {"state": self.status()}), 1)
         self.assertNotIn("authorization", second)
@@ -141,15 +141,8 @@ class ExchangeTests(MemoryCase):
         ingest.assert_awaited_once()
         self.assertIn("1", self.state.sync_success)
 
-    async def test_recovery_or_failed_response_does_not_mark_grant_delivered(self):
-        _, ingest, grant = self.exchange_mocks()
-        ingest.return_value = {"recovery_id": "r1"}
-        result = await xray.exchange(self.state, "1", {"state": self.status()})
-        self.assertEqual(result["ledger_recovery"], {"recovery_id": "r1"})
-        self.assertIsNone(result["authorization"])
-        grant.assert_not_awaited()
-        self.assertNotIn("1", self.state.sync_success)
-        ingest.return_value = None
+    async def test_failed_response_does_not_mark_grant_delivered(self):
+        self.exchange_mocks()
         with patch.object(xray, "notification_in_session", side_effect=RuntimeError("db offline")):
             with self.assertRaises(RuntimeError):
                 await xray.exchange(self.state, "1", {"state": self.status()})
@@ -274,30 +267,63 @@ class ObserveTests(MemoryCase):
 
 
 class SchedulingTests(MemoryCase):
-    async def test_only_stale_reachable_online_nodes_get_fallback(self):
-        now = time.monotonic()
-        self.state.observed = {"fresh": (now, {}), "stale": (now - 61, {}), "retry": (now - 61, {})}
-        self.state.fallback_sync_at["retry"] = now - 10
-        self.transport.peers["stale"] = object()
-        rows = [
-            {"id": cid, "online": online, "enabled": enabled, "agent_address": address}
-            for cid, online, enabled, address in (
-                ("fresh", True, True, "http://agent"),
-                ("stale", True, True, None),
-                ("retry", True, True, "http://agent"),
-                ("unreachable", True, True, None),
-                ("offline", False, True, "http://agent"),
-                ("disabled", True, False, "http://agent"),
-            )
-        ]
+    async def test_wake_relays_before_caller_and_retry_failed_wake_on_next_scan(self):
+        with Session(self.engine) as session:
+            required_row(session, XrayVersion, "101").editor = {
+                "outbounds": [{"enabled": True, "target": {"kind": "inbound", "clientId": "2", "resourceId": "in"}}]
+            }
+            session.commit()
+        self.clients.seen["1"] = self.clients.seen["2"] = time.monotonic()
+        order = []
+        caller = AsyncMock(side_effect=lambda *args: order.append(("1", *args)))
+        relay = AsyncMock(side_effect=lambda *args: order.append(("2", *args)))
+        self.transport.peers.update({"1": Mock(send=caller), "2": Mock(send=relay)})
+        self.transport.call = AsyncMock()
+        await xray.notify_published(self.state, "1")
+        self.assertEqual(order, [("2", "xray_wake", {}), ("1", "xray_wake", {})])
+        self.transport.call.assert_not_awaited()
+        caller.side_effect = ConnectionError()
+        await xray.notify_publication(self.state, "1")
+        self.transport.call.assert_not_awaited()
+        caller.side_effect = None
+        await xray.notify_publication(self.state, "1")
+        self.clients.seen["1"] = time.monotonic() - 91
+        await xray.notify_publication(self.state, "1")
+        self.assertEqual(caller.await_count, 3)
+        self.assertFalse(await self.transport.xray_wake("offline"))
+
+    async def test_force_sync_waits_for_fresh_exchange_after_wake(self):
+        self.clients.seen["1"] = time.monotonic()
+        send = AsyncMock()
+        self.transport.peers["1"] = Mock(send=send)
+        report = {}
+        self.state.authorization.provider.receipt = AsyncMock(return_value=SimpleNamespace(report=report, revision="1"))
+
+        async def exchange_arrived(seconds):
+            self.state.observed["1"] = time.monotonic(), self.status(offline_protection=False)
+            self.state.sync_success["1"] = time.monotonic()
+            report["reported_at"] = datetime.now(UTC).isoformat()
+
         with (
-            patch.object(clients, "list_items", return_value=rows),
-            patch.object(xray, "notify_pending") as notify,
-            patch.object(xray, "sync") as sync,
+            patch("app.services.xray._commands.asyncio.sleep", side_effect=exchange_arrived) as wait,
         ):
-            await config_sync.synchronize(self.state)
-        notify.assert_awaited_once_with(self.state)
-        sync.assert_awaited_once_with(self.state, "stale", fallback=True)
+            result = await asyncio.wait_for(xray.force_authorization_sync(self.state, "1"), 1)
+        self.assertTrue(result["confirmed"])
+        wait.assert_awaited_once_with(2)
+        send.assert_awaited_with("xray_wake", {})
+        self.assertEqual(send.await_count, 2)
+
+    async def test_background_scan_only_wakes_online_pending_clients(self):
+        send = AsyncMock()
+        self.transport.peers["1"] = Mock(send=send)
+        self.transport.call = AsyncMock()
+        self.clients.seen["1"] = time.monotonic()
+        await config_sync.synchronize(self.state)
+        send.assert_awaited_once_with("xray_wake", {})
+        self.state.observed["1"] = time.monotonic(), self.status(desired_revision="10")
+        await config_sync.synchronize(self.state)
+        send.assert_awaited_once()
+        self.transport.call.assert_not_awaited()
 
     async def test_inbound_geoip_drives_first_sync_and_diagnosis(self):
         await write_setting(self.db, "geodata.config", GeoDataSetting(revision="initialized"))
@@ -311,40 +337,13 @@ class SchedulingTests(MemoryCase):
                 ]
             }
             session.commit()
-        self.exchange_mocks()
-        self.transport.call = AsyncMock(return_value=self.status())
-        await xray.sync(self.state, "1")
-        self.assertEqual(self.transport.call.await_args_list[0].args[1:3], ("POST", "/api/v1/operations/geodata"))
+        geo, _, _ = self.exchange_mocks()
+        result = await xray.exchange(self.state, "1", {"state": self.status(), "geodata_needed": ["geoip"]})
+        geo.assert_awaited_once_with(self.db, "1")
+        self.assertEqual(result["geodata"], geo.return_value)
         state = await xray.get_state(self.state, "1")
         self.assertEqual(state["geodata_required"], {"geoip": ["CN", "JP"]})
         self.assertFalse(state["geodata_ready"])
-
-    async def test_failed_fallback_is_throttled_and_busy_lock_is_not_queued(self):
-        self.transport.call = AsyncMock(side_effect=ConnectionError("offline"))
-        with patch.object(xray._geodata_service, "agent_configuration", return_value={}):
-            await xray.sync(self.state, "1", fallback=True)
-            await xray.sync(self.state, "1", fallback=True)
-        self.transport.call.assert_awaited_once()
-        self.state.fallback_sync_at.clear()
-        async with xray.lock(self.state, "1"):
-            await asyncio.wait_for(xray.sync(self.state, "1", fallback=True), 1)
-        self.transport.call.assert_awaited_once()
-
-    async def test_authorization_rpc_failure_does_not_fallback_to_managed_lease(self):
-        async def call(cid, method, path, *args, **kwargs):
-            if path.endswith("/authorization"):
-                if method == "POST":
-                    raise Conflict("offline", code="agent_offline")
-                return {}
-            return self.status()
-
-        self.transport.call = AsyncMock(side_effect=call)
-        self.exchange_mocks()
-        with patch.object(xray, "_managed_once") as managed:
-            await xray.sync(self.state, "1")
-        managed.assert_not_awaited()
-        self.assertNotIn("1", self.state.sync_success)
-        self.assertIn(("1", "rpc"), self.state.failures.entries)
 
     async def test_get_state_preserves_overdue_error_code(self):
         self.clients.seen["1"] = time.monotonic()
@@ -381,271 +380,48 @@ class SchedulingTests(MemoryCase):
         self.transport.peers["2"] = cast(Any, object())
         order: list[tuple[str, str]] = []
 
-        async def fake_sync(state, cid, **kwargs):
-            order.append(("sync", cid))
+        async def fake_wake(cid):
+            order.append(("wake", cid))
+            return True
 
         async def fake_notify(state, cid):
             order.append(("notify", cid))
 
         with (
-            patch.object(xray, "sync", side_effect=fake_sync),
+            patch.object(self.transport, "xray_wake", side_effect=fake_wake),
             patch.object(xray, "notify_publication", side_effect=fake_notify),
         ):
             await xray.notify_published(self.state, "1")
-        self.assertEqual(order, [("sync", "2"), ("notify", "1")])
-
-    async def test_managed_once_uses_outbound_command_when_websocket_mode_disconnected(self):
-        from app.services.xray import _commands as xray_commands
-
-        with Session(self.engine) as session:
-            row = required_row(session, Client, "1")
-            row.connection_mode = "websocket"
-            row.agent_address = "https://legacy-agent.example"
-            session.commit()
-        self.clients.seen["1"] = time.monotonic()
-        self.transport.call = AsyncMock(side_effect=AssertionError("must not use HTTP pull in websocket mode"))
-        with patch.object(
-            xray_commands, "_await_command", AsyncMock(return_value={"status": "confirmed"})
-        ) as await_cmd:
-            result = await xray._managed_once(
-                self.state, "1", {"kind": "fake_site", "payload": {"action": "status", "instance_id": "1"}}
-            )
-        self.assertEqual(result, {"status": "confirmed"})
-        await_cmd.assert_awaited_once()
-
-
-class PushChannelTests(MemoryCase):
-    def request(self, body, **headers):
-        values = {"user-agent": USER_AGENT, "authorization": "Bearer unused", **headers}
-
-        async def receive():
-            return {"type": "http.request", "body": body, "more_body": False}
-
-        return Request({"type": "http", "headers": [(k.encode(), v.encode()) for k, v in values.items()]}, receive)
-
-    def channels(self):
-        private = X25519PrivateKey.generate()
-        public = raw(private.public_key())
-        master, _ = Channel.exchange(public)
-        agent = copy.copy(master)
-        agent.tx, agent.rx = master.rx, master.tx
-        agent.tx_nonce, agent.rx_nonce = master.rx_nonce, master.tx_nonce
-        agent.sequence, agent.high, agent.seen = 0, 0, set()
-        return public, master, agent
-
-    async def test_handshake_during_handler_keeps_response_on_original_channel(self):
-        public, old, agent = self.channels()
-        _, replacement, _ = self.channels()
-        self.transport.push_channels["1"] = PushChannelState(old, instance_id="node-a", machine_id="a" * 64)
-        identity = push_identity("node-a", "a" * 64)
-        request = agent.encrypt(pack({"value": "original"}), push_aad("xray/sync", identity))
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        async def handler(cid, payload):
-            self.assertFalse(self.transport.push_channel_locks[cid].locked())
-            entered.set()
-            await release.wait()
-            return {"value": payload["value"]}
-
-        self.transport.route("xray/sync", handler)
-        with (
-            patch.object(clients, "authenticate", return_value=SimpleNamespace(id="1")),
-            patch.object(clients, "ingest", new_callable=AsyncMock),
-            patch.object(Channel, "exchange", return_value=(replacement, public)),
-        ):
-            first = asyncio.create_task(
-                self.transport.report(
-                    self.request(
-                        request,
-                        **{"x-encrypted": "1", "user-agent": "custom-agent/next"},
-                    ),
-                    "xray/sync",
-                )
-            )
-            await asyncio.wait_for(entered.wait(), 1)
-            await asyncio.wait_for(
-                self.transport.report(
-                    self.request(
-                        pack({"handshake": True, "instance_id": "node-a", "machine_id": "a" * 64}),
-                        **{"x-key-exchange": encoded(public), "x-push-identity": identity},
-                    ),
-                    "heartbeat",
-                ),
-                1,
-            )
-            self.assertIs(self.transport.push_channels["1"].channel, replacement)
-            release.set()
-            body, headers = await first
-        self.assertEqual(unpack(agent.decrypt(body, push_aad("xray/sync", identity, request))), {"value": "original"})
-        self.assertEqual(headers["X-Encrypted"], "1")
-        self.assertEqual(replacement.sequence, 0)
-
-    async def test_parallel_requests_can_finish_out_of_order_without_sequence_reuse(self):
-        _, channel, agent = self.channels()
-        self.transport.push_channels["1"] = PushChannelState(channel)
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        async def handler(cid, payload):
-            self.assertFalse(self.transport.push_channel_locks[cid].locked())
-            if payload["n"] == 1:
-                entered.set()
-                await release.wait()
-            return payload
-
-        self.transport.route("xray/sync", handler)
-        with patch.object(clients, "authenticate", return_value=SimpleNamespace(id="1")):
-            identity = push_identity("", "")
-            encrypted_first = agent.encrypt(pack({"n": 1}), push_aad("xray/sync", identity))
-            encrypted_second = agent.encrypt(pack({"n": 2}), push_aad("xray/sync", identity))
-            first = asyncio.create_task(
-                self.transport.report(self.request(encrypted_first, **{"x-encrypted": "1"}), "xray/sync")
-            )
-            await asyncio.wait_for(entered.wait(), 1)
-            second, _ = await asyncio.wait_for(
-                self.transport.report(self.request(encrypted_second, **{"x-encrypted": "1"}), "xray/sync"),
-                1,
-            )
-            release.set()
-            first_body, _ = await first
-            with self.assertRaises(ValueError):
-                await self.transport.report(self.request(encrypted_first, **{"x-encrypted": "1"}), "xray/sync")
-        self.assertEqual(unpack(agent.decrypt(second, push_aad("xray/sync", identity, encrypted_second))), {"n": 2})
-        self.assertEqual(unpack(agent.decrypt(first_body, push_aad("xray/sync", identity, encrypted_first))), {"n": 1})
-        self.assertEqual(channel.sequence, 2)
-
-
-class TransportRefreshTests(MemoryCase):
-    async def asyncSetUp(self):
-        self.http_handler = Mock(return_value=httpx.Response(200, headers={"X-Encrypted": "1"}, content=b"sealed"))
-        self.transport.http = httpx.AsyncClient(transport=httpx.MockTransport(self.http_handler), trust_env=False)
-        self.addAsyncCleanup(self.transport.http.aclose)
-        self.channel = Mock(spec=Channel)
-        self.channel.encrypt.return_value = b"sealed-request"
-        self.channel.decrypt.return_value = b'{"success":true}'
-        self.pull = self.enterContext(patch.object(self.transport, "pull_channel", return_value=self.channel))
-
-    async def waiting_call(self, changes, *, migration=False):
-        with Session(self.engine) as session:
-            row = required_row(session, Client, "1")
-            row.enabled, row.connection_mode = True, "auto"
-            row.agent_address, row.token_ciphertext = "https://old.example", "old-token"
-            session.commit()
-        waiting = asyncio.Event()
-
-        class WaitingLock(asyncio.Lock):
-            async def __aenter__(self):
-                waiting.set()
-                return await super().__aenter__()
-
-        lock = WaitingLock()
-        self.transport.http_locks["1"] = lock
-        await lock.acquire()
-        task = asyncio.create_task(
-            self.transport.call(
-                "1", "GET", "/api/v1/agent/master-url" if migration else "/api/v1/xray", migration=migration
-            )
-        )
-        try:
-            # Only mutate after the first client read and before the locked re-read.
-            await asyncio.wait_for(waiting.wait(), 1)
-            self.assertFalse(task.done())
-            with Session(self.engine) as session:
-                row = required_row(session, Client, "1")
-                for key, value in changes.items():
-                    setattr(row, key, value)
-                session.commit()
-            lock.release()
-            return await asyncio.wait_for(task, 1)
-        finally:
-            if lock.locked():
-                lock.release()
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    async def test_address_removed_while_waiting_prevents_http_even_for_migration(self):
-        for migration in (False, True):
-            with self.subTest(migration=migration), self.assertRaises(ConnectionError):
-                await self.waiting_call({"agent_address": None}, migration=migration)
-        self.pull.assert_not_awaited()
-        self.http_handler.assert_not_called()
-
-    async def test_mode_changed_to_websocket_while_waiting_prevents_http(self):
-        with self.assertRaises(ConnectionError):
-            await self.waiting_call({"connection_mode": "websocket"})
-        self.pull.assert_not_awaited()
-        self.http_handler.assert_not_called()
-
-    async def test_disabled_while_waiting_still_prevents_http(self):
-        with self.assertRaises(Conflict):
-            await self.waiting_call({"enabled": False})
-        self.pull.assert_not_awaited()
-        self.http_handler.assert_not_called()
-
-    async def test_address_and_token_changed_while_waiting_use_current_values(self):
-        result = await self.waiting_call({"agent_address": "https://new.example/", "token_ciphertext": "new-token"})
-        self.assertEqual(result, {"success": True})
-        self.pull.assert_awaited_once_with("1", "https://new.example", "new-token")
-        request = self.http_handler.call_args.args[0]
-        self.assertEqual(str(request.url), "https://new.example/api/v1/xray")
-        self.assertEqual(
-            request.headers["Authorization"], "Shion-Proof " + encoded(pull_proof("new-token", PULL_PROOF_REQUEST))
-        )
-
-    async def test_migration_retains_websocket_exception_with_current_address(self):
-        result = await self.waiting_call(
-            {"connection_mode": "websocket", "agent_address": "https://new.example"}, migration=True
-        )
-        self.assertEqual(result, {"success": True})
-        self.pull.assert_awaited_once_with("1", "https://new.example", "old-token")
-        self.assertEqual(str(self.http_handler.call_args.args[0].url), "https://new.example/api/v1/agent/master-url")
-
-
-class PullEnvelopeTests(MemoryCase):
-    async def test_get_and_empty_post_are_encrypted_and_business_error_preserves_channel(self):
-        channel, _ = Channel.exchange(raw(X25519PrivateKey.generate().public_key()))
-        agent = copy.copy(channel)
-        agent.tx, agent.rx = channel.rx, channel.tx
-        agent.tx_nonce, agent.rx_nonce = channel.rx_nonce, channel.tx_nonce
-        agent.seen = set()
-        seen = []
-
-        def handle(request):
-            self.assertEqual(request.headers["X-Encrypted"], "1")
-            self.assertEqual(len(request.content), 25)
-            route = request.method.encode() + b"\n" + request.url.raw_path
-            self.assertEqual(agent.decrypt(request.content, b"pull-req-v1\n" + route), b"")
-            seen.append((request.method, request.url.path))
-            failed = len(seen) == 2
-            return httpx.Response(
-                404 if failed else 200,
-                headers={"X-Encrypted": "1"},
-                content=agent.encrypt(
-                    json.dumps({"error": "remote-secret"} if failed else {"running": False}).encode(),
-                    b"pull-resp-v1\n" + route,
-                ),
-            )
-
-        with Session(self.engine) as session:
-            client = required_row(session, Client, "1")
-            client.connection_mode, client.agent_address = "auto", "https://agent.example"
-            session.commit()
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-            self.transport.http = http
-            self.transport.pull_channels["1"] = channel, time.monotonic() + 600, "https://agent.example"
-            self.assertEqual(await self.transport.call("1", "GET", "/api/v1/xray"), {"running": False})
-            with self.assertRaises(AgentResponseError) as caught:
-                await self.transport.call("1", "POST", "/api/v1/xray/stop")
-            self.assertEqual(caught.exception.status, 404)
-            self.assertIn("404", str(caught.exception))
-            self.assertNotIn("remote-secret", str(caught.exception))
-            self.assertIs(self.transport.pull_channels["1"][0], channel)
-            self.assertEqual(await self.transport.call("1", "GET", "/api/v1/xray"), {"running": False})
-        self.assertEqual(seen, [("GET", "/api/v1/xray"), ("POST", "/api/v1/xray/stop"), ("GET", "/api/v1/xray")])
-        self.assertEqual(channel.sequence, 3)
+        self.assertEqual(order, [("wake", "2"), ("notify", "1")])
 
 
 class PublicationRecoveryTests(MemoryCase):
+    async def test_pull_gzip_is_opt_in_and_uses_utf8_byte_threshold(self):
+        for size in (4096, 4097):
+            text = '"界' + "a" * (size - 5) + '"'
+            raw = text.encode()
+            digest = hashlib.sha256(raw).hexdigest()
+            with Session(self.engine) as session:
+                version = required_row(session, XrayVersion, "101")
+                version.config, version.digest = text, digest
+                session.commit()
+            for flags in ({}, {"encoding": "gzip"}):
+                result = await xray.exchange(self.state, "1", {"revision": "10", **flags})
+                publication = result["publication"]
+                assert isinstance(publication, dict)
+                self.assertEqual(publication["config_hash"], digest)
+                if flags and size > 4096:
+                    self.assertNotIn("config", publication)
+                    self.assertEqual(gzip.decompress(base64.b64decode(publication["config_gzip"], validate=True)), raw)
+                else:
+                    self.assertNotIn("config_gzip", publication)
+                    self.assertEqual(publication["config"], text)
+        for flags in ({"encoding": "br"}, {"unexpected": True}):
+            with self.assertRaises(Invalid):
+                await xray.pull_publication(self.state, "1", {"revision": "10", **flags})
+        with patch("app.services.xray._synchronization.LIMIT", 100), self.assertRaises(Invalid):
+            await xray.pull_publication(self.state, "1", {"revision": "10", "encoding": "gzip"})
+
     async def test_unknown_publication_notifies_pulls_and_accepts_progress(self):
         with Session(self.engine) as session:
             required_row(session, XrayPublication, "10").status = "unknown"
@@ -685,69 +461,42 @@ class PublicationRecoveryTests(MemoryCase):
 
 
 class AuthorizationFreshnessTests(DomainCase):
-    async def test_production_ledger_proof_expires_after_thirty_five_seconds(self):
+    async def test_compile_without_receipt_and_with_stale_storage_error(self):
         state = production_authorization(self)
-        for age in (10, 34, 36):
-            with self.subTest(age=age):
-                with Session(self.engine) as session:
-                    receipt = {
-                        "generation": "a" * 32,
-                        "sequence": "0",
-                        "reported_at": (datetime.now(UTC) - timedelta(seconds=age)).isoformat(),
-                    }
-                    row = session.scalar(select(ClientAuthorization).where(ClientAuthorization.client_id == "1"))
-                    if row is None:
-                        row = ClientAuthorization(client_id="1", revision="500", digest="a" * 64, payload={})
-                        session.add(row)
-                    row.report = {**receipt, "ledger_protocol": 1}
-                    session.commit()
-                if age > 35:
-                    with self.assertRaises(Conflict) as caught:
-                        await authorization.authorization(state, "1")
-                    self.assertEqual(caught.exception.code, "ledger_baseline_required")
-                else:
-                    self.assertEqual((await authorization.authorization(state, "1"))["ledger_generation"], "a" * 32)
+        first = await authorization.authorization(state, "1")
+        with Session(self.engine) as session:
+            row = required_row(session, ClientAuthorization, "1")
+            row.report = {
+                "reported_at": (datetime.now(UTC) - timedelta(days=1)).isoformat(),
+                "ledger_error": "ledger_storage_error",
+            }
+            session.commit()
+        self.assertEqual(await authorization.authorization(state, "1"), first)
 
-    async def test_offline_action_keep_running_propagates_and_survives_partial_lease_update(self):
+    async def test_explicit_stop_survives_partial_lease_update(self):
         from app.api.v1.system_settings import save_lease_settings
 
         state = production_authorization(self)
-        with Session(self.engine) as session:
-            session.add(
-                ClientAuthorization(
-                    client_id="1",
-                    revision="500",
-                    digest="a" * 64,
-                    payload={},
-                    report={
-                        "generation": "a" * 32,
-                        "sequence": "1",
-                        "ledger_protocol": 1,
-                        "reported_at": datetime.now(UTC).isoformat(),
-                    },
-                )
-            )
-            session.commit()
         default_grant = await authorization.authorization(state, "1")
-        self.assertNotIn("offline_action", default_grant)
+        self.assertEqual(default_grant["offline_action"], "keep_running")
 
         await write_setting(
             self.db,
             "xray.lease",
-            LeaseSettings(offline_tolerance_seconds=900, maintenance_grace_seconds=60, offline_action="keep_running"),
+            LeaseSettings(offline_tolerance_seconds=900, maintenance_grace_seconds=60, offline_action="stop"),
         )
-        # Existing UI forms only submit tolerance + maintenance grace; offline_action must be preserved.
+        # A partial lease update must preserve the offline action.
         response = await save_lease_settings(
             self.db,
             LeaseSettings.model_validate({"offline_tolerance_seconds": 1200, "maintenance_grace_seconds": 60}),
         )
         assert response.data is not None
-        self.assertEqual(response.data["offline_action"], "keep_running")
-        self.assertEqual((await read_setting(self.db, "xray.lease", LeaseSettings)).offline_action, "keep_running")
+        self.assertEqual(response.data["offline_action"], "stop")
+        self.assertEqual((await read_setting(self.db, "xray.lease", LeaseSettings)).offline_action, "stop")
 
-        lenient_grant = await authorization.authorization(state, "1")
-        self.assertEqual(lenient_grant["offline_action"], "keep_running")
-        self.assertEqual(lenient_grant["offline_tolerance_seconds"], 1200)
+        strict_grant = await authorization.authorization(state, "1")
+        self.assertEqual(strict_grant["offline_action"], "stop")
+        self.assertEqual(strict_grant["offline_tolerance_seconds"], 1200)
 
 
 class VersionReportHookTests(MemoryCase):

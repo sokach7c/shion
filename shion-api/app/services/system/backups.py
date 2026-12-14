@@ -410,13 +410,6 @@ def _create(state: BackupState, key: str, passphrase: str, revision: str = "") -
                         archive.add(
                             asset, arcname="data/" + asset.relative_to(state.db.data_dir).as_posix(), recursive=False
                         )
-                # Read atomically replaced ID leases after the database snapshot.
-                for path in state.db.data_dir.glob("*.json"):
-                    if not re.fullmatch(r"[0-9]{1,4}", path.stem):
-                        continue
-                    if path.is_symlink() or not path.is_file() or int(path.stem) > 1023 or path.stat().st_size > 65536:
-                        raise ValueError("ID 状态无效")
-                    add_bytes(archive, "data/" + path.name, path.read_bytes())
                 for vault in (state.db.data_dir / "acme").glob("*/*.vault"):
                     relative = vault.relative_to(state.db.data_dir).as_posix()
                     if (
@@ -452,6 +445,8 @@ def extract_archive(
             with tarfile.open(fileobj=plain, mode="r|gz") as archive:
                 for member in archive:
                     limits.check(member)
+                    if re.fullmatch(r"data/[0-9]{1,4}\.json", member.name):
+                        continue  # Legacy Snowflake reservations are not part of the restored state.
                     data = archive.extractfile(member)
                     if data is None:
                         raise ValueError("备份文件无效")
@@ -505,12 +500,16 @@ def extract_archive(
     return manifest, config, snapshot_name
 
 
-def restore(archive_path: Path | str, destination: Path | str, worker_id: int, passphrase: str) -> Path:
-    """Offline restore into a brand-new directory with a fresh Snowflake worker_id."""
+def restore(
+    archive_path: Path | str, destination: Path | str, worker_id: int | None = None, passphrase: str | None = None
+) -> Path:
+    """Offline restore into a new directory, keeping the source worker ID by default."""
+    if not passphrase:
+        raise ValueError("请输入备份口令")
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
         raise ValueError("目标目录必须不存在")
-    if not 0 <= worker_id <= 1023:
+    if worker_id is not None and (type(worker_id) is not int or not 0 <= worker_id <= 1023):
         raise ValueError("节点号无效")
     if not destination.parent.is_dir():
         raise ValueError("目标父目录不存在")
@@ -518,13 +517,17 @@ def restore(archive_path: Path | str, destination: Path | str, worker_id: int, p
         root = Path(directory) / "restored"
         root.mkdir(mode=0o700)
         manifest, config, _ = extract_archive(archive_path, root, passphrase)
-        if worker_id == manifest.get("source_worker_id"):
-            raise ValueError("恢复必须使用另一个未使用的雪花节点号")
-        if (root / "data" / f"{worker_id}.json").exists():
-            raise ValueError("新节点号已出现在备份中，请选择未使用节点号")
-        config["ids"]["worker_id"] = worker_id
-        AppConfig.model_validate(config)
-        (root / "config.yml").write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+        config.setdefault("ids", {})["worker_id"] = manifest["source_worker_id"] if worker_id is None else worker_id
+        validated = AppConfig.model_validate(config)
+        from app.core.config import render_env_file
+
+        env_target = root / ".env"
+        descriptor = os.open(env_target, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(render_env_file(validated))
+        legacy_config = root / "config.yml"
+        if legacy_config.exists():
+            legacy_config.unlink()
         os.rename(root, destination)
     return destination
 
@@ -533,13 +536,13 @@ if __name__ == "__main__":
     import argparse
     from getpass import getpass
 
-    parser = argparse.ArgumentParser(description="停服后解压备份到新目录；需要一个全新且未被其他部署使用的雪花节点号。")
+    parser = argparse.ArgumentParser(description="停服后解压备份到新目录，默认沿用备份中的雪花节点号。")
     parser.add_argument("archive", help=".shionbak 备份文件路径")
     parser.add_argument("destination", help="不存在的目标恢复目录")
-    parser.add_argument("--worker-id", type=int, required=True)
+    parser.add_argument("--worker-id", type=int, help="可选，覆盖备份中的雪花节点号（0–1023）")
     args = parser.parse_args()
     try:
         print(restore(args.archive, args.destination, args.worker_id, getpass("备份口令：")))
-        print("请核对恢复配置；PostgreSQL 须另行 pg_restore 到空数据库。确认节点号未被其他部署使用后再手动启动。")
+        print("请核对恢复配置；PostgreSQL 须另行 pg_restore 到空数据库。完成后手动启动主控。")
     except Exception:  # noqa: BLE001 - 不输出认证密钥或数据库连接信息
-        parser.exit(1, "恢复失败：请检查备份口令、文件、目标目录和未使用的节点号。\n")
+        parser.exit(1, "恢复失败：请检查备份口令、文件、目标目录和节点号范围。\n")

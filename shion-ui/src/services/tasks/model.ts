@@ -23,7 +23,7 @@ export const taskKindLabels: Record<string, string> = {
 };
 
 /** Handlers registered with `retryable=True`; others reject a retry. */
-const retryableKinds = new Set(['sessions.cleanup', 'notification.bark', 'geodata.sync']);
+const retryableKinds = new Set(['sessions.cleanup', 'geodata.sync']);
 
 export const taskKindLabel = (kind: string) => taskKindLabels[kind] ?? kind;
 

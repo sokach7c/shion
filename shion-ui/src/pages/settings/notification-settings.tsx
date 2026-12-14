@@ -37,7 +37,7 @@ const section = {
   id: 'notifications',
   icon: Bell,
   title: '通知渠道',
-  description: '告警与后台通知的投递方式。Bark 由后台任务推送到管理员设备。',
+  description: '选择要推送到管理员设备的告警与系统通知。',
 } as const;
 
 function ChannelStatus({ settings }: { settings: Settings }) {
@@ -76,7 +76,7 @@ function Form({ settings, onReset }: { settings: Settings; onReset: () => void }
   });
   const test = useMutation({
     mutationFn: () => testNotificationSettingsApi(),
-    onSuccess: () => toast.success('测试投递已提交', { description: '结果可在后台任务中查看。' }),
+    onSuccess: ({ message }) => toast.success(message),
   });
 
   const dirty =
@@ -127,7 +127,7 @@ function Form({ settings, onReset }: { settings: Settings; onReset: () => void }
               {keyState === 'missing' && <Pill>未配置 Key</Pill>}
             </>
           }
-          description="通过后台任务推送到 iOS Bark 客户端，投递失败可在任务中人工重试。"
+          description="通过 Bark 推送到 iOS 设备。保存后可发送测试通知。"
           trailing={
             <Switch
               aria-labelledby={`${id}-bark`}
@@ -197,7 +197,7 @@ function Form({ settings, onReset }: { settings: Settings; onReset: () => void }
                   onClick={() => test.mutate()}
                 >
                   <HugeiconsIcon icon={Send} aria-hidden="true" strokeWidth={1.75} />
-                  {test.isPending ? '提交中…' : '发送测试通知'}
+                  {test.isPending ? '发送中…' : '发送测试通知'}
                 </Button>
                 <span className="text-12 text-fg-3">{testBlocked ?? '手动测试不受通知总开关及分类开关影响。'}</span>
               </div>

@@ -14,13 +14,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.services.fleet.clients as _clients_service
 from app.common.errors import Conflict, Invalid, NotFound
-from app.models import Client, InboundIdentity, Log, XrayPublication, XrayVersion
+from app.models import Client, ClientFakeSite, InboundIdentity, Log, XrayPublication, XrayVersion
 from app.schemas.xray_dto import editor_dto
 from app.schemas.xray_editor import Editor
 from app.services.fleet.transport import LIMIT, pack
 from app.services.system.tasks import record
 from app.services.xray import queries
-from app.services.xray.config import CONFIG_LIMIT, RESERVED_PREFIXES, generate, validate_user_inbound
+from app.services.xray.config import (
+    CONFIG_LIMIT,
+    RESERVED_PREFIXES,
+    check_site_forwards,
+    generate,
+    validate_user_inbound,
+)
 from app.services.xray.references import protect_publications, validate_drafts
 from app.services.xray.resources import requested, resolve, target_key
 
@@ -78,6 +84,9 @@ async def save_in_session(
                 if error["type"] == "too_long":
                     message = "来源名单最多 256 条"
                 raise Invalid(f"入站来源 IP 名单：{message}") from None
+            if "forwards" in error["loc"]:
+                message = error["msg"].removeprefix("Value error, ")
+                raise Invalid(f"端口转发：{message}") from None
         raise Invalid("配置字段无效，请检查路由及资源选择") from None
     await validate_drafts(session, {cid: editor})
     candidate = await compile_candidate(state, session, cid, current, editor)
@@ -94,13 +103,24 @@ def check_payload(text, digest):
         raise Invalid("配置超过 2 MiB")
     body = {"revision": "9" * 19, "config_hash": digest, "config": text}
     reply = {"request_id": "9" * 128, "status": 200, "data": {"publication": body}}
-    if len(pack({"type": "xray_sync_reply", "payload": reply})) + 25 > LIMIT:
-        raise Invalid("发布载荷超过加密通道限制，请精简配置")
+    if len(pack({"type": "xray_sync_reply", "payload": reply})) > LIMIT:
+        raise Invalid("发布载荷超过 WebSocket 帧限制，请精简配置")
+
+
+async def check_site_listeners(session, cid, editor):
+    if not any(f.get("enable") for f in editor.get("forwards", [])):
+        return
+    site = await session.scalar(select(ClientFakeSite).where(ClientFakeSite.client_id == cid))
+    if site and site.site_id:
+        check_site_forwards(editor, site.address, site.port)
+    if site and site.status in {"pending", "running"} and site.desired_access.get("port"):
+        check_site_forwards(editor, site.desired_access["address"], site.desired_access["port"])
 
 
 async def compile_candidate(state, session, cid, current, editor, sources=None):
+    await check_site_listeners(session, cid, editor)
     if any(i["tag"].startswith(RESERVED_PREFIXES) for scope in ("inbounds", "outbounds") for i in editor[scope]):
-        raise Invalid("自动生成配置仅可通过路由进行管理")
+        raise Invalid("自动生成配置前缀不可用于手工入站或出站")
     if any(r["name"].startswith(RESERVED_PREFIXES) for r in editor["rules"]):
         raise Invalid("自动生成规则前缀不可用于手工规则")
     active_keys = {mode + ":" + target_key(ref) for mode, ref in requested(editor)}
@@ -162,6 +182,7 @@ async def validate_snapshot(state, session, cid, target):
     from app.services.xray.warp import resolve_profiles
 
     check_payload(target.config, target.digest)
+    await check_site_listeners(session, cid, target.editor)
     config = json.loads(target.config)
     await resolve_profiles(session, cid, config, target.editor)
     for item in target.editor["inbounds"]:
@@ -256,26 +277,20 @@ async def validate(state: XrayState, cid, number):
         body = {"revision": v.id, "config_hash": v.digest, "config": wire_config(v.config)}
     try:
         async with operations.lock(state, cid):
-            client = await _clients_service.get(state.clients, cid)
             detail = ""
-            if client.agent_address or cid in state.transport.peers:
-                result = await state.transport.call(cid, "POST", "/api/v1/xray/validate", body, timeout=30)
-                valid = result.get("valid") is True
-                if not valid:
-                    from app.core.diagnostics import safe_detail
-                    from app.services.xray._observations import RUNTIME_ERRORS
+            result = await state.transport.call(cid, "POST", "/api/v1/xray/validate", body, timeout=30)
+            valid = result.get("valid") is True
+            if not valid:
+                from app.core.diagnostics import safe_detail
+                from app.services.xray._observations import RUNTIME_ERRORS
 
-                    code = result.get("error_code", "")
-                    raw_detail = result.get("detail", "")
-                    safe = safe_detail(raw_detail) if isinstance(raw_detail, str) else ""
-                    if isinstance(code, str) and code in RUNTIME_ERRORS:
-                        detail = f"{RUNTIME_ERRORS[code]} [{code}]" + (f"：{safe}" if safe else "")
-                    elif safe:
-                        detail = f"Agent 配置校验失败：{safe}"
-            else:
-                if not _clients_service.is_online(state.clients, client):
-                    raise ValueError("Agent offline")
-                valid = await operations._await_command(state, cid, "validate", 25, publication=body)
+                code = result.get("error_code", "")
+                raw_detail = result.get("detail", "")
+                safe = safe_detail(raw_detail) if isinstance(raw_detail, str) else ""
+                if isinstance(code, str) and code in RUNTIME_ERRORS:
+                    detail = f"{RUNTIME_ERRORS[code]} [{code}]" + (f"：{safe}" if safe else "")
+                elif safe:
+                    detail = f"Agent 配置校验失败：{safe}"
             return {"ok": valid, "error": "" if valid else detail or "Agent 配置校验失败"}
     except Conflict:
         raise

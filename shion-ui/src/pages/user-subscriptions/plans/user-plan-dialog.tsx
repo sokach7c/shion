@@ -50,7 +50,6 @@ import { planActions } from '@/services/plans/queries';
 import type { InboundOption } from '@/services/xray/generate';
 import { protocolLabels } from '@/services/xray/model';
 import { useClientInbounds } from '@/services/xray/queries';
-import { confirmDialog } from '@/stores/confirmation';
 import { hueOf, initialsOf } from '@/utils/avatar';
 import { errorMessage } from '@/utils/errors';
 
@@ -370,15 +369,6 @@ function UserPlanForm({
             ? { field: 'reset', message: '重置日需为 1–31 的整数。' }
             : null;
     if (issue || !user || !selectedPlan) return setInvalid(issue);
-    if (assignment && planId !== assignment.plan_id) {
-      const ok = await confirmDialog({
-        title: '确认更换套餐？',
-        description: `将 ${user.username} 的套餐从「${initialPlan?.name ?? '已删除的套餐'}」更换为「${selectedPlan.name}」。共同入站的已用量不清零，UUID 保持不变。`,
-        confirmText: '确认更换',
-        variant: 'warning',
-      });
-      if (!ok) return;
-    }
     if (saving) return;
     for (const rule of selectedPlan.inbounds) {
       const issue = drafts[rule.key] && draftError(drafts[rule.key]);

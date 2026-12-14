@@ -18,7 +18,6 @@ import { ManualRules } from '@/pages/clash/editor/rules/manual-rules';
 import { RulesLibrary } from '@/pages/clash/editor/rules/rules-library';
 import { useEditorStore } from '@/pages/clash/editor/state/store';
 import { queryKeys } from '@/services/query-keys';
-import { confirmDialog } from '@/stores/confirmation';
 
 export function RoutingRules() {
   return (
@@ -151,24 +150,8 @@ export function RulesManagementSection({ isExpanded, onToggle }: { isExpanded: b
           ? '至少需要两条可调规则才能排序'
           : undefined;
 
-  const toggleAll = async (checked: boolean) => {
-    if (!checked) return patchConfig({ ruleOrder: editableKeys });
-    const ok = await confirmDialog({
-      title: '开启“调整所有规则顺序”？',
-      description: (
-        <span className="block pt-2">
-          <span className="block rounded-control bg-amber/10 px-3 py-2.5 text-12 leading-5 text-fg-2 shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--data-amber)_22%,transparent)]">
-            <span className="font-medium text-amber">警告：</span>
-            开启后，你可以移动任意规则到任意位置，这会改变分流优先级与命中结果。
-          </span>
-          <span className="mt-3 block leading-6 text-fg-3">如果你不知道调整规则顺序的影响，请不要动它。</span>
-        </span>
-      ),
-      cancelText: '保持默认',
-      confirmText: '继续开启',
-      variant: 'warning',
-    });
-    if (ok) patchConfig({ ruleOrder: allKeys });
+  const toggleAll = (checked: boolean) => {
+    patchConfig({ ruleOrder: checked ? allKeys : editableKeys });
   };
 
   const list = match ? [...entries, match] : entries;

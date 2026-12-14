@@ -26,10 +26,27 @@ export function sourceIPError(limit: number, filter: IPFilter) {
 
 export type TrafficMode = 'oneway' | 'twoway';
 
+export type RelayForwardRef = {
+  client_id: string;
+  forward_id: string;
+};
+
+export type RelayForwardOption = RelayForwardRef & {
+  target_key: string;
+  client_name: string;
+  remark: string;
+  host: string;
+  port: number;
+  network: 'tcp' | 'udp' | 'tcp,udp';
+  online: boolean;
+  published: boolean;
+};
+
 /** 套餐内单个入站的授权规则：额度、倍率与限速均按「每位用户 × 每个入站」独立计算。 */
 export type PlanInbound = {
   traffic_direction?: 'upload' | 'download' | 'total';
   key: string;
+  relay_forwards?: RelayForwardRef[];
   /** 0 表示不限，单位 GiB */
   traffic_limit_gb: number;
   /** 计费倍率 0.0001–10000 */
@@ -80,7 +97,6 @@ export type UsageSnapshot = {
   period_start: string | null;
   next_reset: string | null;
   reset_sequence: string;
-  requested_reset_sequence: string;
   reported_at: string;
 };
 
@@ -151,7 +167,7 @@ export function localDateTime(value: string | number | Date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-/** 按用户与入站读取真实账本；重置须等 Agent 回执后才显示新用量。 */
+/** 按用户与入站读取主控账本。 */
 export function usageFor(
   user: ProxyUser,
   assignment: Pick<UserPlan, 'enabled' | 'starts_at' | 'expires_at' | 'usage' | 'limit_overrides'>,
@@ -172,10 +188,7 @@ export function usageFor(
   const status = assignmentState(assignment, now);
   const sample = assignment.usage?.[rule.key];
   const available = Boolean(
-    sample?.reported_at &&
-    now - Date.parse(sample.reported_at) <= 30000 &&
-    typeof sample.billed_bytes === 'number' &&
-    BigInt(sample.reset_sequence) >= BigInt(sample.requested_reset_sequence),
+    sample?.reported_at && now - Date.parse(sample.reported_at) <= 30000 && typeof sample.billed_bytes === 'number',
   );
   const billed = (sample?.billed_bytes ?? 0) / 1024 ** 3;
   const limit = rule.traffic_limit_gb;

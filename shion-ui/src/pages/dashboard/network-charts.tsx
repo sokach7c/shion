@@ -84,7 +84,14 @@ function stats(rows: ChartRow[], key: string) {
 function Readouts({ view, rows, cursor }: { view: NetworkView; rows: ChartRow[]; cursor: number | null }) {
   const spec = views[view];
   const hovered = cursor === null ? undefined : rows[cursor];
-  const latest = rows.at(-1);
+  let latestObserved: ChartRow | undefined;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (spec.series.some((item) => valueAt(rows[i], item.key) !== null)) {
+      latestObserved = rows[i];
+      break;
+    }
+  }
+  const latest = latestObserved ?? rows.at(-1);
   const focus = hovered ?? (spec.kind === 'trend' ? latest : undefined);
   const caption = hovered
     ? hovered.full

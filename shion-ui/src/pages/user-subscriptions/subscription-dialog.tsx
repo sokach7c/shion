@@ -13,14 +13,13 @@ import { type SubscriberRow, subscriberStatusMeta } from '@/pages/user-subscript
 import { queryKeys } from '@/services/query-keys';
 import { hueOf, initialsOf } from '@/utils/avatar';
 
-/** 订阅外链：与该用户「我的订阅」共用地址和有效期，5 秒后台刷新读数（不锁定面板），不续期。 */
+/** 订阅外链：与该用户「我的订阅」共用地址和有效期，按需读取，不自动续期。 */
 function UserLinks({ uid, available }: { uid: string; available: boolean }) {
   const q = useQuery({
     queryKey: queryKeys.userSubscriptions.links(uid),
     queryFn: ({ signal }) => getUserSubscriptionLinksApi(uid, signal),
     enabled: available,
     gcTime: 0,
-    refetchInterval: 5000,
   });
   if (!available)
     return (

@@ -11,6 +11,7 @@ DAY = 86400000
 HOUR = 3600000
 MAX_RANGE_MS = 7 * DAY
 STORAGE_STEPS = (60000, 300000, HOUR, DAY)
+QUERY_STEPS = (60000, 300000, 900000, 1800000, HOUR, 2 * HOUR, 4 * HOUR, DAY)
 RANGES = {
     "1h": (HOUR, 60000),
     "6h": (6 * HOUR, 300000),
@@ -50,7 +51,7 @@ def stamp(value):
     return utc_timestamp(datetime.fromtimestamp(value / 1000, UTC))
 
 
-def resolve_window(range_name, start=None, end=None, *, now_ms=None, storage=None):
+def resolve_window(range_name, start=None, end=None, *, now_ms=None, storage=None, min_step=0):
     """Resolve preset or custom [start, end) window capped at 7 days.
 
     Returns `(start_ms, end_ms, step_ms, range_label)`.
@@ -72,6 +73,10 @@ def resolve_window(range_name, start=None, end=None, *, now_ms=None, storage=Non
     else:
         span, step = RANGES[range_name]
         start_ms, end_ms = now - span, now
+    if min_step > step:
+        promoted = next((candidate for candidate in QUERY_STEPS if candidate >= min_step), DAY)
+        if range_name != "custom" or promoted <= span:
+            step = promoted
     if storage is not None:
         age = now - start_ms
         if age > storage.minute_retention_minutes * 60000:

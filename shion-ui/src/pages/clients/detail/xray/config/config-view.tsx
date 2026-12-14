@@ -17,7 +17,6 @@ import { MenuContent, MenuGroup, MenuItem, MenuRoot, MenuTrigger } from '@/compo
 import { SegmentFilter } from '@/components/ui/segmented';
 import { toast } from '@/components/ui/toast';
 import { CodeViewer, DiffViewer, useGeneratedConfig } from '@/pages/clients/detail/xray/config/config-preview';
-import { VersionHistory } from '@/pages/clients/detail/xray/config/version-history';
 import { SyncStatus, toolButtonClass } from '@/pages/clients/detail/xray/shared';
 import type { Client as Server } from '@/services/clients/model';
 import { diffLines } from '@/services/xray/diff';
@@ -35,7 +34,6 @@ export function ConfigView({ server }: { server: Server }) {
   const { generated, snapshot } = useGeneratedConfig(server.id);
   const { pending } = useXrayStatus(server);
   const reset = useXrayStore((store) => store.reset);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const revision = useXraySync(server.id).desired;
   const validation = useMutation({
     mutationFn: (version: number) => validateXrayVersionApi(server.id, version),
@@ -76,7 +74,6 @@ export function ConfigView({ server }: { server: Server }) {
 
   return (
     <section aria-label="配置预览" className="flex flex-col gap-3">
-      <VersionHistory id={server.id} open={historyOpen} onOpenChange={setHistoryOpen} />
       <div className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-card bg-raised px-4 py-2.5 shadow-[inset_0_0_0_1px_var(--line-subtle)]">
         <div className="min-w-0 flex-1">
           <SyncStatus server={server} />
@@ -122,7 +119,6 @@ export function ConfigView({ server }: { server: Server }) {
                 <MenuItem disabled={!revision || validating} onClick={validateRemote}>
                   Agent 配置校验
                 </MenuItem>
-                <MenuItem onClick={() => setHistoryOpen(true)}>历史版本</MenuItem>
                 <MenuItem variant="destructive" onClick={() => void confirmReset()}>
                   <HugeiconsIcon aria-hidden="true" icon={RotateCcw} />
                   重置为默认配置

@@ -21,7 +21,7 @@ import app.services.fleet.clients as _clients_service
 import app.services.system.notifications as _system_notifications
 from app.common.errors import Conflict, Invalid, NotFound
 from app.core.diagnostics import FailureThrottler
-from app.models import AlertEvent, AlertRule, Client, Notification, Task, XrayPublication, XrayVersion
+from app.models import AlertEvent, AlertRule, Client, Notification, XrayPublication, XrayVersion
 from app.models import AlertState as EvaluationState
 from app.models.base import new_id, utc_now
 from app.schemas.alerts import METRICS
@@ -75,8 +75,6 @@ async def listing(state: AlertState, events=False, offset=0, limit=50, status=No
                     select(Notification).where(Notification.event_key.in_(event_keys), Notification.channel == "bark")
                 )
             }
-            task_ids = [n.task_id for n in notices.values() if n.task_id]
-            tasks = {t.id: t for t in await s.scalars(select(Task).where(Task.id.in_(task_ids)))} if task_ids else {}
             states = {
                 st.event_id: st.status
                 for st in await s.scalars(
@@ -87,9 +85,7 @@ async def listing(state: AlertState, events=False, offset=0, limit=50, status=No
                 item["evaluation_status"] = states.get(item["id"])
                 for phase in ("trigger", "recovery"):
                     notice = notices.get(f"alert:{item['id']}:{phase}")
-                    item[phase + "_delivery"] = _system_notifications.delivery_info(
-                        notice, tasks.get(notice.task_id) if notice else None, item[phase + "_processed"]
-                    )
+                    item[phase + "_delivery"] = _system_notifications.delivery_info(notice, item[phase + "_processed"])
                     if phase == "recovery" and item["status"] != "recovered":
                         item[phase + "_delivery"]["status"] = "not_applicable"
         if not events:
@@ -387,19 +383,13 @@ async def notifications(state: AlertState):
                             Notification.event_key == f"alert:{e.id}:trigger", Notification.channel == "bark"
                         )
                     )
-                    if not trigger or trigger.suppressed_reason:
+                    if not trigger or trigger.delivery_status == "suppressed":
                         suppressed = "trigger_suppressed"
-                    elif not trigger.sent_at:
-                        task = await s.get(Task, trigger.task_id) if trigger.task_id else None
-                        if not task or task.status in {"pending", "running"}:
-                            logger.debug(
-                                "告警恢复通知延后：event={} trigger_task={} status={}",
-                                e.id,
-                                trigger.task_id,
-                                task.status if task else "unregistered",
-                            )
-                            continue
-                        trigger_unconfirmed = True
+                    elif trigger.delivery_status == "pending":
+                        # The batch below also picks up triggers registered before this scan.
+                        continue
+                    else:
+                        trigger_unconfirmed = trigger.delivery_status == "failed"
             if phase == "recovery" and suppressed:
                 logger.info("告警恢复通知已抑制：event={} reason={}", e.id, suppressed)
             event_key = f"alert:{e.id}:{phase}"
@@ -439,6 +429,7 @@ async def notifications(state: AlertState):
                             resource=category,
                             target_id=e.id,
                             suppressed_reason="registration_failed",
+                            delivery_status="suppressed",
                         )
                     )
                 row = await s.get(AlertEvent, e.id)
@@ -450,20 +441,15 @@ async def notifications(state: AlertState):
                 select(Notification.id)
                 .where(
                     Notification.channel == "bark",
-                    Notification.task_id.is_(None),
-                    Notification.sent_at.is_(None),
-                    Notification.suppressed_reason.is_(None),
+                    Notification.delivery_status == "pending",
+                    Notification.id.not_in(state.notifier.in_flight),
                     Notification.event_key.like("alert:%"),
                 )
                 .order_by(Notification.id)
                 .limit(100)
             )
         )
-    for nid in ids:
-        try:
-            await _system_notifications.deliver(state.notifier, [nid])
-        except Exception as error:
-            logger.warning("告警投递失败：通知={} 异常={}", nid, type(error).__name__)
+    await _system_notifications.deliver(state.notifier, ids)
 
 
 async def remove(state: AlertState, rid, revision):

@@ -289,6 +289,7 @@ type TrendPlotProps = {
   width: number;
   gradient: string;
   pointRadius: number;
+  connectGap: number;
   areas: boolean;
 };
 
@@ -298,7 +299,8 @@ const trendX = (box: ReturnType<typeof plotBox>, count: number) => (index: numbe
 
 /**
  * Static trend plot (grid, axes, gradient areas, lines). Memoized on its data so hovering, which only
- * moves the overlay, never redraws the paths. Missing samples break the line into segments.
+ * moves the overlay, never redraws the paths. Missing samples break the line into segments unless the
+ * gap is within `connectGap` consecutive empty buckets; isolated single-point segments always render a dot.
  */
 const TrendPlot = memo(function TrendPlot({
   rows,
@@ -309,6 +311,7 @@ const TrendPlot = memo(function TrendPlot({
   width,
   gradient,
   pointRadius,
+  connectGap,
   areas,
 }: TrendPlotProps) {
   const box = plotBox(width, height, TREND_PAD);
@@ -317,23 +320,31 @@ const TrendPlot = memo(function TrendPlot({
   const paths = series.map((item) => {
     const segments: [number, number][][] = [];
     let current: [number, number][] = [];
+    let nullRun = 0;
     rows.forEach((row, index) => {
       const value = numberAt(row, item.key);
       if (value === null) {
-        if (current.length) segments.push(current);
-        current = [];
-      } else current.push([xOf(index), yOf(value)]);
+        if (current.length) nullRun += 1;
+      } else {
+        if (current.length && nullRun > connectGap) {
+          segments.push(current);
+          current = [];
+        }
+        nullRun = 0;
+        current.push([xOf(index), yOf(value)]);
+      }
     });
     if (current.length) segments.push(current);
-    const line = segments.map(monotonePath).join('');
-    const area = segments
-      .filter((points) => points.length > 1)
+    const multiSegments = segments.filter((points) => points.length > 1);
+    const isolated = segments.filter((points) => points.length === 1).map((points) => points[0]);
+    const line = multiSegments.map(monotonePath).join('');
+    const area = multiSegments
       .map(
         (points) =>
           `${monotonePath(points)}L${points[points.length - 1][0]},${box.bottom}L${points[0][0]},${box.bottom}Z`,
       )
       .join('');
-    return { item, line, area, points: segments.flat() };
+    return { item, line, area, points: segments.flat(), isolated };
   });
   return (
     <svg
@@ -353,41 +364,48 @@ const TrendPlot = memo(function TrendPlot({
       </defs>
       <Axes width={width} height={height} pad={TREND_PAD} max={max} format={format} rows={rows} xGap={80} xOf={xOf} />
       {areas &&
-        paths.map(({ item, area }, index) => (
-          <path
-            key={`${item.key}-area`}
-            d={area}
-            fill={`url(#${gradient}-${index})`}
-            stroke="none"
-            className="fade-in motion-reduce:animate-none"
-          />
-        ))}
-      {paths.map(({ item, line, points }) => (
+        paths.map(({ item, area }, index) =>
+          area ? (
+            <path
+              key={`${item.key}-area`}
+              d={area}
+              fill={`url(#${gradient}-${index})`}
+              stroke="none"
+              className="fade-in motion-reduce:animate-none"
+            />
+          ) : null,
+        )}
+      {paths.map(({ item, line, points, isolated }) => (
         <g key={item.key}>
           {/* 新出现的曲线从左向右描出；虚线改为淡入（描线动画会覆盖虚线样式）。 */}
-          <path
-            d={line}
-            fill="none"
-            stroke={item.color}
-            strokeWidth={item.dashed ? 1.5 : 2}
-            strokeDasharray={item.dashed ? '4 4' : undefined}
-            pathLength={item.dashed ? undefined : 1}
-            className={item.dashed ? 'fade-in motion-reduce:animate-none' : 'line-draw'}
-            strokeLinejoin="round"
-            strokeLinecap="round"
-          />
-          {pointRadius > 0 &&
-            points.map(([x, y]) => (
-              <circle
-                key={x}
-                cx={x}
-                cy={y}
-                r={pointRadius}
-                fill="var(--bg-raised)"
-                stroke={item.color}
-                strokeWidth={1}
-              />
-            ))}
+          {line && (
+            <path
+              d={line}
+              fill="none"
+              stroke={item.color}
+              strokeWidth={item.dashed ? 1.5 : 2}
+              strokeDasharray={item.dashed ? '4 4' : undefined}
+              pathLength={item.dashed ? undefined : 1}
+              className={item.dashed ? 'fade-in motion-reduce:animate-none' : 'line-draw'}
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          )}
+          {pointRadius > 0
+            ? points.map(([x, y]) => (
+                <circle
+                  key={x}
+                  cx={x}
+                  cy={y}
+                  r={pointRadius}
+                  fill="var(--bg-raised)"
+                  stroke={item.color}
+                  strokeWidth={1.5}
+                />
+              ))
+            : isolated.map(([x, y]) => (
+                <circle key={x} cx={x} cy={y} r={2.5} fill={item.color} stroke="var(--bg-raised)" strokeWidth={1.5} />
+              ))}
         </g>
       ))}
     </svg>
@@ -482,6 +500,7 @@ export function TrendChart({
   format,
   height = 200,
   pointRadius = 0,
+  connectGap = 0,
   areas = true,
   summary,
   cursor: cursorIndex,
@@ -492,6 +511,8 @@ export function TrendChart({
   format: (value: number) => string;
   height?: number;
   pointRadius?: number;
+  /** Max consecutive empty buckets to bridge visually (e.g. discrete probe cadence). */
+  connectGap?: number;
   /** Gradient areas under the lines; turn off when many lines overlap. */
   areas?: boolean;
   summary: string;
@@ -540,6 +561,7 @@ export function TrendChart({
               width={width}
               gradient={gradient}
               pointRadius={pointRadius}
+              connectGap={connectGap}
               areas={areas}
             />
             <TrendOverlay

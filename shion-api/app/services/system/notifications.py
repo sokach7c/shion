@@ -8,19 +8,19 @@ from functools import partial
 from typing import Protocol
 
 from loguru import logger
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, update
 
-from app.common.errors import Conflict, Invalid, NotFound
+from app.common.errors import Invalid, Unavailable, UpstreamError
 from app.common.urls import http_url
 from app.core.database import Database
 from app.core.safe_fetch import FetchError, post_json
-from app.models import Notification, Task
+from app.models import Notification
 from app.models.base import new_uuid, utc_now
 from app.schemas.persistent_settings import NotificationConfig
 from app.services.system import settings as settings_service
-from app.services.system.tasks import TaskFailure, TaskState
+from app.services.system.tasks import TaskState
 
+DRAIN_TIMEOUT = 5
 CATEGORY_SETTINGS = {
     "alert": "alert_notifications_enabled",
     "offline": "offline_notifications_enabled",
@@ -34,7 +34,6 @@ SUPPRESSION_LABELS = {
     "event_closed": "规则或资源变更，告警已关闭",
     "trigger_suppressed": "触发通知已跳过，不单独发送恢复通知",
     "registration_failed": "告警通知渲染或登记失败",
-    "recovery_dispatched": "恢复通知已开始投递，不补发过期的触发通知",
 }
 
 
@@ -62,26 +61,12 @@ def suppression_reason(config, category):
     return None
 
 
-def delivery_info(notice, task, processed=False):
+def delivery_info(notice, processed=False):
     if notice is None:
-        return {"status": "unknown" if processed else "pending", "reason": None, "task_id": None, "sent_at": None}
-    status = (
-        "sent"
-        if notice.sent_at
-        else "suppressed"
-        if notice.suppressed_reason
-        else task.status
-        if task and task.status != "succeeded"
-        else "unknown"
-        if task
-        else "pending"
-    )
+        return {"status": "unknown" if processed else "pending", "reason": None, "sent_at": None}
     return {
-        "status": status,
-        "reason": SUPPRESSION_LABELS.get(notice.suppressed_reason)
-        if notice.suppressed_reason
-        else (task.error_message if task else None),
-        "task_id": notice.task_id,
+        "status": notice.delivery_status,
+        "reason": SUPPRESSION_LABELS.get(notice.suppressed_reason, notice.delivery_error),
         "sent_at": notice.sent_at,
     }
 
@@ -103,69 +88,41 @@ class BarkChannel:
 
 
 class NotificationState:
-    """Bark 等外部通知：全局设置（敏感值加密）、通知记录与投递任务。"""
-
     def __init__(self, db: Database, tasks: TaskState):
         self.db = db
-        self.tasks = tasks
-        self.delivery_lock = asyncio.Lock()
+        self.closing = False
+        self.in_flight: set[str] = set()
+        self.pending_tasks: set[asyncio.Task] = set()
         self.channels: dict[str, Channel] = {"bark": BarkChannel()}
-        tasks.register(
-            "notification.bark",
-            partial(bark, self),
-            label="Bark 通知投递",
-            retryable=True,
-            scope=lambda payload: payload.get("notification_id", ""),
-            attach=attach_delivery,
-        )
         tasks.on_unfinished(partial(task_unfinished, self))
 
 
-async def attach_delivery(db: AsyncSession, row):
-    """投递任务关联通知记录；已发送、已按策略跳过或已结束告警的触发通知不补发。"""
-    notice = await db.get(Notification, row.payload["notification_id"])
-    if notice is None or notice.channel != "bark":
-        raise NotFound("Bark 通知不存在")
-    if notice.sent_at is not None:
-        raise Conflict("通知已经发送")
-    if notice.suppressed_reason:
-        raise Conflict("该通知已按策略跳过，不支持补发")
-    notice.task_id = row.id
-
-
 async def task_unfinished(state: NotificationState, task_id, kind, title, body):
-    if kind != "notification.bark" and not state.tasks.closing:  # 不递归推送投递失败
-        await deliver(
-            state,
-            await notify(state, task_id, title, body, "error", category="task", target_id=task_id),
-        )
+    if not state.closing:
+        ids = await notify(state, task_id, title, body, "error", category="task", target_id=task_id)
+        await deliver(state, ids)
+
+
+async def close(state: NotificationState):
+    state.closing = True
+    if state.pending_tasks:
+        _, unfinished = await asyncio.wait(state.pending_tasks, timeout=DRAIN_TIMEOUT)
+        for task in unfinished:
+            task.cancel()
+        await asyncio.gather(*unfinished, return_exceptions=True)
 
 
 async def recover(state: NotificationState):
-    """进程启动：尚未创建投递任务的 Bark 通知记为中断，需人工重试。"""
     async with state.db.session(write=True) as session:
-        for notice in await session.scalars(
-            select(Notification).where(
-                Notification.channel == "bark",
-                Notification.task_id.is_(None),
+        await session.execute(
+            update(Notification)
+            .where(
+                Notification.delivery_status == "pending",
                 Notification.sent_at.is_(None),
                 Notification.suppressed_reason.is_(None),
             )
-        ):
-            task = Task(
-                kind="notification.bark",
-                source="system",
-                status="interrupted",
-                payload={"notification_id": notice.id},
-                result={},
-                lock_key=f"notification.bark:{notice.id}",
-                finished_at=utc_now(),
-                error_code="process_interrupted",
-                error_message="投递尚未开始，需人工重试",
-            )
-            session.add(task)
-            await session.flush()
-            notice.task_id = task.id
+            .values(delivery_status="failed", delivery_error="服务重启，投递中断")
+        )
 
 
 async def notify(
@@ -201,74 +158,80 @@ async def notify(
                 resource=category,
                 target_id=target_id,
                 suppressed_reason=reason,
+                delivery_status="suppressed" if reason else "pending",
             )
             session.add(row)
             await session.flush()
-        return [row.id] if not row.sent_at and not row.task_id and not row.suppressed_reason else []
+        return [row.id] if row.delivery_status == "pending" else []
 
 
-async def bark(state: NotificationState, payload):
-    # 同一进程内串行完成外部投递与确认，避免人工重试与恢复消息交错。
-    async with state.delivery_lock:
-        return await send_bark(state, payload)
-
-
-async def send_bark(state: NotificationState, payload):
-    notification_id = payload["notification_id"]
-    logger.debug("Bark 投递开始：通知={}", notification_id)
-    config = await settings(state, reveal=True)
-    async with state.db.session(write=True) as session:
-        notice = await session.get(Notification, notification_id)
-        if notice is None:
-            raise TaskFailure("bark_notification_missing", "待投递的通知记录已不存在")
-        if notice.sent_at:
-            return {"message": "通知已获发送确认"}
-        category = notice.resource or ("alert" if notice.event_key.startswith("alert:") else "task")
-        reason = notice.suppressed_reason or suppression_reason(config, category)
-        if reason:
-            notice.suppressed_reason = reason
-            return {"message": SUPPRESSION_LABELS[reason], "suppressed": True}
-        try:
-            data = {"title": message_text(notice.title, 200), "body": message_text(notice.body, 10000)}
-        except ValueError as exc:
-            raise TaskFailure("bark_empty_or_invalid_message", "通知标题或正文为空或格式无效，已阻止发送") from exc
-        channel = notice.channel
+async def send_bark(state: NotificationState, notification_id: str) -> str | None:
+    """Return a safe explanation for an unsuccessful delivery. Never replay a terminal outcome."""
+    error = reason = None
     try:
-        await state.channels[channel].send(data, config)
+        async with state.db.session() as session:
+            notice = await session.get(Notification, notification_id)
+            if not notice or notice.delivery_status != "pending":
+                return "通知已处理或不存在"
+            config = (
+                await settings_service.read_in_session(session, "notifications.config", NotificationConfig)
+            ).model_dump()
+            category = notice.resource or ("alert" if notice.event_key.startswith("alert:") else "task")
+            reason = notice.suppressed_reason or suppression_reason(config, category)
+            channel, title, body = notice.channel, notice.title, notice.body
+        if not reason:
+            data = {"title": message_text(title, 200), "body": message_text(body, 10000)}
+            await state.channels[channel].send(data, config)
+    except asyncio.CancelledError:
+        await save_outcome(state, notification_id, error="服务关闭，投递中断")
+        raise
     except FetchError as exc:
-        raise TaskFailure(exc.code, exc.safe_detail) from exc
-    except ValueError as exc:
-        raise TaskFailure("bark_rejected", "Bark 服务拒绝投递，请检查设备密钥及服务端状态") from exc
-    logger.debug("Bark 投递已获确认：通知={}", notification_id)
+        error = exc.safe_detail
+    except ValueError:
+        error = "Bark 投递被拒绝，请检查通知内容、设备密钥及服务端状态"
+    except Exception as exc:
+        logger.warning("Bark 投递失败：通知={} 异常={}", notification_id, type(exc).__name__)
+        error = "Bark 投递失败，请检查网络与通知配置"
+    await save_outcome(state, notification_id, reason=reason, error=error)
+    return SUPPRESSION_LABELS.get(reason, "通知已跳过") if reason else error
+
+
+async def save_outcome(state: NotificationState, notification_id: str, *, reason=None, error=None):
     async with state.db.session(write=True) as session:
         notice = await session.get(Notification, notification_id)
-        if notice:
-            notice.sent_at = utc_now()
-    logger.debug("Bark 投递状态已保存：通知={}", notification_id)
-    return {"message": "通知已发送"}
+        if notice and notice.delivery_status == "pending":
+            notice.delivery_status = "suppressed" if reason else "failed" if error else "sent"
+            notice.suppressed_reason = reason
+            notice.delivery_error = error
+            if notice.delivery_status == "sent":
+                notice.sent_at = utc_now()
 
 
-async def send_test(state: NotificationState, actor, log):
+async def send_test(state: NotificationState):
+    if state.closing:
+        raise Unavailable("服务正在关闭")
     ids = await notify(state, new_uuid(), "Shion 测试通知", "通知渠道连接测试。", test=True)
-    deliveries = await deliver(state, ids, actor=actor, log=log)
-    if not deliveries:
-        raise Invalid("未创建 Bark 测试投递，请核对通知配置")
-    return deliveries[0]
+    if error := await send_bark(state, ids[0]):
+        raise UpstreamError(error, code="bark_delivery_failed")
+    return {"message": "测试通知已发送"}
 
 
-async def deliver(state: NotificationState, ids, actor=None, log=None):
-    result = []
+async def deliver(state: NotificationState, ids):
+    def finished(notice_id, task):
+        state.in_flight.discard(notice_id)
+        state.pending_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Bark 投递状态保存失败：通知={}", notice_id)
+
+    if state.closing:
+        return
     for notice_id in ids:
-        task_id = await state.tasks.enqueue(
-            "notification.bark",
-            "request" if actor else "system",
-            actor=actor,
-            log=log,
-            payload={"notification_id": notice_id},
-        )
-        result.append(task_id)
-        state.tasks.launch(task_id)
-    return result
+        if notice_id in state.in_flight:
+            continue
+        state.in_flight.add(notice_id)
+        task = asyncio.create_task(send_bark(state, notice_id))
+        state.pending_tasks.add(task)
+        task.add_done_callback(partial(finished, notice_id))
 
 
 async def settings(state: NotificationState, reveal=False):

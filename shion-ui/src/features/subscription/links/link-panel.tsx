@@ -41,10 +41,8 @@ export function SubscriptionLinkPanel({
   expiresAt,
   publicUrlConfigured = true,
   hasPlan = true,
-  readVersion = 0,
   onRotate,
   onRenew,
-  refreshLabel = '刷新用量',
 }: {
   formats: SubscriptionFormat[];
   expiresAt?: string | null;
@@ -63,9 +61,6 @@ export function SubscriptionLinkPanel({
   const [qrUrl, setQrUrl] = useState('');
   const [pendingAction, setPendingAction] = useState<'renew' | 'rotate' | null>(null);
   const changing = pendingAction !== null;
-  const [unconfirmedAt, setUnconfirmedAt] = useState<number | null>(null);
-  // 显式重新读取成功的新快照，可解除上次操作结果不明时的保护。
-  const blocked = unconfirmedAt !== null && readVersion <= unconfirmedAt;
   const actionLock = useRef(false);
   const selected = formats.find((format) => format.target === target) ?? formats[0];
   const expiring = expiresAt !== undefined;
@@ -93,7 +88,7 @@ export function SubscriptionLinkPanel({
     };
   }, [expiring, expiresAt]);
   const expired = expiring && expiresAt !== null && Date.parse(expiresAt) <= clock;
-  const available = Boolean(selected && hasPlan && !changing && !blocked && !expired);
+  const available = Boolean(selected && hasPlan && !changing && !expired);
   function expiredNow() {
     if (!expiring) return false;
     const now = Date.now();
@@ -122,21 +117,18 @@ export function SubscriptionLinkPanel({
     setMessage('正在打开 sing-box。没有弹出时，请在客户端中新建远程配置并粘贴地址。');
   }
   async function rotate() {
-    if (!onRotate || actionLock.current || !hasPlan || blocked || expiredNow()) return;
+    if (!onRotate || actionLock.current || !hasPlan || expiredNow()) return;
     actionLock.current = true;
     setPendingAction('rotate');
-    setUnconfirmedAt(Date.now());
     setQrUrl('');
     setManualCopy('');
     setMessage('');
     setActionError('');
     try {
       await onRotate();
-      setUnconfirmedAt(null);
       setMessage('外链已刷新，旧地址已失效，请在客户端中更新地址。');
     } catch (error) {
-      setUnconfirmedAt(Date.now());
-      setActionError(`${errorMessage(error, '刷新结果未确认')}。请点击“${refreshLabel}”确认最新地址。`);
+      setActionError(errorMessage(error, '刷新外链失败，请稍后重试。'));
     } finally {
       setPendingAction(null);
       actionLock.current = false;
@@ -146,30 +138,27 @@ export function SubscriptionLinkPanel({
     if (!onRenew || actionLock.current || !hasPlan || !expired) return;
     actionLock.current = true;
     setPendingAction('renew');
-    setUnconfirmedAt(Date.now());
     setQrUrl('');
     setManualCopy('');
     setMessage('');
     setActionError('');
     try {
       await onRenew();
-      setUnconfirmedAt(null);
       setMessage('订阅已重新启用，地址不变，无需重新导入。');
     } catch (error) {
-      setUnconfirmedAt(Date.now());
-      setActionError(`${errorMessage(error, '重新启用结果未确认')}。请点击“${refreshLabel}”确认有效期后再操作。`);
+      setActionError(errorMessage(error, '重新启用失败，请稍后重试。'));
     } finally {
       setPendingAction(null);
       actionLock.current = false;
     }
   }
-  const showQr = Boolean(qrUrl && qrUrl === selected?.url && hasPlan && !expired && !blocked);
-  const manualOpen = Boolean(manualCopy && manualCopy === selected?.url && hasPlan && !expired && !blocked);
+  const showQr = Boolean(qrUrl && qrUrl === selected?.url && hasPlan && !expired);
+  const manualOpen = Boolean(manualCopy && manualCopy === selected?.url && hasPlan && !expired);
   const qrFits = Boolean(selected && fitsQrCode(selected.url));
   const canClashImport = Boolean(selected && supportsClashImport(selected.target));
   const canSingboxImport = Boolean(selected && supportsSingboxImport(selected.target));
   const masked = expired || pendingAction === 'renew';
-  const currentError = blocked ? actionError : '';
+  const currentError = actionError;
   const expiryDate = expiring && expiresAt ? formatDateTime(expiresAt) : '';
   const expiryText = !expiring
     ? ''
@@ -195,7 +184,7 @@ export function SubscriptionLinkPanel({
                   variant="destructive"
                   onConfirm={rotate}
                   trigger={
-                    <Button size="sm" variant="ghost" className="gap-1.5" disabled={changing || !hasPlan || blocked}>
+                    <Button size="sm" variant="ghost" className="gap-1.5" disabled={changing || !hasPlan}>
                       {icon(RotateCcw)}刷新外链
                     </Button>
                   }
@@ -240,7 +229,7 @@ export function SubscriptionLinkPanel({
                 <FieldLabel htmlFor={`${id}-url`}>订阅地址</FieldLabel>
                 <Input
                   id={`${id}-url`}
-                  value={blocked || expired || !hasPlan ? '' : selected.url}
+                  value={expired || !hasPlan ? '' : selected.url}
                   readOnly
                   autoComplete="off"
                   spellCheck={false}
@@ -319,7 +308,7 @@ export function SubscriptionLinkPanel({
           </p>
         )}
         {currentError && !masked && (
-          <Notice tone="error" title="操作结果未确认">
+          <Notice tone="error" title="操作失败">
             {currentError}
           </Notice>
         )}
@@ -363,7 +352,7 @@ export function SubscriptionLinkPanel({
         url={qrUrl}
         qrTitle="订阅地址二维码"
         hint="二维码含个人访问凭据，请勿公开分享。刷新外链后需重新扫码。"
-        retainContent={hasPlan && !expired && !blocked}
+        retainContent={hasPlan && !expired}
       />
 
       <ManualCopyDialog
@@ -373,7 +362,7 @@ export function SubscriptionLinkPanel({
         title="手动复制订阅地址"
         description="浏览器未允许自动复制，请手动复制下方地址。地址含个人访问凭据。"
         ariaLabel="个人订阅地址"
-        retainContent={hasPlan && !expired && !blocked}
+        retainContent={hasPlan && !expired}
       />
     </section>
   );

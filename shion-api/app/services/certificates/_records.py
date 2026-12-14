@@ -11,7 +11,6 @@ from app.common.errors import Conflict, Invalid, NotFound
 from app.models import (
     Certificate,
     CertificateDnsCredential,
-    CertificateExecution,
     CertificateTarget,
     CertificateVersion,
     Client,
@@ -36,13 +35,7 @@ async def get(session: AsyncSession, cid):
     return row
 
 
-async def idle(session: AsyncSession, cid, *, deploying=True):
-    if deploying and await session.scalar(
-        select(CertificateExecution.id)
-        .join(CertificateVersion, CertificateVersion.id == CertificateExecution.version_id)
-        .where(CertificateVersion.certificate_id == cid, CertificateExecution.status == "unknown")
-    ):
-        raise Conflict("证书部署结果待确认，请先核对回执")
+async def idle(session: AsyncSession, cid):
     if await session.scalar(
         select(Task.id).where(
             Task.lock_key.in_([f"certificates.issue:{cid}", f"certificates.deploy:{cid}"]), Task.status.in_(ACTIVE)

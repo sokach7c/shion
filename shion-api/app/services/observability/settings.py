@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.errors import Conflict, Invalid
 from app.core.database import Database
 from app.models import Client
 from app.models.base import new_id
-from app.models.metric_store import MetricIngestState
+from app.models.metric_store import MetricIngestState, MetricSeries
 from app.schemas.metric_store import MetricPolicySettings, MetricRetentionSettings, MetricStorageSettings
 from app.schemas.metrics import ProbeSetting
 from app.schemas.monitoring import MonitoringSettings
@@ -94,6 +94,27 @@ async def update_sampling(state: MetricsState, payload):
         await write_in_session(session, "monitoring", saved)
         if changed:
             await invalidate(session)
+            shortened_clocks = {
+                clock
+                for clock, field in (
+                    ("speed", "speed_interval_seconds"),
+                    ("system", "system_interval_seconds"),
+                    ("probe", "probe_interval_seconds"),
+                )
+                if getattr(payload, field) < getattr(previous, field)
+            }
+            if shortened_clocks:
+                names = [
+                    name
+                    for name, spec in METRICS.items()
+                    if spec.kind == "gauge" and spec.sample_clock in shortened_clocks
+                ]
+                if names:
+                    await session.execute(
+                        update(MetricSeries)
+                        .where(MetricSeries.metric_name.in_(names), MetricSeries.status == "ok")
+                        .values(status="pending")
+                    )
     if changed:
         await state.transport.probe_changed()
     return saved

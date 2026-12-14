@@ -1,17 +1,13 @@
 """Monitoring console projections and the separately authenticated probe ingress."""
 
-import binascii
 from typing import Literal
 
-from cryptography.exceptions import InvalidTag
-from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, Query
 from pydantic import AwareDatetime
 
 from app.api.audit import AuditedRoute
 from app.api.response import ok
-from app.api.v1.deps import DatabaseDep, MetricsStateDep, TransportDep, require_admin
-from app.common.errors import Invalid
+from app.api.v1.deps import DatabaseDep, MetricsStateDep, require_admin
 from app.schemas import metrics as dto
 from app.schemas import monitoring as monitor
 from app.schemas.ids import ID
@@ -27,7 +23,6 @@ router = APIRouter(
 settings_router = APIRouter(
     tags=["monitoring"], prefix="/settings/monitoring", route_class=AuditedRoute, dependencies=[Depends(require_admin)]
 )
-remote_router = APIRouter(tags=["agent-probe"], prefix="/remote/probe")
 
 
 @settings_router.get("", response_model=ApiResponse[MonitoringSettings])
@@ -174,12 +169,3 @@ async def user_traffic_history(
     end: AwareDatetime | None = None,
 ):
     return ok(await users.user_traffic_history(db, user_id, range, start=start, end=end))
-
-
-@remote_router.post("/{action}", response_class=Response)
-async def report(transport: TransportDep, action: Literal["sync", "applied", "epoch", "report"], request: Request):
-    try:
-        body, headers = await transport.report(request, "probe/" + action)
-    except (ValueError, KeyError, TypeError, InvalidTag, binascii.Error):
-        raise Invalid("探针消息格式或加密内容无效", code="invalid_probe_message") from None
-    return Response(body, headers=headers, media_type="application/octet-stream")

@@ -10,7 +10,7 @@ from app.core.database import Database
 from app.models import Client, InboundIdentity, User, XrayVersion
 from app.models.plans import ClientAuthorization, PlanUsage, UserCredential, UserInbound
 from app.models.storage_types import utc_timestamp
-from app.services.plans import service
+from app.services.plans import relays, service
 from app.services.plans.access import grants, validate_capacity
 from app.services.subscription import short_links
 from app.services.xray import service as xray_service
@@ -58,6 +58,8 @@ async def save(runtime, uid, data):
         inbound = next((i for i in version.editor["inbounds"] if i["id"] == eid), None) if version else None
         if not client or not inbound or inbound["protocol"] not in service.PROTOCOLS:
             raise Invalid("入站不存在或不支持用户授权")
+        payload = data.model_dump()
+        await relays.validate(session, [payload])
         identity = await session.scalar(
             select(InboundIdentity).where(InboundIdentity.client_id == cid, InboundIdentity.editor_id == eid)
         )
@@ -74,7 +76,6 @@ async def save(runtime, uid, data):
             row = UserInbound(user_id=uid, inbound_id=identity.id)
             session.add(row)
         previous = datetime.fromisoformat(row.updated_at) if row.updated_at else None
-        payload = data.model_dump()
         values = {key: payload[key] for key in (*service.ASSIGN_FIELDS, *service.RULE_FIELDS, "enabled")}
         for key, value in service.limit_columns(values).items():
             setattr(row, key, utc_timestamp(value) if isinstance(value, datetime) else value)
@@ -123,10 +124,6 @@ async def source_bindings(db: Database, xray, uid, key, *, after="", binding=Non
         if not await grants(session, uid=uid, inbound_ids=[identity.id]):
             raise NotFound("用户没有该入站授权")
         authorization = await session.scalar(select(ClientAuthorization).where(ClientAuthorization.client_id == cid))
-        if not authorization or "ip_policy_version" not in authorization.report:
-            raise Conflict("等待 Agent 上报来源 IP 限制能力")
-        if authorization.report["ip_policy_version"] != 1:
-            raise Conflict("请升级 Agent 以管理来源 IP")
         payload = {
             "user_id": uid,
             "inbound_id": identity.id,
@@ -134,8 +131,7 @@ async def source_bindings(db: Database, xray, uid, key, *, after="", binding=Non
             "after": after,
             "binding": binding or "",
         }
-        source_geoip = authorization.report.get("source_geoip") is True
-        revision = authorization.revision
+        revision = authorization.revision if authorization else ""
     try:
         async with xray_service.lock(xray, cid):
             result = await xray_service.send_managed(xray, cid, {"kind": "source_ips", "payload": payload}, timeout=10)
@@ -150,7 +146,6 @@ async def source_bindings(db: Database, xray, uid, key, *, after="", binding=Non
     if binding:
         return {"binding": binding}
     return {
-        "source_geoip": source_geoip,
         "missing_geoip": result.get("missing_geoip"),
         "confirmed": not result.get("missing_geoip") and result.get("applied_revision") == revision,
         "ip_limit": result.get("ip_limit"),

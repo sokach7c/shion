@@ -1,6 +1,5 @@
 import {
   Building02Icon as Building2,
-  GlobeIcon as Globe,
   InternetIcon as Internet,
   Route01Icon as Route,
   TagsIcon as Tags,
@@ -33,12 +32,9 @@ import {
   type BillingCycle,
   type Client,
   type ClientConfig,
-  type ConnectionMode,
   type Currency,
   configOf,
-  connectionModeLabels,
   emptyConfig,
-  needsAgentAddress,
   normalizeClientDomain,
 } from '@/services/clients/model';
 import { useLiveClients } from '@/services/clients/queries';
@@ -60,8 +56,6 @@ type Draft = {
   purchaseDate: string;
   expiresAt: string;
   autoRenew: boolean;
-  connectionMode: ConnectionMode;
-  agentAddress: string;
   showIpv6: boolean;
   enabled: boolean;
   trafficLimit: string;
@@ -139,8 +133,6 @@ function toDraft(config: ClientConfig): Draft {
     purchaseDate: config.purchaseDate ?? '',
     expiresAt: config.expiresAt.slice(0, 10),
     autoRenew: config.autoRenew,
-    connectionMode: config.connectionMode,
-    agentAddress: config.agentAddress,
     showIpv6: config.showIpv6,
     enabled: config.enabled,
     trafficLimit: config.trafficLimitBytes == null ? '0' : bytesToGiB(config.trafficLimitBytes),
@@ -148,15 +140,6 @@ function toDraft(config: ClientConfig): Draft {
     resetDay: String(config.trafficResetDay),
     countMode: config.trafficCountMode,
   };
-}
-
-function validHttpUrl(text: string) {
-  try {
-    const url = new URL(text);
-    return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password;
-  } catch {
-    return false;
-  }
 }
 
 const datePattern = /^\d{4}-\d{2}-\d{2}$/;
@@ -169,13 +152,6 @@ function parse(draft: Draft, initial: ClientConfig): { value?: ClientConfig } & 
     domain = normalizeClientDomain(draft.domain);
   } catch (error) {
     return { field: 'domain', message: errorMessage(error, '域名无效') };
-  }
-  const address = draft.agentAddress.trim();
-  if (needsAgentAddress(draft.connectionMode) && !address) {
-    return { field: 'agentAddress', message: 'HTTP 或 Pull 模式必须填写探针管理地址。' };
-  }
-  if (address && !validHttpUrl(address)) {
-    return { field: 'agentAddress', message: '管理地址必须是不含凭据的 HTTP(S) 地址。' };
   }
   const bandwidth = draft.bandwidth.trim() || null;
   if (
@@ -243,8 +219,6 @@ function parse(draft: Draft, initial: ClientConfig): { value?: ClientConfig } & 
       purchaseDate: draft.purchaseDate || null,
       expiresAt,
       autoRenew: draft.autoRenew,
-      connectionMode: draft.connectionMode,
-      agentAddress: address,
       showIpv6: draft.showIpv6,
       enabled: draft.enabled,
       trafficLimitBytes,
@@ -312,7 +286,6 @@ function ServerConfigForm({
     }
   }
 
-  const addressRequired = needsAgentAddress(draft.connectionMode);
   const footer = !draft.enabled
     ? '已停用：探针将被拒绝接入，远端服务不受影响。'
     : `${server ? '保存客户端资产与接入配置' : '保存后生成探针安装命令'}`;
@@ -324,7 +297,7 @@ function ServerConfigForm({
           title={server ? `编辑 ${server.name}` : '接入新客户端'}
           description={
             server
-              ? '配置客户端记录、接入方式、流量周期。系统信息由探针上报，无需手动填写。'
+              ? '配置客户端记录和流量周期。系统信息由探针上报，无需手动填写。'
               : '确认名称即可接入，其他配置已填好默认值，需要时展开调整；系统与硬件信息由探针首次上报。'
           }
         />
@@ -513,8 +486,8 @@ function ServerConfigForm({
           </ComposeSection>
 
           <ComposeSection
-            label="连接与接入"
-            help="连接域名用于分享链接与订阅；探针优先使用主动建立的加密 WebSocket 通道，HTTP / Pull 模式需要填写管理地址，生产环境应使用 HTTPS 或可信专网。"
+            label="连接域名"
+            help="探针通过 WebSocket 主动连接主控。"
             aside={
               <StatusToggle
                 checked={draft.showIpv6}
@@ -539,36 +512,6 @@ function ServerConfigForm({
               />
               <p className="text-12 text-fg-3">分享链接和订阅优先使用此域名，留空使用 IP；只填域名，不含协议或端口。</p>
             </div>
-            <Sentence>
-              <span>连接模式</span>
-              <SelectMenu
-                value={draft.connectionMode}
-                onChange={(value) => set('connectionMode', value)}
-                options={(Object.keys(connectionModeLabels) as ConnectionMode[]).map((mode) => ({
-                  value: mode,
-                  label: connectionModeLabels[mode],
-                }))}
-                ariaLabel="连接模式"
-                className="h-7 w-auto px-2"
-              />
-            </Sentence>
-            <IconInput
-              icon={Globe}
-              type="url"
-              value={draft.agentAddress}
-              onChange={(e) => set('agentAddress', e.target.value)}
-              maxLength={2048}
-              placeholder={
-                addressRequired
-                  ? '探针管理地址（必填），如 https://192.0.2.1:23889'
-                  : '探针管理地址（可选），如 https://192.0.2.1:23889'
-              }
-              aria-label="探针管理地址"
-              aria-required={addressRequired}
-              spellCheck={false}
-              inputClassName="font-mono text-12"
-              aria-invalid={bad('agentAddress')}
-            />
           </ComposeSection>
 
           <ComposeSection

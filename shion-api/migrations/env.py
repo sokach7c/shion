@@ -43,7 +43,7 @@ def run_migrations(connection):
 
 async def run_async_migrations():
     options = context.get_x_argument(as_dictionary=True)
-    settings = load_config(options.get("config"))
+    settings = load_config(options.get("env_file"))
     database = Database(settings.database, settings.server.data_dir)
     try:
         database.prepare_data_directory()

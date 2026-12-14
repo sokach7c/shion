@@ -188,7 +188,7 @@ class ContractTests(TestCase):
 
 
 class SettingsAuditTests(IsolatedAsyncioTestCase):
-    async def test_notification_test_keeps_audit_action_actor_and_accepted_status(self):
+    async def test_notification_test_keeps_audit_action_actor_and_success_status(self):
         app = FastAPI()
         app.include_router(system_settings.router, prefix="/api/v1")
         notifier = Mock()
@@ -207,7 +207,7 @@ class SettingsAuditTests(IsolatedAsyncioTestCase):
 
         async def send(*args):
             order.append("send")
-            return "123"
+            return {"message": "测试通知已发送"}
 
         app.dependency_overrides[deps.require_admin] = authorized
         with (
@@ -218,13 +218,13 @@ class SettingsAuditTests(IsolatedAsyncioTestCase):
         ):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
                 response = await http.post("/api/v1/settings/notifications/test")
-        self.assertEqual(response.status_code, 202)
-        self.assertEqual(response.json()["data"], {"task_id": "123"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"], {"message": "测试通知已发送"})
         self.assertEqual(order, ["auth", "audit", "send"])
         self.assertEqual(intent.call_args.kwargs["action"], "settings.notifications.test.create")
         self.assertEqual(intent.call_args.kwargs["actor_id"], "1")
-        delivery.assert_awaited_once_with(notifier, "1", "99")
-        complete.assert_awaited_once_with(None, "99", "pending", 202, actor=None)
+        delivery.assert_awaited_once_with(notifier)
+        complete.assert_awaited_once_with(None, "99", "succeeded", 200, actor=None)
 
 
 class ResponseHeaderTests(IsolatedAsyncioTestCase):

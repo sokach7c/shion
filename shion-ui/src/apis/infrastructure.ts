@@ -19,18 +19,7 @@ export type Task = RecordBase & {
   finished_at: string | null;
 };
 
-export type Notification = RecordBase & {
-  title: string;
-  body: string;
-  channel: 'site' | 'bark';
-  level: string;
-  read_at: string | null;
-  sent_at: string | null;
-  delivery_status: string;
-  delivery_reason: string | null;
-  suppressed_reason: string | null;
-  task_id: string | null;
-};
+export type Notification = Dto<'DeliveryRecord'>;
 
 export function listRecordsApi<T>(
   path: string,

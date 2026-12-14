@@ -183,6 +183,7 @@ function ResourcePanel(props: PanelProps) {
       rows={rows}
       series={spec.series}
       format={percent}
+      connectGap={view === 'storage' ? 1 : 0}
       state={props.groups.system ? queryState(query) : {}}
       empty={props.groups.system ? '此范围暂无系统采样' : '系统监控未开启，可在系统设置的监控采集中开启'}
       footnote={historyNote(query.data)}
@@ -350,6 +351,9 @@ function ProbePanel(props: PanelProps) {
       sent,
     };
   });
+  const stepMs = query.data?.resolution_ms ?? 60_000;
+  // 三网探测周期上限 300s，桥接 ≤ 6 分钟空档以兼容高周期抖动及改频过渡期，长时段断采仍断开。
+  const probeConnectGap = Math.max(1, Math.ceil(360_000 / stepMs));
   const stepText = resolutionLabel(query.data?.resolution_ms);
   return (
     <ChartPanel
@@ -375,6 +379,8 @@ function ProbePanel(props: PanelProps) {
       rows={rows}
       series={series}
       format={measure === 'latency' ? millis : percent}
+      pointRadius={rows.length <= 24 ? 2.5 : 0}
+      connectGap={probeConnectGap}
       state={props.groups.probe ? queryState(query) : {}}
       empty={
         props.groups.probe ? '此范围暂无三网探测，请确认已配置探测省份' : '三网监控未开启，可在系统设置的监控采集中开启'

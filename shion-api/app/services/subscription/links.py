@@ -12,13 +12,15 @@ def export_protocols(inbound):
     return ("hysteria2" if protocol == "hysteria" else protocol,)
 
 
-def share_links(inbound, credential, host, names):
+def share_links(inbound, credential, host, names, *, port=None, sni_fallback=None):
     name = names[export_protocols(inbound)[0]]
     protocol = inbound["protocol"]
     address = f"[{host}]" if ":" in host else host
-    endpoint = f"{address}:{inbound['port']}"
+    port = inbound["port"] if port is None else port
+    endpoint = f"{address}:{port}"
     transport = inbound.get("transport", {})
     tls = inbound.get("tls", {})
+    tls_sni = tls.get("serverName") or (sni_fallback or "")
     reality = inbound.get("reality", {})
     security = inbound.get("security", "none")
     stream = {"type": transport.get("network", "tcp"), "path": transport.get("path"), "host": transport.get("host")}
@@ -28,7 +30,7 @@ def share_links(inbound, credential, host, names):
         stream["mode"] = transport.get("mode")
     secure = {"security": security}
     if security == "tls":
-        secure.update(sni=tls.get("serverName"), alpn=",".join(tls.get("alpn", [])))
+        secure.update(sni=tls_sni, alpn=",".join(tls.get("alpn", [])))
     elif security == "reality":
         if not reality.get("publicKey") or not reality.get("serverNames") or not reality["serverNames"][0]:
             raise ValueError("REALITY 缺少客户端公钥或服务名")
@@ -66,7 +68,7 @@ def share_links(inbound, credential, host, names):
             "v": "2",
             "ps": name,
             "add": host,
-            "port": str(inbound["port"]),
+            "port": str(port),
             "id": credential["id"],
             "aid": "0",
             "scy": "auto",
@@ -75,16 +77,14 @@ def share_links(inbound, credential, host, names):
             "host": transport.get("host", ""),
             "path": transport.get("serviceName" if stream["type"] == "grpc" else "path", ""),
             "tls": "tls" if security == "tls" else "",
-            "sni": tls.get("serverName", ""),
+            "sni": tls_sni if security == "tls" else "",
             "alpn": ",".join(tls.get("alpn", [])),
         }
         return [(protocol, name, "vmess://" + b64(json.dumps(value, ensure_ascii=False, separators=(",", ":"))))]
     if protocol == "trojan":
         return [(protocol, name, url(protocol, quote(credential["password"], safe=""), {**stream, **secure}))]
     if protocol == "hysteria":
-        return [
-            ("hysteria2", name, url("hysteria2", quote(credential["auth"], safe=""), {"sni": tls.get("serverName")}))
-        ]
+        return [("hysteria2", name, url("hysteria2", quote(credential["auth"], safe=""), {"sni": tls_sni}))]
     if protocol == "shadowsocks":
         method = inbound["ss"]["method"]
         password = credential["password"]

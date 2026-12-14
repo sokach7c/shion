@@ -1,6 +1,5 @@
 import {
   ArrowDownWideNarrowIcon as ArrowDownWideNarrow,
-  CopyIcon as Copy,
   FolderTreeIcon as FolderTree,
   ListFilterIcon as ListFilter,
   PauseIcon as Pause,
@@ -54,7 +53,6 @@ const sortLabels: Record<SortKey, string> = {
   price: '月费用',
 };
 
-const INSTALL = '登记客户端后生成专属安装命令';
 const UNGROUPED = '';
 
 function sortClients(rows: Client[], sort: SortKey) {
@@ -88,14 +86,7 @@ function AddClientCard({ index, onCreate }: { index: number; onCreate: () => voi
       <p className="mt-1.5 max-w-64 text-12 leading-4 text-pretty text-fg-3">
         先登记客户端配置，再在客户端上运行探针安装命令，首次上报后自动补全系统信息。
       </p>
-      <code className="mt-4 block w-full max-w-72 truncate rounded-control bg-inset px-2.5 py-2 text-left font-mono text-11 text-fg-2 shadow-[inset_0_0_0_1px_var(--line-subtle)]">
-        {INSTALL}
-      </code>
-      <div className="mt-3 flex items-center gap-1.5">
-        <Button variant="ghost" onClick={onCreate}>
-          <HugeiconsIcon aria-hidden="true" icon={Copy} strokeWidth={1.75} />
-          复制命令
-        </Button>
+      <div className="mt-4 flex items-center gap-1.5">
         <Button variant="outline" onClick={onCreate}>
           <HugeiconsIcon aria-hidden="true" icon={Plus} strokeWidth={1.75} />
           登记客户端

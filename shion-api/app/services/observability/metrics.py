@@ -1,13 +1,12 @@
 """Probe v5 protocol and published Xray inbound metric summaries."""
 
 import asyncio
-import hashlib
 import json
 import time
 from functools import partial
 
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.services.xray.service as _xray_service
@@ -15,7 +14,7 @@ from app.common.errors import Conflict, Forbidden, Invalid, NotFound
 from app.models import Client
 from app.models.base import new_id, utc_now
 from app.models.metric_store import MetricIngestState, MetricRollup, MetricRollupJob, MetricSeries
-from app.schemas.metric_store import PROBE_SCHEMAS, MetricReport, ProbeApplied, ProbeEpoch, ProbeSync
+from app.schemas.metric_store import PROBE_SCHEMAS, MetricReport
 from app.schemas.metrics import ProbeSetting
 from app.services.observability import maintenance
 from app.services.observability.queries import context, display_reset, status, traffic_snapshots
@@ -64,7 +63,6 @@ async def config(state: MetricsState, cid):
 
 
 async def dispatch(state: MetricsState, cid, payload, *, action):
-    # HTTP and encrypted WS share this single Pydantic protocol boundary.
     try:
         message = PROBE_SCHEMAS[action].model_validate(payload)
     except ValidationError:
@@ -79,60 +77,31 @@ async def dispatch(state: MetricsState, cid, payload, *, action):
         if client is None or not client.enabled:
             raise Forbidden("客户端已停用")
         row = await state_in(session, cid)
-        if isinstance(message, ProbeSync):
-            sampling, probes = await settings_in(session), await probes_in(session)
-            return {
-                **reply,
-                "config_revision": row.config_revision,
-                "report_epoch": row.report_epoch,
-                **{
-                    key: sampling[key]
-                    for key in (
-                        "groups",
-                        "user_details",
-                        "speed_interval_seconds",
-                        "report_interval_seconds",
-                        "system_interval_seconds",
-                        "probe_interval_seconds",
-                    )
-                },
-                "targets": targets(probes) if sampling["groups"]["probe"] else [],
-            }
-        if isinstance(message, ProbeEpoch):
-            epoch = str(message.report_epoch)
-            expected = str(message.expected_epoch) if message.expected_epoch else None
-            result = "registered"
-            if row.report_epoch != epoch:
-                if row.report_epoch != expected:
-                    result = "epoch_conflict"
-                else:
-                    row.report_epoch, row.last_sequence, row.payload_hash = epoch, None, None
-                    # A new process cannot inherit the old process's counter baseline.
-                    for series in await session.scalars(select(MetricSeries).where(MetricSeries.entity_id == cid)):
-                        series.status = "pending"
-                        series.counter_epoch = None
-            return {**reply, "report_epoch": epoch, "result": result}
-        if isinstance(message, ProbeApplied):
-            if message.config_revision != row.config_revision:
-                return {**reply, "result": "config_stale"}
-            row.applied_revision = row.config_revision if message.status == "applied" else None
-            row.group_status = {**row.group_status, "apply": message.status}
-            return {**reply, "result": "accepted"}
-    raise Invalid("探针动作无效", code="invalid_probe_action")
+        sampling, probes = await settings_in(session), await probes_in(session)
+        return {
+            **reply,
+            "config_revision": row.config_revision,
+            **{
+                key: sampling[key]
+                for key in (
+                    "groups",
+                    "user_details",
+                    "speed_interval_seconds",
+                    "report_interval_seconds",
+                    "system_interval_seconds",
+                    "probe_interval_seconds",
+                )
+            },
+            "targets": targets(probes) if sampling["groups"]["probe"] else [],
+        }
 
 
 async def report(state: MetricsState, cid, message: MetricReport, reply):
-    reply = {**reply, "report_epoch": str(message.report_epoch), "sequence": message.sequence}
     if state.closing or state.pending >= 64:
         return {**reply, "result": "backpressure"}
     state.pending += 1
     state.drained.clear()
     try:
-        digest = hashlib.sha256(
-            json.dumps(
-                message.model_dump(mode="json", exclude={"request_id"}), sort_keys=True, separators=(",", ":")
-            ).encode()
-        ).hexdigest()
         async with asyncio.timeout(15):
             # One domain scope protects shared labels and rollup jobs on PG as well
             # as SQLite; no network operations or awaits outside SQL in this lock.
@@ -141,19 +110,22 @@ async def report(state: MetricsState, cid, message: MetricReport, reply):
                 if client is None or not client.enabled:
                     raise Forbidden("客户端已停用")
                 row = await state_in(session, cid)
-                if row.report_epoch != str(message.report_epoch):
-                    return {**reply, "result": "epoch_conflict"}
                 if row.config_revision != message.config_revision:
                     return {**reply, "result": "config_stale"}
-                sequence = int(message.sequence)
-                if row.last_sequence == sequence and row.payload_hash == digest:
-                    return {**reply, "result": "duplicate"}
-                if sequence != (row.last_sequence or 0) + 1:
-                    return {**reply, "result": "rejected"}
+                epoch = str(message.report_epoch)
+                if row.report_epoch != epoch:
+                    row.report_epoch = epoch
+                    await session.execute(
+                        update(MetricSeries)
+                        .where(MetricSeries.entity_id == cid)
+                        .values(status="pending", counter_epoch=None)
+                    )
                 await write_report(
                     session, row, message, await settings_in(session), await probes_in(session), int(time.time() * 1000)
                 )
-                row.last_sequence, row.payload_hash, row.committed_at = sequence, digest, utc_now()
+                row.applied_revision = row.config_revision
+                row.group_status = {**row.group_status, "apply": "applied"}
+                row.committed_at = utc_now()
         return {**reply, "result": "accepted"}
     except ValueError:
         return {**reply, "result": "rejected"}

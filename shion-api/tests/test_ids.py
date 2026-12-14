@@ -1,5 +1,6 @@
 """Snowflake ID generator."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -9,60 +10,66 @@ from app.core import ids
 
 
 class SnowflakeTests(TestCase):
-    def test_reservation_covers_five_seconds_and_restart_remains_monotonic(self):
-        now = ids.EPOCH_MS + 100_000
-        with (
-            TemporaryDirectory(dir=Path.cwd()) as directory,
-            patch.object(ids.time, "time_ns", return_value=now * 1_000_000) as clock,
-        ):
-            first = ids.Snowflake(1, Path(directory))
-            try:
-                with patch.object(ids.os, "fsync", wraps=ids.os.fsync) as fsync:
-                    previous = first.next()
-                    for milliseconds in (1000, 2000, 4999):
-                        clock.return_value = (now + milliseconds) * 1_000_000
-                        current = first.next()
-                        self.assertGreater(int(current), int(previous))
-                        previous = current
-                    self.assertEqual(fsync.call_count, 2)  # file + directory, once per reservation
-                self.assertEqual(first.reserved_until, now + ids.LEASE_MS)
-            finally:
-                first.close()
-            second = ids.Snowflake(1, Path(directory))
-            try:
-                self.assertGreater(int(second.next()), int(previous))
-            finally:
-                second.close()
+    def setUp(self):
+        self.now = ids.EPOCH_MS + 100_000
+        self.clock = self.enterContext(patch.object(ids.time, "time_ns", return_value=self.now * 1_000_000))
 
-    def test_many_graceful_restarts_and_real_clock_rollback(self):
-        now = ids.EPOCH_MS + 100_000
-        with (
-            TemporaryDirectory() as directory,
-            patch.object(ids.time, "time_ns", return_value=now * 1_000_000) as clock,
-        ):
-            previous = 0
-            for _ in range(30):
-                generator = ids.Snowflake(2, Path(directory))
-                for _ in range(10):
-                    current = int(generator.next())
-                    self.assertGreater(current, previous)
-                    previous = current
-                generator.close()
-                generator.close()  # Idempotence must not rewrite another worker's state.
-            clock.return_value = (now - ids.MAX_DRIFT_MS - 1) * 1_000_000
-            with self.assertRaisesRegex(RuntimeError, "时钟回拨"):
-                ids.Snowflake(2, Path(directory))
+    def test_sequence_overflow_and_worker_bits(self):
+        generator = ids.Snowflake(1023)
+        first = ((self.now - ids.EPOCH_MS) << 22) | (1023 << 12)
+        self.assertEqual([int(generator.next()) for _ in range(4096)], list(range(first, first + 4096)))
+        self.assertEqual(int(generator.next()), first + (1 << 22))
+        self.clock.return_value = (ids.EPOCH_MS + ids.MAX_TIME) * 1_000_000
+        for _ in range(4095):
+            generator.next()
+        self.assertEqual(int(generator.next()), ids.MAX_ID)
+        with self.assertRaisesRegex(RuntimeError, "时间超出"):
+            generator.next()
 
-    def test_crash_reservation_is_still_skipped(self):
-        now = ids.EPOCH_MS + 100_000
-        with TemporaryDirectory() as directory, patch.object(ids.time, "time_ns", return_value=now * 1_000_000):
-            first = ids.Snowflake(3, Path(directory))
-            previous = first.next()
-            reserved = first.reserved_until
-            first.file_lock.release()  # Simulate exit without close/lease contraction.
-            second = ids.Snowflake(3, Path(directory))
-            try:
-                self.assertGreater(second.last_ms, reserved)
-                self.assertGreater(int(second.next()), int(previous))
-            finally:
-                second.close()
+    def test_rollback_limit_and_process_guard(self):
+        generator = ids.Snowflake(0)
+        previous = int(generator.next())
+        self.clock.return_value = (self.now - ids.MAX_DRIFT_MS) * 1_000_000
+        self.assertEqual(int(generator.next()), previous + 1)
+        self.clock.return_value -= 1_000_000
+        with self.assertRaisesRegex(RuntimeError, "时钟回拨"):
+            generator.next()
+        self.clock.return_value = self.now * 1_000_000
+        self.assertEqual(int(generator.next()), previous + 2)
+        with (
+            patch.object(ids.os, "getpid", return_value=generator.pid + 1),
+            self.assertRaisesRegex(RuntimeError, "跨进程"),
+        ):
+            generator.next()
+        generator.close()
+        with self.assertRaisesRegex(RuntimeError, "已关闭"):
+            generator.next()
+
+    def test_concurrent_generation(self):
+        generator = ids.Snowflake(1)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            values = set(pool.map(lambda _: generator.next(), range(5000)))
+        self.assertEqual(len(values), 5000)
+
+    def test_lifecycle_ignores_legacy_files_and_needs_no_directory(self):
+        with TemporaryDirectory() as directory, patch.object(ids, "_generator", None):
+            root = Path(directory)
+            lease = root / "1.json"
+            lease.write_text("legacy")
+            for worker in (-1, 1024, True):
+                with self.assertRaises(ValueError):
+                    ids.start_ids(worker)
+            ids.start_ids(1, root)
+            self.assertTrue(ids.is_running())
+            self.assertTrue(ids.new_id().isdigit())
+            with self.assertRaises(RuntimeError):
+                ids.start_ids(2)
+            ids.stop_ids()
+            ids.stop_ids()
+            self.assertFalse(ids.is_running())
+            with self.assertRaises(RuntimeError):
+                ids.new_id()
+            ids.start_ids(0)
+            ids.stop_ids()
+            self.assertEqual(list(root.iterdir()), [lease])
+            self.assertEqual(lease.read_text(), "legacy")

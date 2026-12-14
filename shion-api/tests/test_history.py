@@ -63,7 +63,7 @@ class AlertHistoryTests(SQLiteCase):
                         body="内容",
                         resource=category,
                         target_id=eid,
-                        task_id=tid,
+                        delivery_status="sent",
                         created_at=OLD,
                         sent_at=OLD,
                     )
@@ -79,20 +79,21 @@ class AlertHistoryTests(SQLiteCase):
                     body="内容",
                     resource="task",
                     target_id="101",
+                    delivery_status="sent",
                     created_at=OLD,
                     sent_at=OLD,
                 )
             )
 
-    async def test_active_events_preserve_notices_and_tasks_until_recovery_processed(self):
+    async def test_active_events_preserve_notices_independently_of_historical_tasks(self):
         await self.seed()
         state = history.HistoryState(self.db)
         result = await history.retire(state, HistorySettings())
         self.assertEqual(result["notifications"], 3)
-        self.assertEqual(result["tasks"], 2)
+        self.assertEqual(result["tasks"], 4)
         async with self.db.session(write=True) as session:
             self.assertEqual(set(await session.scalars(select(Notification.id))), {"201", "202"})
-            self.assertEqual(set(await session.scalars(select(Task.id))), {"301", "302"})
+            self.assertIsNone(await session.scalar(select(Task.id)))
             firing = await session.get(AlertEvent, "101")
             assert firing
             firing.status, firing.closed_at = "recovered", CLOSED
@@ -100,6 +101,7 @@ class AlertHistoryTests(SQLiteCase):
             notice = await session.get(Notification, "202")
             assert notice
             notice.sent_at, notice.suppressed_reason = None, "channel_disabled"
+            notice.delivery_status = "suppressed"
         self.assertEqual((await history.retire(state, HistorySettings()))["notifications"], 0)
         async with self.db.session(write=True) as session:
             for eid in ("101", "102"):
@@ -107,7 +109,7 @@ class AlertHistoryTests(SQLiteCase):
                 assert row
                 row.recovery_processed = True
         result = await history.retire(state, HistorySettings())
-        self.assertEqual((result["notifications"], result["tasks"]), (2, 2))
+        self.assertEqual((result["notifications"], result["tasks"]), (2, 0))
 
     async def test_old_trigger_still_allows_recovery_after_retirement(self):
         await self.seed()
@@ -121,14 +123,15 @@ class AlertHistoryTests(SQLiteCase):
             event = await session.get(AlertEvent, "101")
             assert event
             event.status, event.closed_at = "recovered", CLOSED
-        with patch.object(tasks, "launch"):
+        with patch.object(notifications, "post_json", return_value={"code": 200}):
             await alerts.notifications(state)
+            await notifications.close(notifier)
         async with self.db.session() as session:
             notice = (
                 await session.scalars(select(Notification).where(Notification.event_key == "alert:101:recovery"))
             ).one()
             self.assertIsNone(notice.suppressed_reason)
-            self.assertIsNotNone(notice.task_id)
+            self.assertEqual(notice.delivery_status, "sent")
             self.assertIn("已上线", notice.body)
             event = await session.get(AlertEvent, "101")
             assert event

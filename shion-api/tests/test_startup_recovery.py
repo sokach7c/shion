@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from support import MemoryCase, required_row
 
 from app.api.v1 import clients as clients_api
-from app.models import Client, ClientRuntime, Log, Task
+from app.models import Log, Task
 from app.services.fleet import releases, transport, upgrades
 from app.services.system import tasks
 
@@ -34,26 +34,14 @@ class StartupAndPollingTests(MemoryCase):
         self.assertFalse(hasattr(upgrades, "version_confirmation_due"))
         self.assertFalse(hasattr(releases, "stop"))
 
-    async def test_poll_skips_websocket_and_addressless_agents(self):
-        with Session(self.engine) as session:
-            required_row(session, Client, "1").agent_address = "http://ws-agent"
-            session.add(
-                Client(
-                    id="3",
-                    name="pull",
-                    token_hash="3" * 64,
-                    token_ciphertext="unused",
-                    agent_address="http://pull-agent",
-                    runtime=ClientRuntime(),
-                )
-            )
-            session.commit()
-        self.transport.peers["1"] = object()
+    async def test_poll_expires_old_heartbeats(self):
+        self.clients.seen["1"] = -100
         self.transport.refresh = AsyncMock()
         with patch.object(transport.asyncio, "sleep", side_effect=asyncio.CancelledError):
             with self.assertRaises(asyncio.CancelledError):
                 await self.transport.poll()
-        self.transport.refresh.assert_awaited_once_with("3")
+        self.transport.refresh.assert_not_awaited()
+        self.assertNotIn("1", self.clients.seen)
 
     async def test_startup_recovery_keeps_interrupted_and_unknown_semantics(self):
         with Session(self.engine) as session:

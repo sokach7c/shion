@@ -107,59 +107,17 @@ function ModuleCard({ module, nodeCount }: { module: ProxyModule; nodeCount: num
   const advanced = config.proxyGroupAdvanced?.[module.id];
   const target = { kind: 'module' as const, id: module.id };
 
-  const toggle = async (next: boolean) => {
-    if (!next && isCore) {
-      const ok = await confirmDialog({
-        title: `确认关闭「${name}」？`,
-        description: (
-          <span className="block pt-2">
-            <span className="block rounded-control bg-amber/10 px-3 py-2.5 text-12 leading-5 text-fg-2 shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--data-amber)_22%,transparent)]">
-              <span className="font-medium text-amber">警告：</span>「{name}
-              」属于核心分流组。关闭后，生成的订阅可能无法正常使用，或出现分流异常。
-            </span>
-            <span className="mt-3 block leading-6 text-fg-3">除非你打算之后手动修改配置文件，否则不建议取消勾选。</span>
-          </span>
-        ),
-        cancelText: '保持开启',
-        confirmText: '继续取消',
-        variant: 'warning',
-      });
-      if (!ok) return;
-    }
+  const toggle = (next: boolean) => {
     update(({ config: c }) => {
       const list = enabledModules(c, meta).filter((id) => id !== module.id);
       return { config: { ...c, enabledGroups: next ? [...list, module.id] : list } };
     });
   };
 
-  const hide = async () => {
-    const ok = await confirmDialog(
-      isCore
-        ? {
-            title: `确认删除「${name}」？`,
-            description: (
-              <span className="block pt-2">
-                <span className="block rounded-control bg-amber/10 px-3 py-2.5 text-12 leading-5 text-fg-2 shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--data-amber)_22%,transparent)]">
-                  <span className="font-medium text-amber">警告：</span>「{name}
-                  」属于核心分流组。删除后会从列表隐藏，并从生成配置中移除，可能导致生成的订阅不可用或分流异常。
-                </span>
-                <span className="mt-3 block leading-6 text-fg-3">之后可以通过“已隐藏”菜单恢复该分组。</span>
-              </span>
-            ),
-            cancelText: '保留',
-            confirmText: '删除',
-            variant: 'warning',
-          }
-        : {
-            title: `确认删除「${name}」？`,
-            description: '删除后会从列表隐藏，并从生成配置中移除；之后可以通过“已隐藏”菜单恢复。',
-            confirmText: '删除',
-          },
-    );
-    if (ok)
-      update(({ config: c }) => ({
-        config: { ...c, hiddenProxyGroups: [...new Set([...(c.hiddenProxyGroups ?? []), module.id])] },
-      }));
+  const hide = () => {
+    update(({ config: c }) => ({
+      config: { ...c, hiddenProxyGroups: [...new Set([...(c.hiddenProxyGroups ?? []), module.id])] },
+    }));
   };
 
   const rename = (draft: NameDraft) => {

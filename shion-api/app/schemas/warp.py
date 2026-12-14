@@ -1,9 +1,13 @@
 """WARP 操作请求模型。"""
 
-from typing import Literal
+import base64
+import ipaddress
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from app.common.urls import valid_host
 from app.schemas.ids import ID
 from app.schemas.xray_editor import Editor, Outbound
 
@@ -65,3 +69,55 @@ class WarpView(BaseModel):
 class DraftResponse(BaseModel):
     base: int
     editor: dict[str, JsonValue]
+
+
+def _wireguard_key(value: str) -> str:
+    if len(base64.b64decode(value, validate=True)) != 32:
+        raise ValueError("WireGuard 密钥长度无效")
+    return value
+
+
+def _interface(value: str) -> str:
+    ipaddress.ip_interface(value)
+    return value
+
+
+WireGuardKey = Annotated[str, AfterValidator(_wireguard_key)]
+
+
+class WireGuardPeer(BaseModel):
+    publicKey: WireGuardKey
+    endpoint: str
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        endpoint = urlsplit("//" + value)
+        if (
+            any(c.isspace() or c in "/?#@" for c in value)
+            or not endpoint.port
+            or not valid_host(endpoint.hostname or "")
+        ):
+            raise ValueError("WireGuard 端点无效")
+        return value
+
+
+class WireGuardSettings(BaseModel):
+    secretKey: WireGuardKey
+    address: list[Annotated[str, AfterValidator(_interface)]] = Field(min_length=1)
+    reserved: list[Annotated[int, Field(ge=0, le=255)]] = Field(min_length=3, max_length=3)
+    peers: list[WireGuardPeer] = Field(min_length=1, max_length=1)
+    mtu: int = Field(default=1420, ge=1, le=65535)
+    noKernelTun: bool = True
+
+
+class WarpOutbound(BaseModel):
+    tag: Literal["warp-v4", "warp-v6"]
+    protocol: Literal["wireguard"]
+    settings: WireGuardSettings
+
+
+class WarpReport(BaseModel):
+    status: Literal["registered", "unregistered"]
+    device_id: str | None = Field(default=None, max_length=256)
+    outbounds: list[WarpOutbound] = Field(default_factory=list, max_length=2)

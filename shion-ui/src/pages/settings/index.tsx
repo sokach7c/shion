@@ -13,9 +13,8 @@ import {
 } from '@hugeicons/core-free-icons';
 import type { IconSvgElement } from '@hugeicons/react';
 import { HugeiconsIcon } from '@hugeicons/react';
-import type { RefObject } from 'react';
-import { useEffect, useRef, useState } from 'react';
-import { useLocation } from 'react-router';
+import type { ReactNode } from 'react';
+import { useLocation, useNavigate } from 'react-router';
 import { SourceSecurityFields } from '@/features/subscription/subscription-dialogs';
 import { PageContainer } from '@/layout/components/page-container';
 import { cn } from '@/lib/utils';
@@ -39,7 +38,7 @@ import { UserSubscriptionSettings } from '@/pages/settings/user-subscription-sec
 
 type NavItem = { id: string; label: string; icon: IconSvgElement };
 
-/** Navigation groups, in the same order as the sections are rendered. */
+/** Navigation groups; only the active section is mounted so opening settings avoids 20+ concurrent requests. */
 const groups: { label: string; items: NavItem[] }[] = [
   { label: '访问', items: [{ id: 'access', label: '公共地址与 HTTPS', icon: Globe }] },
   {
@@ -86,51 +85,92 @@ const groups: { label: string; items: NavItem[] }[] = [
 ];
 const sections = groups.flatMap((g) => g.items);
 
-/** Highlights the section nearest the top of the scroll port. */
-function useActiveSection(scrollRef: RefObject<HTMLDivElement | null>) {
-  const [active, setActive] = useState(sections[0].id);
-  useEffect(() => {
-    const root = scrollRef.current;
-    if (!root) return;
-    const update = () => {
-      const top = root.getBoundingClientRect().top + 96;
-      let current = sections[0].id;
-      for (const el of root.querySelectorAll<HTMLElement>('[data-settings-section]')) {
-        if (el.getBoundingClientRect().top <= top) current = el.id;
-      }
-      // At the very bottom the last section wins even if it is short.
-      if (root.scrollTop + root.clientHeight >= root.scrollHeight - 2) current = sections.at(-1)?.id ?? current;
-      setActive(current);
-    };
-    update();
-    root.addEventListener('scroll', update, { passive: true });
-    return () => root.removeEventListener('scroll', update);
-  }, [scrollRef]);
-  return [active, setActive] as const;
+function renderSection(id: string): ReactNode {
+  switch (id) {
+    case 'access':
+      return <AccessSection />;
+    case 'sources':
+      return (
+        <SettingsSection
+          id="sources"
+          icon={ShieldCheck}
+          title="订阅源安全"
+          description="拉取订阅链接时默认拦截 localhost、内网与保留地址，并校验 DNS 解析结果，避免被用来探测内网服务。修改后立即生效。"
+        >
+          <SourceSecurityFields />
+        </SettingsSection>
+      );
+    case 'cdn':
+      return <CdnSection />;
+    case 'geodata':
+      return <GeodataSection />;
+    case 'fake-sites':
+      return <FakeSitesSection />;
+    case 'storage':
+      return <StorageSection />;
+    case 'security':
+      return <SecuritySection />;
+    case 'turnstile':
+      return <TurnstileSection />;
+    case 'notifications':
+      return <NotificationSettings />;
+    case 'probe':
+      return <ProbeSettingsSection />;
+    case 'metric-storage':
+      return <MetricStorageSection />;
+    case 'network-probes':
+      return <NetworkProbesSection />;
+    case 'authorization':
+      return <AuthorizationSettings />;
+    case 'user-subscription':
+      return <UserSubscriptionSettings />;
+    case 'agent-updates':
+      return <AgentUpdatesSection />;
+    case 'history':
+      return <HistorySection />;
+    case 'backups':
+      return <BackupsSection />;
+    default:
+      return <AccessSection />;
+  }
 }
 
 export default function SystemSettingsPage() {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const [active, setActive] = useActiveSection(scrollRef);
   const { hash } = useLocation();
-
-  // Deep links such as /system/settings#notifications jump to that section.
-  useEffect(() => {
-    const id = decodeURIComponent(hash.slice(1));
-    if (!id || !sections.some((s) => s.id === id)) return;
-    setActive(id);
-    document.getElementById(id)?.scrollIntoView({ block: 'start' });
-  }, [hash, setActive]);
+  const navigate = useNavigate();
+  const requested = decodeURIComponent(hash.slice(1));
+  const active = sections.some((s) => s.id === requested) ? requested : sections[0].id;
+  const select = (id: string) =>
+    navigate(id === sections[0].id ? '/system/settings' : `/system/settings#${id}`, { replace: true });
 
   return (
     <PageContainer
       crumbs={[{ label: '系统管理' }, { label: '系统设置' }]}
       title="系统设置"
-      description="公共访问、订阅、数据源、通知、监控、用户授权与运维等全局配置，各分区单独保存。"
+      description="公共访问、订阅、数据源、通知、监控、用户授权与运维等全局配置，按分区按需加载并单独保存。"
       layout="contained"
       maxWidth={1120}
-      scrollRef={scrollRef}
     >
+      <div className="mb-4 flex [scrollbar-width:none] items-center gap-1.5 overflow-x-auto pb-1 lg:hidden">
+        {sections.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            aria-current={active === id ? 'true' : undefined}
+            onClick={() => select(id)}
+            className={cn(
+              'inline-flex h-8 shrink-0 pressable items-center gap-1.5 rounded-control px-2.5 text-12 whitespace-nowrap transition-colors outline-none',
+              active === id
+                ? 'bg-selected font-medium text-fg shadow-[inset_0_0_0_1px_var(--line)]'
+                : 'bg-inset/60 text-fg-3 hover:bg-hover hover:text-fg',
+            )}
+          >
+            <HugeiconsIcon icon={Icon} className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            {label}
+          </button>
+        ))}
+      </div>
+
       <div className="grid items-start gap-8 lg:grid-cols-[180px_minmax(0,1fr)]">
         <nav aria-label="设置分区" className="sticky top-4 hidden lg:block">
           <div className="flex flex-col gap-4">
@@ -143,10 +183,7 @@ export default function SystemSettingsPage() {
                       <button
                         type="button"
                         aria-current={active === id ? 'true' : undefined}
-                        onClick={() => {
-                          setActive(id);
-                          document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                        }}
+                        onClick={() => select(id)}
                         className={cn(
                           'flex h-8 w-full pressable items-center gap-2 rounded-control px-2.5 text-left text-13 transition-colors outline-none',
                           active === id ? 'bg-selected font-medium text-fg' : 'text-fg-3 hover:bg-hover hover:text-fg',
@@ -168,32 +205,7 @@ export default function SystemSettingsPage() {
           </div>
         </nav>
 
-        <div className="flex min-w-0 flex-col gap-4">
-          <AccessSection />
-          <SettingsSection
-            id="sources"
-            icon={ShieldCheck}
-            title="订阅源安全"
-            description="拉取订阅链接时默认拦截 localhost、内网与保留地址，并校验 DNS 解析结果，避免被用来探测内网服务。修改后立即生效。"
-          >
-            <SourceSecurityFields />
-          </SettingsSection>
-          <CdnSection />
-          <GeodataSection />
-          <FakeSitesSection />
-          <StorageSection />
-          <SecuritySection />
-          <TurnstileSection />
-          <NotificationSettings />
-          <ProbeSettingsSection />
-          <MetricStorageSection />
-          <NetworkProbesSection />
-          <AuthorizationSettings />
-          <UserSubscriptionSettings />
-          <AgentUpdatesSection />
-          <HistorySection />
-          <BackupsSection />
-        </div>
+        <div className="flex min-w-0 flex-col gap-4">{renderSection(active)}</div>
       </div>
     </PageContainer>
   );

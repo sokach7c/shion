@@ -1,8 +1,10 @@
+import type { Dto } from '@/apis/dto';
 import type {
   PlanInbound,
   PlanPayload,
   ProxyPlan,
   ProxyUser,
+  RelayForwardOption,
   UsageSnapshot,
   UserPlan,
   UserPlanPayload,
@@ -10,13 +12,7 @@ import type {
 import type { SubscriptionFormat } from '@/services/subscription';
 import { requestClient } from '@/utils/request';
 
-export type AuthorizationState = {
-  revision: string;
-  applied_revision?: string | null;
-  error?: string | null;
-  reported_at?: string | null;
-  keys?: string[];
-};
+export type AuthorizationState = Dto<'AuthorizationView'>;
 
 export type PlanData = {
   authorizations: Record<string, AuthorizationState>;
@@ -46,12 +42,14 @@ export function usageFromDto(usage: UsageDto): UsageSnapshot {
 // The UI edits bounded quantities as numbers; the API transports exact decimal strings.
 const inboundToDto = (rule: PlanInbound) => ({
   ...rule,
+  relay_forwards: rule.relay_forwards ?? [],
   traffic_limit_gb: String(rule.traffic_limit_gb),
   speed_limit_mbps: String(rule.speed_limit_mbps),
   multiplier: String(rule.multiplier),
 });
 const inboundFromDto = (rule: PlanInbound): PlanInbound => ({
   ...rule,
+  relay_forwards: rule.relay_forwards ?? [],
   traffic_limit_gb: Number(rule.traffic_limit_gb),
   speed_limit_mbps: Number(rule.speed_limit_mbps),
   multiplier: Number(rule.multiplier),
@@ -82,6 +80,12 @@ function display(data: PlanData): PlanData {
 }
 export function listPlansApi(signal?: AbortSignal) {
   return requestClient.get<PlanData>('/plans', undefined, { signal }).then(display);
+}
+
+export function listRelayForwardsApi(signal?: AbortSignal) {
+  return requestClient
+    .get<{ items: RelayForwardOption[] }>('/plans/relay-forwards', undefined, { signal })
+    .then((data) => data.items);
 }
 
 export function savePlanApi(id: string | null, payload: PlanPayload & { expected_updated_at?: string }) {
@@ -132,16 +136,7 @@ export function resetUserPlanUsageApi(id: string, key: string) {
   return requestClient.post(`/plans/assignments/${id}/usage/reset`, { key });
 }
 
-type BindingPage = {
-  source_geoip: boolean;
-  missing_geoip?: string | null;
-  confirmed: boolean;
-  count: number;
-  more: boolean;
-  items: { address: string; binding: string }[];
-  ip_limit: number | null;
-  ip_filter: import('@/services/plans/model').IPFilter | null;
-};
+type BindingPage = Dto<'SourceBindings'>;
 export function listSourceIPsApi(user: string, key: string, after: string, signal?: AbortSignal) {
   return requestClient.get<BindingPage>(`/plans/users/${user}/source-ips`, { key, after }, { signal });
 }
@@ -183,6 +178,7 @@ export function listDirectBindingsApi(signal?: AbortSignal) {
 export function saveDirectBindingApi(uid: string, data: DirectInput) {
   return requestClient.put(`/plans/users/${uid}/inbounds`, {
     ...data,
+    relay_forwards: data.relay_forwards ?? [],
     traffic_limit_gb: String(data.traffic_limit_gb),
     speed_limit_mbps: String(data.speed_limit_mbps),
     multiplier: String(data.multiplier),

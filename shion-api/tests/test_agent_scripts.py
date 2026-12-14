@@ -28,7 +28,16 @@ class AgentScriptTests(TestCase):
             proc = subprocess.run(["bash", "-n", str(rendered)], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
-    def _build_sandbox(self, tmp: Path, *, bootstrap_body: str, binary_bytes: bytes, crash_start=False):
+    def _build_sandbox(
+        self,
+        tmp: Path,
+        *,
+        bootstrap_body: str,
+        binary_bytes: bytes,
+        crash_start=False,
+        ntp_synced: str | None = None,
+        server_date: str | None = None,
+    ):
         root = tmp / "root"
         bin_dir = tmp / "fakebin"
         bin_dir.mkdir(parents=True, exist_ok=True)
@@ -55,14 +64,27 @@ esac
         )
         _write_exec(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
         _write_exec(bin_dir / "journalctl", "#!/usr/bin/env bash\necho 'fake journal line'\n")
+        if ntp_synced is not None:
+            _write_exec(
+                bin_dir / "timedatectl",
+                f"""#!/usr/bin/env bash
+if [[ ${{1:-}} == 'show' ]]; then
+  echo 'NTPSynchronized={ntp_synced}'
+  exit 0
+fi
+echo 'System clock synchronized: {ntp_synced}'
+""",
+            )
+        header_line = f"Date: {server_date}" if server_date else ""
         _write_exec(
             bin_dir / "curl",
             f"""#!/usr/bin/env bash
-out='' wfmt='' url=''
+out='' wfmt='' url='' hdr=''
 while (($# > 0)); do
   case "$1" in
     -o) out=$2; shift 2 ;;
     -w) wfmt=$2; shift 2 ;;
+    -D) hdr=$2; shift 2 ;;
     --config|--proto|--proto-redir|--connect-timeout|--max-time|--max-filesize) shift 2 ;;
     --) shift; url=$1; break ;;
     -*) shift ;;
@@ -70,6 +92,13 @@ while (($# > 0)); do
   esac
 done
 if [[ $url == *"/api/v1/remote/installation"* ]]; then
+  if [[ -n $hdr ]]; then
+    printf 'HTTP/1.1 200 OK\\r\\n' > "$hdr"
+    if [[ -n "{header_line}" ]]; then
+      printf '%s\\r\\n' "{header_line}" >> "$hdr"
+    fi
+    printf '\\r\\n' >> "$hdr"
+  fi
   cp "{tmp / "bootstrap.resp"}" "$out"
   [[ -n $wfmt ]] && printf '200'
 else
@@ -290,3 +319,52 @@ esac
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("SHA-256", res.stderr)
             self.assertFalse((root / "usr/local/bin/shion-agent").exists())
+
+    def test_time_sync_warnings_do_not_block_install(self):
+        binary_bytes = b"#!/bin/sh\necho shion-agent-binary\n" * 4
+        body = self._bootstrap_body(binary_bytes)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, script_file, env = self._build_sandbox(
+                tmp,
+                bootstrap_body=body,
+                binary_bytes=binary_bytes,
+                ntp_synced="no",
+                server_date="Mon, 01 Jan 2024 00:00:00 GMT",
+            )
+            res = subprocess.run(
+                ["bash", str(script_file), "-I", "--token", "valid_token_123"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("未完成 NTP 同步", res.stderr)
+            self.assertIn("与主控相差", res.stderr)
+            self.assertIn("请务必立即同步本机系统时间", res.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            from datetime import UTC, datetime
+            from email.utils import format_datetime
+
+            tmp = Path(tmp_str)
+            now_http = format_datetime(datetime.now(UTC), usegmt=True)
+            _, script_file, env = self._build_sandbox(
+                tmp,
+                bootstrap_body=body,
+                binary_bytes=binary_bytes,
+                ntp_synced="yes",
+                server_date=now_http,
+            )
+            res = subprocess.run(
+                ["bash", str(script_file), "-I", "--token", "valid_token_123"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("未完成 NTP 同步", res.stderr)
+            self.assertNotIn("与主控相差", res.stderr)

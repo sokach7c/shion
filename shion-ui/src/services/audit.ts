@@ -20,8 +20,6 @@ export const actionLabels: Record<string, string> = {
 
   'clients.create': '接入客户端',
   'clients.token.rotate': '轮转客户端接入凭据',
-  'clients.machine.unbind': '解除或切换客户端机器绑定',
-  'clients.token_conflict.clear': '清除客户端凭据冲突告警',
   'clients.tools.run': '执行客户端实用工具',
   'clients.tools.cancel': '取消客户端实用工具执行',
   'clients.update': '修改客户端',
@@ -44,8 +42,6 @@ export const actionLabels: Record<string, string> = {
   'clients.warp.reconcile.create': '核对 WARP 状态',
   'clients.fake_site.operation': '执行伪装网站部署操作',
   'clients.fake_site.reconcile': '核对伪装网站状态',
-  'clients.ledger_recovery.prepared': '下发账本恢复基线',
-  'clients.ledger_recovery.confirmed': '确认账本恢复基线',
 
   'settings.cdn.update': '修改 CDN 加速设置',
   'fake_sites.sync.create': '同步伪装站点仓库',

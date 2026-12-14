@@ -23,7 +23,7 @@ def configure(secret: str) -> None:
 
 
 def resolve_secret_key(data_dir: Path, configured_secret: str) -> str:
-    """Use the restored vault root secret from data_dir when present, else config.yml."""
+    """Use the restored vault root secret from data_dir when present, else configured env secret."""
     key_path = data_dir / VAULT_KEY_FILENAME
     if key_path.is_file() and not key_path.is_symlink():
         restored = key_path.read_bytes().decode("utf-8")

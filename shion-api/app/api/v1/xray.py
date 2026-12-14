@@ -1,18 +1,15 @@
 from __future__ import annotations
 
-import binascii
 from typing import Literal
 
-from cryptography.exceptions import InvalidTag
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse
 from starlette.background import BackgroundTask
 
 import app.services.xray.service as _xray_service
 from app.api.audit import AuditedRoute
 from app.api.response import ok
-from app.api.v1.deps import Admin, DatabaseDep, TasksDep, TransportDep, XrayStateDep, require_admin
-from app.common.errors import ServiceError
+from app.api.v1.deps import Admin, DatabaseDep, TasksDep, XrayStateDep, require_admin
 from app.schemas import xray as dto
 from app.schemas.ids import ID
 from app.schemas.metrics import DisplayReset, XrayMetricSummary, XrayReset
@@ -75,18 +72,6 @@ async def download_geodata(
     task_id = await geodata.request(xray, client_id, actor["sub"], request.state.log_id)
     tasks.launch(task_id)
     return ok({"task_id": task_id})
-
-
-remote_router = APIRouter()
-
-
-@remote_router.post("/remote/xray/sync")
-async def remote_sync(transport: TransportDep, request: Request):
-    try:
-        data, headers = await transport.report(request, "xray/sync")
-    except (ValueError, KeyError, TypeError, InvalidTag, binascii.Error):
-        raise ServiceError("Xray 同步消息无效", status_code=400, code="invalid_xray_sync") from None
-    return Response(data, headers=headers, media_type="application/octet-stream")
 
 
 @router.post("/versions", status_code=201, response_model=ApiResponse[dto.VersionDetail])

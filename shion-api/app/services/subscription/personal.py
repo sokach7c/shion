@@ -192,15 +192,10 @@ async def snapshot(runtime_state: SubscriptionResources, uid):
                 or report.get("applied_revision") != auth.revision
                 or not fresh(report.get("reported_at"))
                 or report.get("error")
-                or report.get("recovery_pending")
             ):
                 continue
             grant = _plans_service.open_grant(runtime_state.plans, auth)
-            grants[cid] = {
-                e["key"]: e
-                for e in grant.get("configurations", {}).get(pub.id, [])
-                if e["key"] in report.get("keys", [])
-            }
+            grants[cid] = {e["key"]: e for e in grant.get("entries", []) if e["key"] in report.get("keys", [])}
         for access_grant, identity in pairs:
             cid = identity.client_id
             key = f"{cid}:{identity.editor_id}"
@@ -236,7 +231,7 @@ async def snapshot(runtime_state: SubscriptionResources, uid):
                 if entry
                 else None
             )
-            expected = _plans_service.policy_terms(access_grant, usage)
+            expected = _plans_service.policy_terms(access_grant, usage, include_baseline=False)
             confirmed = bool(policy and all(policy.get(k) == v for k, v in expected.items()))
             if usage:
                 usage_data[key] = _plans_service.usage_fields(usage)
@@ -367,8 +362,8 @@ async def download_by_user(
         )
         template = (await _subscription_settings.read_in(session)).template
         info = await download_info(session, uid, assignment)
-    if result["warnings"]:
-        raise Unavailable("部分授权入站无法生成订阅，请核对入口配置：" + "；".join(result["warnings"][:5]))
+    if result["direct_errors"]:
+        raise Unavailable("部分授权入站无法生成订阅，请核对入口配置：" + "；".join(result["direct_errors"][:5]))
     if not result["nodes"]:
         raise Unavailable("当前没有可导出的授权节点，请稍后更新或联系管理员")
     raw = "\n".join(n["link"] for n in result["nodes"]).encode()

@@ -120,7 +120,7 @@ class MemoryCase(IsolatedAsyncioTestCase):
                         name="node-" + cid,
                         token_hash=cid * 64,
                         token_ciphertext="unused",
-                        runtime=ClientRuntime(authorization_receipt={"report": {"test_client": cid}}),
+                        runtime=ClientRuntime(),
                     )
                 )
                 session.add(
@@ -248,16 +248,3 @@ def production_authorization(case):
             model.__table__.create(case.engine, checkfirst=True)
     plans = PlanResources(case.db, case.clients)
     return AuthorizationState(case.db, PlansAuthorizationProvider(plans))
-
-
-def http_proof(token: str, binding: bytes = b"", purpose: bytes = b"shion-http-push-v1") -> str:
-    import base64
-    import hashlib
-    import hmac
-
-    return (
-        "Shion-Proof "
-        + hashlib.sha256(token.encode()).hexdigest()
-        + ":"
-        + base64.b64encode(hmac.digest(token.encode(), purpose + binding, "sha256")).decode()
-    )

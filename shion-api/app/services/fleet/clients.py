@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
-import hmac
 import secrets
 import time
 from collections.abc import Awaitable, Callable
@@ -45,7 +43,6 @@ RUNTIME_FIELDS = (
     "latitude",
     "longitude",
     "agent_version",
-    "bound_machine_id",
     "first_seen_at",
     "last_seen_at",
     "info_updated_at",
@@ -75,8 +72,6 @@ PUBLIC_FIELDS = (
     "traffic_count_mode",
     "enabled",
     "maintenance",
-    "connection_mode",
-    "agent_address",
     "show_ipv6",
     *RUNTIME_FIELDS,
     "created_at",
@@ -90,7 +85,6 @@ class ClientState:
         self.geodata = geodata
         self.seen: dict[str, float] = {}
         self.persisted: dict[str, float] = {}
-        self.token_conflicts: dict[str, dict[str, Any]] = {}
         # Active holders/waiters retain the same lock; idle/deleted IDs retain no lock.
         self.operation_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         # 停用 / 删除后断开 Agent 连接（ClientTransport 订阅）；心跳中的主控迁移回报（MasterMigration 订阅）。
@@ -98,7 +92,6 @@ class ClientState:
         self.removal_guards: list[Callable] = []
         self.delete_in_session: list[Callable] = []
         self.delete_listeners: list[Callable[[str], Awaitable[None]]] = []
-        self.heartbeat_listeners: list[Callable[[str, object], None]] = []
         # Run with the machine-info write transaction; failures roll back the report.
         self.version_listeners: list[Callable[[Any, str, str | None, str], Awaitable[None]]] = []
 
@@ -109,10 +102,6 @@ def on_disconnect(state: ClientState, listener: Callable[[str], Awaitable[None]]
 
 def on_delete(state: ClientState, listener: Callable[[str], Awaitable[None]]):
     state.delete_listeners.append(listener)
-
-
-def on_heartbeat(state: ClientState, listener: Callable[[str, object], None]):
-    state.heartbeat_listeners.append(listener)
 
 
 def on_version_report(state: ClientState, listener: Callable[[Any, str, str | None, str], Awaitable[None]]):
@@ -141,62 +130,6 @@ def is_online(state: ClientState, row) -> bool:
     return row.enabled and time.monotonic() - state.seen.get(row.id, -1000) < 90
 
 
-CONFLICT_PUBLIC_FIELDS = (
-    "reason",
-    "detected_at",
-    "incoming_ip",
-    "existing_ip",
-    "incoming_machine_id",
-    "incoming_hostname",
-    "incoming_os",
-    "count",
-)
-
-
-def record_token_conflict(
-    state: ClientState,
-    client_id: str,
-    *,
-    reason: str = "live_session",
-    existing_ip: str,
-    incoming_ip: str,
-    existing_id: str = "",
-    incoming_id: str = "",
-    incoming_machine_id: str = "",
-    incoming_hostname: str = "",
-    incoming_os: str = "",
-):
-    now = time.monotonic()
-    previous = state.token_conflicts.get(client_id)
-    count = previous["count"] + 1 if previous and now - previous["recorded_monotonic"] < 3600 else 1
-    state.token_conflicts[client_id] = {
-        "reason": reason,
-        "detected_at": utc_now(),
-        "recorded_monotonic": now,
-        "incoming_ip": incoming_ip,
-        "existing_ip": existing_ip,
-        "existing_id": existing_id,
-        "incoming_id": incoming_id,
-        "incoming_machine_id": incoming_machine_id,
-        "incoming_hostname": incoming_hostname,
-        "incoming_os": incoming_os,
-        "count": count,
-    }
-
-
-def resolve_token_conflict_on_takeover(state: ClientState, client_id: str, *, incoming_id: str, previous_id: str):
-    """Clear a transitional live-session conflict once the previously blocked instance cleanly takes over."""
-    conflict = state.token_conflicts.get(client_id)
-    if not conflict or not incoming_id or conflict.get("reason") != "live_session":
-        return
-    if conflict.get("incoming_id") == incoming_id and (not previous_id or previous_id == conflict.get("existing_id")):
-        state.token_conflicts.pop(client_id, None)
-
-
-def clear_token_conflict(state: ClientState, client_id: str):
-    state.token_conflicts.pop(client_id, None)
-
-
 def public(state: ClientState, row):
     result = {}
     for name in PUBLIC_FIELDS:
@@ -212,12 +145,6 @@ def public(state: ClientState, row):
             value = value.isoformat()
         result[name] = value
     online = is_online(state, row)
-    conflict = state.token_conflicts.get(row.id)
-    result["token_conflict"] = (
-        {key: conflict[key] for key in CONFLICT_PUBLIC_FIELDS}
-        if conflict and time.monotonic() - conflict["recorded_monotonic"] < 3600
-        else None
-    )
     result["online"] = online
     result["status"] = (
         "disabled"
@@ -342,7 +269,6 @@ async def remove(state: ClientState, client_id):
                     logger.error("客户端删除回收失败 client_id={} error_type={}", client_id, type(result).__name__)
             state.seen.pop(client_id, None)
             state.persisted.pop(client_id, None)
-            clear_token_conflict(state, client_id)
 
 
 async def rotate_token(state: ClientState, client_id: str) -> dict:
@@ -356,66 +282,19 @@ async def rotate_token(state: ClientState, client_id: str) -> dict:
             token = secrets.token_urlsafe(32)
             row.token_hash = hashlib.sha256(token.encode()).hexdigest()
             row.token_ciphertext = token
-            row.runtime.bound_machine_id = None
         state.seen.pop(client_id, None)
-        clear_token_conflict(state, client_id)
         await disconnected(state, client_id)
         return public(state, row)
 
 
-async def bind_machine(state: ClientState, client_id: str, machine_id: str) -> None:
-    async with state.database.session(write=True, lock_key=f"client:{client_id}") as session:
-        row = await session.get(Client, client_id)
-        if row is None or not row.enabled:
-            raise Forbidden("客户端已删除或停用")
-        if row.runtime.bound_machine_id is None:
-            row.runtime.bound_machine_id = machine_id
-
-
-async def unbind_machine(state: ClientState, client_id: str, *, machine_id: str | None = None) -> dict:
-    async with operation_lock(state, client_id):
-        async with state.database.session(write=True, lock_key=f"client:{client_id}") as session:
-            row = await session.get(Client, client_id)
-            if row is None:
-                raise NotFound("客户端不存在")
-            if await maintenance_busy(session, client_id):
-                raise Conflict("客户端维护操作尚未结束，无法变更机器绑定", code="maintenance_busy")
-            row.runtime.bound_machine_id = machine_id
-        state.seen.pop(client_id, None)
-        clear_token_conflict(state, client_id)
-        await disconnected(state, client_id)
-        return public(state, row)
-
-
-async def dismiss_token_conflict(state: ClientState, client_id: str) -> dict:
-    row = await get(state, client_id)
-    clear_token_conflict(state, client_id)
-    return public(state, row)
-
-
-async def authenticate(state: ClientState, token, *, proof_label: bytes | None = None, proof_binding: bytes = b""):
+async def authenticate(state: ClientState, token):
     if not isinstance(token, str) or not token or len(token) > 256:
         raise Unauthorized("接入凭据无效")
-    proof = b""
-    if proof_label is not None:
-        prefix, _, value = token.partition(" ")
-        digest, _, encoded_proof = value.partition(":")
-        try:
-            proof = base64.b64decode(encoded_proof, validate=True)
-        except ValueError as exc:
-            raise Unauthorized("接入证明无效") from exc
-        if prefix != "Shion-Proof" or len(digest) != 64 or len(proof) != 32:
-            raise Unauthorized("接入证明无效")
-    else:
-        digest = hashlib.sha256(token.encode()).hexdigest()
+    digest = hashlib.sha256(token.encode()).hexdigest()
     async with state.database.session() as session:
         row = await session.scalar(select(Client).where(Client.token_hash == digest, Client.enabled.is_(True)))
         if row is None:
             raise Unauthorized("接入凭据无效或已停用")
-        if proof_label is not None and not hmac.compare_digest(
-            proof, hmac.digest(agent_token(state, row).encode(), proof_label + proof_binding, "sha256")
-        ):
-            raise Unauthorized("接入证明无效")
         return row
 
 
@@ -484,9 +363,6 @@ async def ingest(state: ClientState, client_id, kind, payload):
         if kind in {"system", "heartbeat"} and "agent_version" in source:
             for listener in state.version_listeners:
                 await listener(session, client_id, info.get("agent_version"), now)
-    if kind == "heartbeat":
-        for listener in state.heartbeat_listeners:
-            listener(client_id, source.get("master_connection"))
     state.seen[client_id] = clock
     if row.last_seen_at == now:
         state.persisted[client_id] = clock

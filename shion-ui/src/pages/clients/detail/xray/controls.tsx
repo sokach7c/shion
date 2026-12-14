@@ -14,7 +14,7 @@ import {
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { type CSSProperties, type ReactNode, useState } from 'react';
+import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react';
 import { getTaskApi } from '@/apis/infrastructure';
 import { controlXrayApi } from '@/apis/xray';
 import { Pill, type PillTone } from '@/components/display/pill';
@@ -60,10 +60,30 @@ function useXrayControls(server: Client) {
   });
   const state = query.data;
   const runtime = state?.runtime;
+  const online = server.online;
   const taskRunning =
     !!taskId &&
     !task.error &&
     (!task.data || (['pending', 'running'].includes(task.data.status) && state?.busy !== false));
+  const taskStatus = task.data?.status;
+  const settledTaskRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!taskId || !taskStatus || ['pending', 'running'].includes(taskStatus)) return;
+    if (settledTaskRef.current === taskId) return;
+    settledTaskRef.current = taskId;
+    void invalidateXrayViews(cache, [server.id]);
+    const timer = window.setTimeout(() => {
+      void invalidateXrayViews(cache, [server.id]);
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [taskId, taskStatus, cache, server.id]);
+  const prevOnlineRef = useRef(online);
+  useEffect(() => {
+    if (prevOnlineRef.current !== online) {
+      prevOnlineRef.current = online;
+      void cache.invalidateQueries({ queryKey: queryKeys.clients.xray(server.id) });
+    }
+  }, [online, cache, server.id]);
   // A failed task lookup must not keep a local operation lock forever. The
   // controller's busy state remains authoritative for active maintenance.
   const busy = mutation.isPending || !!state?.busy || taskRunning;
@@ -86,7 +106,7 @@ function useXrayControls(server: Client) {
   const control = (action: Action) => mutation.mutate(action);
   const disabled = (action: Action) =>
     busy ||
-    !state?.online ||
+    !online ||
     (action !== 'stop' &&
       action !== 'sync' &&
       (runtime ? !state?.cachedVersion || !!runtime.offline_protection : !state?.publication)) ||
@@ -218,11 +238,12 @@ export function XrayBadge({ server }: { server: Client }) {
   const xray = useXrayControls(server);
   const sync = useSync(server);
   const { state, runtime, task, taskId } = xray;
+  const online = server.online;
   const loading = xray.query.isPending;
-  const running = runtime?.running;
+  const running = online && Boolean(runtime?.running);
   const dot = xray.taskRunning
     ? 'bg-sky animate-pulse motion-reduce:animate-none'
-    : runtime?.error
+    : !online || runtime?.error
       ? 'bg-rose'
       : !runtime
         ? 'border border-dashed border-fg-3'
@@ -233,11 +254,15 @@ export function XrayBadge({ server }: { server: Client }) {
     ? '加载中'
     : xray.query.error
       ? '加载失败'
-      : !runtime
-        ? '状态未知'
-        : running
-          ? '运行中'
-          : '已停止';
+      : !server.enabled
+        ? '已停用'
+        : !online
+          ? '离线'
+          : !runtime
+            ? '状态未知'
+            : running
+              ? '运行中'
+              : '已停止';
   const syncNote =
     state && sync.state !== 'synced'
       ? {
@@ -246,20 +271,21 @@ export function XrayBadge({ server }: { server: Client }) {
           syncing: '发布中',
         }[sync.state as 'pending' | 'blocked' | 'syncing']
       : null;
+  const syncNoteClass = sync.state === 'blocked' ? 'text-rose' : sync.state === 'syncing' ? 'text-sky' : 'text-amber';
 
   const heroGlow = xray.taskRunning
     ? 'var(--data-sky)'
-    : runtime?.error && !runtime.offline_protection
+    : !online || (runtime?.error && !runtime.offline_protection)
       ? 'var(--data-rose)'
       : runtime?.offline_protection
         ? 'var(--data-amber)'
         : running
           ? 'var(--data-teal)'
           : 'var(--fg-3)';
-  const heroHalo = Boolean(xray.taskRunning || runtime?.error || runtime?.offline_protection || running);
+  const heroHalo = Boolean(xray.taskRunning || !online || runtime?.error || runtime?.offline_protection || running);
   const runTextClass = xray.taskRunning
     ? 'text-sky'
-    : runtime?.error && !runtime.offline_protection
+    : !online || (runtime?.error && !runtime.offline_protection)
       ? 'text-rose'
       : runtime?.offline_protection
         ? 'text-amber'
@@ -283,7 +309,7 @@ export function XrayBadge({ server }: { server: Client }) {
   const authorizationText = xray.syncingAuthorization
     ? '正在核对用量账本与授权状态，完成后同步已发布配置…'
     : runtime?.authorization_until
-      ? `当前授权有效至 ${formatDateTime(runtime.authorization_until)}；可按需手动核对账本并刷新授权。`
+      ? `授权租约截止时间为 ${formatDateTime(runtime.authorization_until)}。到期后的运行方式由离线策略决定。`
       : '核对用量账本并重新确认授权，随后同步已发布配置。';
 
   const cachedOnly = !sync.sync.applied && Boolean(state?.cachedVersion);
@@ -293,15 +319,20 @@ export function XrayBadge({ server }: { server: Client }) {
       ? `#${state.cachedVersion}`
       : '待确认';
 
+  const openDialog = () => {
+    setOpen(true);
+    void xray.query.refetch();
+  };
+
   return (
     <>
-      <button type="button" onClick={() => setOpen(true)} className={headerBadgeClass} title="Xray 管理">
+      <button type="button" onClick={openDialog} className={headerBadgeClass} title="Xray 管理">
         <span aria-hidden="true" className={cn('size-1.5 shrink-0 rounded-full', dot)} />
         <span className="text-fg-3">Xray</span>
         {runtime?.core_version && <span className="font-mono text-fg">{runtime.core_version}</span>}
-        <span className={cn(running ? 'text-fg-2' : 'text-fg-3')}>· {runLabel}</span>
+        <span className={cn(running ? 'text-fg-2' : !online ? 'text-rose' : 'text-fg-3')}>· {runLabel}</span>
         {syncNote && (
-          <span className="inline-flex items-center gap-1 text-amber">
+          <span className={cn('inline-flex items-center gap-1', syncNoteClass)}>
             <span aria-hidden="true" className={cn('size-1.5 rounded-full', syncTone[sync.state])} />
             {syncNote}
           </span>
@@ -329,7 +360,7 @@ export function XrayBadge({ server }: { server: Client }) {
             </Button>
             <span className="flex-1" />
             <ButtonLink variant="outline" to={`/clients/${server.id}?tab=config`} onClick={() => setOpen(false)}>
-              配置与历史
+              查看配置
               <HugeiconsIcon icon={ArrowRight} data-icon="inline-end" aria-hidden="true" />
             </ButtonLink>
           </>
@@ -371,9 +402,7 @@ export function XrayBadge({ server }: { server: Client }) {
                 <Pill mono tone="neutral">
                   {runtime?.core_version ?? '内核待确认'}
                 </Pill>
-                {state && (
-                  <Pill tone={state.online ? 'teal' : 'rose'}>{state.online ? 'Agent 在线' : 'Agent 离线'}</Pill>
-                )}
+                <Pill tone={online ? 'teal' : 'rose'}>{online ? 'Agent 在线' : 'Agent 离线'}</Pill>
                 {runtime?.offline_protection && <Pill tone="amber">离线保护</Pill>}
               </div>
 
@@ -381,26 +410,32 @@ export function XrayBadge({ server }: { server: Client }) {
                 {(['start', 'restart', 'stop'] as const).map((action) => {
                   const actionDisabled = xray.disabled(action);
                   const emphasizeStart = action === 'start' && !running && !actionDisabled;
-                  return (
-                    <ConfirmPopover
+                  const button = (
+                    <Button
                       key={action}
-                      align="end"
-                      {...xray.confirmation(action)}
-                      onConfirm={() => xray.control(action)}
-                      trigger={
-                        <Button
-                          variant={emphasizeStart ? 'primary' : 'outline'}
-                          size="xs"
-                          disabled={actionDisabled}
-                          className={cn(action === 'stop' && !actionDisabled && 'hover:text-rose')}
-                          title={runtime ? actionLabels[action] : `尝试${actionLabels[action]}`}
-                        >
-                          <HugeiconsIcon icon={actionIcons[action]} aria-hidden="true" />
-                          {actionLabels[action]}
-                        </Button>
-                      }
-                    />
+                      variant={emphasizeStart ? 'primary' : 'outline'}
+                      size="xs"
+                      disabled={actionDisabled}
+                      className={cn(action === 'stop' && !actionDisabled && 'hover:text-rose')}
+                      title={runtime ? actionLabels[action] : `尝试${actionLabels[action]}`}
+                      onClick={action === 'stop' ? undefined : () => xray.control(action)}
+                    >
+                      <HugeiconsIcon icon={actionIcons[action]} aria-hidden="true" />
+                      {actionLabels[action]}
+                    </Button>
                   );
+                  if (action === 'stop') {
+                    return (
+                      <ConfirmPopover
+                        key={action}
+                        align="end"
+                        {...xray.confirmation(action)}
+                        onConfirm={() => xray.control(action)}
+                        trigger={button}
+                      />
+                    );
+                  }
+                  return button;
                 })}
               </div>
             </div>
@@ -501,21 +536,14 @@ export function XrayBadge({ server }: { server: Client }) {
               }
               description={authorizationText}
               actions={
-                <ConfirmPopover
-                  align="end"
-                  side="bottom"
-                  {...xray.confirmation('sync')}
-                  onConfirm={() => xray.control('sync')}
-                  trigger={
-                    <Button
-                      variant={runtime?.offline_protection ? 'primary' : 'outline'}
-                      size="sm"
-                      disabled={xray.disabled('sync')}
-                    >
-                      {xray.syncingAuthorization ? '正在同步…' : '强制同步'}
-                    </Button>
-                  }
-                />
+                <Button
+                  variant={runtime?.offline_protection ? 'primary' : 'outline'}
+                  size="sm"
+                  disabled={xray.disabled('sync')}
+                  onClick={() => xray.control('sync')}
+                >
+                  {xray.syncingAuthorization ? '正在同步…' : '同步授权'}
+                </Button>
               }
             />
           </section>

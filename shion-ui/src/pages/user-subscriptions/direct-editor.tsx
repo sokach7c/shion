@@ -26,6 +26,7 @@ import { Button } from '@/components/ui/button';
 import { DialogRoot } from '@/components/ui/dialog';
 import { SegmentFilter } from '@/components/ui/segmented';
 import { InboundFieldRow } from '@/features/subscription/inbound-form';
+import { RelayForwardsField } from '@/features/subscription/relay-forwards-field';
 import { SourceFilterField } from '@/features/subscription/source-ip-fields';
 import { cn } from '@/lib/utils';
 import {
@@ -33,9 +34,11 @@ import {
   disabledFilter,
   isPlanDecimal,
   localDateTime,
+  type RelayForwardRef,
   sourceIPError,
   type TrafficMode,
 } from '@/services/plans/model';
+import { useRelayForwards } from '@/services/plans/queries';
 import type { InboundOption } from '@/services/xray/generate';
 import { protocolLabels } from '@/services/xray/model';
 import { errorMessage } from '@/utils/errors';
@@ -164,6 +167,9 @@ function DirectForm({
     multiplier: String(initial?.multiplier ?? 1),
   }));
   const [ipFilter, setIpFilter] = useState(initial?.ip_filter ?? disabledFilter);
+  const [relayForwards, setRelayForwards] = useState<RelayForwardRef[]>(() => initial?.relay_forwards ?? []);
+  const relayQuery = useRelayForwards();
+  const relayOptions = relayQuery.data ?? [];
   const [direction, setDirection] = useState<TrafficDirection>(initial?.traffic_direction ?? 'total');
   const [mode, setMode] = useState<TrafficMode>(initial?.traffic_mode ?? 'oneway');
   const [isReset, setIsReset] = useState(initial?.is_reset ?? false);
@@ -221,6 +227,7 @@ function DirectForm({
     if (saving) return;
     const payload: DirectInput = {
       key,
+      relay_forwards: relayForwards,
       enabled,
       starts_at: new Date(starts).toISOString(),
       expires_at: new Date(expires).toISOString(),
@@ -268,6 +275,7 @@ function DirectForm({
             invalid={invalid?.field === 'key'}
             onChange={(next) => {
               setKey(next);
+              if (next !== key) setRelayForwards([]);
               setInvalid(null);
             }}
           />
@@ -340,6 +348,22 @@ function DirectForm({
                 }}
               />
             </InboundFieldRow>
+
+            {key && (
+              <RelayForwardsField
+                targetKey={key}
+                options={relayOptions}
+                loading={relayQuery.isPending}
+                error={relayQuery.isError}
+                value={relayForwards}
+                ipLimit={Number(limits.ip_limit) || 0}
+                ipFilter={ipFilter}
+                onChange={(next) => {
+                  setRelayForwards(next);
+                  setInvalid(null);
+                }}
+              />
+            )}
 
             <InboundFieldRow label="统计方向">
               <SegmentFilter<TrafficDirection>

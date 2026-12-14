@@ -218,14 +218,14 @@ export function UsageDialog({
   const reset = async (key: string, name: string) => {
     const ok = await confirmDialog({
       title: `重置「${name}」的用量？`,
-      description: '重新发放本周期额度，只影响当前用户的此入站，其他入站不变。探针下次拉取后执行。',
+      description: '立即清零该用户在此入站的本周期用量。Agent 将在下次同步时应用新额度。',
       confirmText: '确认重置',
       variant: 'warning',
     });
     if (!ok) return;
     try {
       await resetUsage(assignment.id, key);
-      toast.success('已提交重置，等待 Agent 确认');
+      toast.success('该入站用量已清零');
     } catch (error) {
       toast.error(errorMessage(error, '重置失败'));
     }
@@ -277,7 +277,7 @@ export function UsageDialog({
       bodyClassName="flex flex-col gap-4 pb-5 [&>*]:shrink-0"
       footer={
         <>
-          <p className="min-w-0 flex-1 truncate text-12 text-fg-3">重置只影响该用户的单个入站，需等待 Agent 确认。</p>
+          <p className="min-w-0 flex-1 truncate text-12 text-fg-3">重置会立即清零该用户在所选入站的用量。</p>
           <Button variant="ghost" onClick={onClose}>
             关闭
           </Button>

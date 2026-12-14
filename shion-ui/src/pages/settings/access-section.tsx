@@ -7,7 +7,7 @@ import {
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Fragment, type ReactNode, useId, useState } from 'react';
+import { type ReactNode, useId, useState } from 'react';
 import { type AccessStatus, getAccessSettingsApi, saveAccessSettingsApi } from '@/apis/system-settings';
 import { Pill } from '@/components/display/pill';
 import { ConfirmPopover } from '@/components/feedback/confirm-popover';
@@ -171,8 +171,6 @@ function AccessForm({ value, certs }: { value: AccessStatus; certs: Cert[] }) {
   const missingSubUrl = subEnabled && !subUrl.trim();
   const missingCert = https && (!selected || (subEnabled && !subCert));
   const chosenSub = choices.find((cert) => cert.id === subCert);
-  const certName = (certId: string | null) =>
-    certId ? (certs.find((cert) => cert.id === certId)?.name ?? '证书已删除') : '未绑定证书';
   const chosen = choices.find((cert) => cert.id === selected);
   const host = hostOf(url);
   const covered = chosen ? certCovers(chosen, host) : true;
@@ -195,20 +193,6 @@ function AccessForm({ value, certs }: { value: AccessStatus; certs: Cert[] }) {
       : []),
     ...value.warnings,
   ];
-  const protocol = (enabled: boolean) => (enabled ? 'HTTPS' : 'HTTP');
-  const onOff = (enabled: boolean) => (enabled ? '开启' : '关闭');
-  const changes = [
-    { label: '协议', from: protocol(value.https_enabled), to: protocol(https) },
-    { label: '主控地址', from: value.public_url || '未设置', to: url || '未设置' },
-    { label: '主控证书', from: certName(value.certificate_id), to: certName(selected || null) },
-    { label: '独立订阅域名', from: onOff(value.subscription_enabled), to: onOff(subEnabled) },
-    { label: '订阅地址', from: value.subscription_url || '未设置', to: subUrl || '未设置' },
-    {
-      label: '订阅证书',
-      from: certName(value.subscription_certificate_id),
-      to: certName(subCert || null),
-    },
-  ].filter((change) => change.from !== change.to);
   async function apply() {
     try {
       await mutation.mutateAsync({
@@ -255,34 +239,34 @@ function AccessForm({ value, certs }: { value: AccessStatus; certs: Cert[] }) {
             {footerText}
           </p>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <Button
-              variant="ghost"
-              disabled={mutation.isPending}
-              onClick={() =>
-                void client.invalidateQueries({
-                  queryKey: queryKeys.access,
-                })
-              }
-            >
-              核对状态
-            </Button>
             <Button variant="ghost" disabled={!dirty || pending} onClick={reset}>
               还原
             </Button>
-            <ConfirmPopover
-              title="应用访问设置？"
-              description="应用后将验证监听和证书。需要重建监听时连接会短暂中断，失败时尝试恢复原配置。"
-              trigger={
-                <Button
-                  variant="primary"
-                  disabled={pending || missingSubUrl || missingCert || certOverlap}
-                  aria-busy={pending}
-                >
-                  {pending ? '切换中…' : '应用访问设置'}
-                </Button>
-              }
-              onConfirm={apply}
-            />
+            {schemeChanged ? (
+              <ConfirmPopover
+                title={`切换为 ${https ? 'HTTPS' : 'HTTP'}？`}
+                description="切换协议后会重建监听，当前连接会短暂断开并需要重新登录。"
+                trigger={
+                  <Button
+                    variant="primary"
+                    disabled={!dirty || pending || missingSubUrl || missingCert || certOverlap}
+                    aria-busy={pending}
+                  >
+                    {pending ? '切换中…' : '应用访问设置'}
+                  </Button>
+                }
+                onConfirm={apply}
+              />
+            ) : (
+              <Button
+                variant="primary"
+                disabled={!dirty || pending || missingSubUrl || missingCert || certOverlap}
+                aria-busy={pending}
+                onClick={() => void apply()}
+              >
+                {pending ? '保存中…' : '应用访问设置'}
+              </Button>
+            )}
           </div>
         </div>
       }
@@ -444,31 +428,6 @@ function AccessForm({ value, certs }: { value: AccessStatus; certs: Cert[] }) {
             ))}
           </ul>
         </Callout>
-      )}
-
-      {dirty && (
-        <div className="overflow-hidden rounded-control shadow-[inset_0_0_0_1px_var(--line-subtle)]">
-          <p className="bg-accent-soft/40 px-3.5 py-2 text-12 font-medium text-accent-text">待应用的变更</p>
-          {changes.length > 0 && (
-            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 px-3.5 py-2.5 text-12">
-              {changes.map((change) => (
-                <Fragment key={change.label}>
-                  <dt className="text-fg-3">{change.label}</dt>
-                  <dd className="min-w-0 break-all text-fg-2">
-                    <span className="text-fg-3 line-through decoration-fg-4">{change.from}</span>
-                    <span className="mx-1.5 text-fg-4">→</span>
-                    <span className="text-fg">{change.to}</span>
-                  </dd>
-                </Fragment>
-              ))}
-            </dl>
-          )}
-          <ul className="flex list-disc flex-col gap-0.5 px-3.5 pt-0.5 pb-3 pl-7 text-12 text-fg-3 marker:text-fg-4">
-            <li>应用时会验证监听与证书；需要重建监听时，页面和 Agent 连接会短暂断开。</li>
-            {schemeChanged && <li>切换协议后需要重新登录。</li>}
-            {url !== value.public_url && <li>已有 Agent 的主控地址不会自动迁移，请单独更新。</li>}
-          </ul>
-        </div>
       )}
 
       {(value.status !== 'applied' || value.operation_id || value.error) && (

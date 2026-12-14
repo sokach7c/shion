@@ -39,7 +39,6 @@ dist-ssr/
 **/.git
 
 # Root deployment and release artifacts
-/pg-data/
 /dist/
 /.shion-setup.*/
 /dev_test/

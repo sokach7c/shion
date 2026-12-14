@@ -1,5 +1,5 @@
 import { getXrayResourceUsageApi } from '@/apis/xray';
-import type { XrayConfig, XrayInbound } from '@/services/xray/types';
+import type { PortForward, XrayConfig, XrayInbound } from '@/services/xray/types';
 
 /** 行级差异（LCS）：配置文本通常几百行，O(n·m) 足够。 */
 export type DiffLine = { kind: 'same' | 'add' | 'remove'; text: string; oldNo: number | null; newNo: number | null };
@@ -60,43 +60,14 @@ export function collapseDiff(
   return out;
 }
 
-/** Summarize changed fields without serializing credentials or nested configuration. */
-export function draftChanges(before: XrayConfig, after: XrayConfig) {
-  const changes: string[] = [];
-  const names = { inbounds: '入站', outbounds: '出站', rules: '路由' };
-  for (const scope of ['inbounds', 'outbounds', 'rules'] as const) {
-    const old = new Map((before[scope] ?? []).map((item) => [item.id, item]));
-    const next = new Map((after[scope] ?? []).map((item) => [item.id, item]));
-    for (const id of new Set([...old.keys(), ...next.keys()])) {
-      const a = old.get(id),
-        b = next.get(id),
-        item = b ?? a;
-      if (!item || JSON.stringify(a) === JSON.stringify(b)) continue;
-      const label = 'tag' in item ? item.tag : item.name || id;
-      const fields = [...new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})])].filter(
-        (key) =>
-          JSON.stringify((a as unknown as Record<string, unknown>)?.[key]) !==
-          JSON.stringify((b as unknown as Record<string, unknown>)?.[key]),
-      );
-      changes.push(`${names[scope]}「${label}」：${!a ? '新增' : !b ? '删除' : `修改 ${fields.join('、')}`}`);
-    }
-    if (
-      [...old.keys()].join() !== [...next.keys()].join() &&
-      [...old.keys()].every((id) => next.has(id)) &&
-      old.size === next.size
-    )
-      changes.push(`${names[scope]}：调整顺序`);
-  }
-  const settings = Object.keys(after.settings).filter(
-    (key) =>
-      JSON.stringify(before.settings[key as keyof typeof before.settings]) !==
-      JSON.stringify(after.settings[key as keyof typeof after.settings]),
-  );
-  if (settings.length) changes.push(`高级设置：${settings.join('、')}`);
-  return changes;
+export type ListenerEndpoint = XrayInbound | PortForward;
+
+function isForward(item: ListenerEndpoint): item is PortForward {
+  return 'targetType' in item;
 }
 
-function networks(item: XrayInbound): string[] {
+function networks(item: ListenerEndpoint): string[] {
+  if (isForward(item)) return item.network.split(',');
   if (item.protocol === 'shadowsocks') return item.ss.network.split(',');
   if (
     item.protocol === 'hysteria' ||
@@ -138,8 +109,8 @@ function overlap(a: string, b: string) {
   );
 }
 
-const label = (item: XrayInbound) => `入站 ${item.tag}`;
-export function listenerConflict(item: XrayInbound, others: XrayInbound[]) {
+const label = (item: ListenerEndpoint) => (isForward(item) ? `端口转发 ${item.remark || item.id}` : `入站 ${item.tag}`);
+export function listenerConflict(item: ListenerEndpoint, others: ListenerEndpoint[]) {
   const listen = addresses(item.listen);
   const used = networks(item);
   for (const other of others) {
@@ -181,6 +152,16 @@ export function draftResourceUsages(
         const refs = ['target' in owner ? owner.target : null, 'outboundTarget' in owner ? owner.outboundTarget : null];
         if (refs.some((ref) => ref?.clientId === clientId && ref.kind === kind && ref.resourceId === id))
           usages.push(`${client.name} / ${'tag' in owner ? owner.tag : owner.name || owner.id}`);
+      }
+      for (const forward of client.forwards ?? []) {
+        if (
+          forward.targetType === 'inbound' &&
+          forward.targetInbound?.clientId === clientId &&
+          forward.targetInbound.kind === kind &&
+          forward.targetInbound.resourceId === id
+        ) {
+          usages.push(`${client.name} / 端口转发 ${forward.remark || forward.id}`);
+        }
       }
     }
   }

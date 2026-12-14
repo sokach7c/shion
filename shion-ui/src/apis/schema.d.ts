@@ -1061,23 +1061,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/clients/{client_id}/machine/unbind": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Unbind Machine */
-        post: operations["unbind_machine_api_v1_clients__client_id__machine_unbind_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/clients/{client_id}/master-url": {
         parameters: {
             query?: never;
@@ -1108,23 +1091,6 @@ export interface paths {
         /** Refresh */
         post: operations["refresh_api_v1_clients__client_id__refresh_post"];
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/clients/{client_id}/token-conflict": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /** Clear Token Conflict */
-        delete: operations["clear_token_conflict_api_v1_clients__client_id__token_conflict_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2153,6 +2119,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/plans/relay-forwards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Relay Forwards */
+        get: operations["relay_forwards_api_v1_plans_relay_forwards_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/plans/users/{user_id}": {
         parameters: {
             query?: never;
@@ -2394,40 +2377,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/remote/disconnect": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Disconnect Push */
-        post: operations["disconnect_push_api_v1_remote_disconnect_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/remote/heartbeat": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Report */
-        post: operations["report_api_v1_remote_heartbeat_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/remote/installation": {
         parameters: {
             query?: never;
@@ -2456,40 +2405,6 @@ export interface paths {
         put?: never;
         /** Probe */
         post: operations["probe_api_v1_remote_master_probe_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/remote/probe/{action}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Report */
-        post: operations["report_api_v1_remote_probe__action__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/remote/xray/sync": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Remote Sync */
-        post: operations["remote_sync_api_v1_remote_xray_sync_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3263,9 +3178,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "running" | "sent" | "failed" | "interrupted" | "suppressed" | "unknown" | "not_applicable";
-            /** Task Id */
-            task_id: string | null;
+            status: "pending" | "sent" | "failed" | "suppressed" | "unknown" | "not_applicable";
         };
         /**
          * AlertOperator
@@ -3492,6 +3405,10 @@ export interface components {
         ApiResponse_NotificationSettings_: {
             data: components["schemas"]["NotificationSettings"];
         };
+        /** ApiResponse[NotificationTestResult] */
+        ApiResponse_NotificationTestResult_: {
+            data: components["schemas"]["NotificationTestResult"];
+        };
         /** ApiResponse[Page[DeliveryRecord]] */
         ApiResponse_Page_DeliveryRecord__: {
             data: components["schemas"]["Page_DeliveryRecord_"];
@@ -3547,6 +3464,10 @@ export interface components {
         /** ApiResponse[RefreshResult] */
         ApiResponse_RefreshResult_: {
             data: components["schemas"]["RefreshResult"];
+        };
+        /** ApiResponse[RelayForwardCatalog] */
+        ApiResponse_RelayForwardCatalog_: {
+            data: components["schemas"]["RelayForwardCatalog"];
         };
         /** ApiResponse[ReleasedBinding] */
         ApiResponse_ReleasedBinding_: {
@@ -3879,6 +3800,11 @@ export interface components {
         AuthorizationView: {
             /** Applied Revision */
             applied_revision?: string | null;
+            /**
+             * Client Traffic Sample Error
+             * @default false
+             */
+            client_traffic_sample_error: boolean;
             /** Error */
             error?: string | null;
             /** Keys */
@@ -3887,6 +3813,11 @@ export interface components {
             reported_at?: string | null;
             /** Revision */
             revision: string;
+            /**
+             * Source Geoip Pending
+             * @default false
+             */
+            source_geoip_pending: boolean;
         };
         /** AutoUpdateState */
         AutoUpdateState: {
@@ -4206,8 +4137,6 @@ export interface components {
         };
         /** ClientCreate */
         ClientCreate: {
-            /** Agent Address */
-            agent_address?: string | null;
             /**
              * Auto Renew
              * @default false
@@ -4219,8 +4148,6 @@ export interface components {
             billing_cycle: components["schemas"]["BillingCycle"];
             /** @default sky */
             color: components["schemas"]["ClientColor"];
-            /** @default auto */
-            connection_mode: components["schemas"]["ConnectionMode"];
             /** Domain */
             domain?: string | null;
             /**
@@ -4318,8 +4245,6 @@ export interface components {
         };
         /** ClientRecord */
         ClientRecord: {
-            /** Agent Address */
-            agent_address: string | null;
             /** Agent Version */
             agent_version: string | null;
             /** Arch */
@@ -4329,12 +4254,9 @@ export interface components {
             /** Bandwidth Mbps */
             bandwidth_mbps: string | null;
             billing_cycle: components["schemas"]["BillingCycle"];
-            /** Bound Machine Id */
-            bound_machine_id?: string | null;
             /** City */
             city: string | null;
             color: components["schemas"]["ClientColor"];
-            connection_mode: components["schemas"]["ConnectionMode"];
             /** Country */
             country: string | null;
             /** Cpu Cores */
@@ -4407,7 +4329,6 @@ export interface components {
             status: "disabled" | "maintenance" | "online" | "offline" | "pending";
             /** Tags */
             tags: string[];
-            token_conflict?: components["schemas"]["TokenConflictInfo"] | null;
             /** Traffic Block Percent */
             traffic_block_percent: number;
             /**
@@ -4504,8 +4425,6 @@ export interface components {
          * @description 完整资产编辑，机器和凭据字段不在白名单。
          */
         ClientUpdate: {
-            /** Agent Address */
-            agent_address?: string | null;
             /**
              * Auto Renew
              * @default false
@@ -4517,8 +4436,6 @@ export interface components {
             billing_cycle: components["schemas"]["BillingCycle"];
             /** @default sky */
             color: components["schemas"]["ClientColor"];
-            /** @default auto */
-            connection_mode: components["schemas"]["ConnectionMode"];
             /** Domain */
             domain?: string | null;
             /**
@@ -4595,11 +4512,6 @@ export interface components {
              */
             traffic_reset_day: number;
         };
-        /**
-         * ConnectionMode
-         * @enum {string}
-         */
-        ConnectionMode: "auto" | "websocket" | "http" | "pull";
         /** CreateAcme */
         CreateAcme: {
             /**
@@ -4734,8 +4646,11 @@ export interface components {
             dedupe_key: string;
             /** Delivery Reason */
             delivery_reason: string | null;
-            /** Delivery Status */
-            delivery_status: string;
+            /**
+             * Delivery Status
+             * @enum {string}
+             */
+            delivery_status: "pending" | "sent" | "failed" | "suppressed";
             /** Event Key */
             event_key: string;
             /** Id */
@@ -4752,8 +4667,6 @@ export interface components {
             suppressed_reason: string | null;
             /** Target Id */
             target_id: string | null;
-            /** Task Id */
-            task_id: string | null;
             /** Title */
             title: string;
             /** Updated At */
@@ -4912,6 +4825,8 @@ export interface components {
              * @default 1
              */
             multiplier: number | string;
+            /** Relay Forwards */
+            relay_forwards?: components["schemas"]["RelayForwardRef"][];
             /**
              * Reset Day
              * @default 1
@@ -4976,6 +4891,8 @@ export interface components {
              * @default 1
              */
             multiplier: string;
+            /** Relay Forwards */
+            relay_forwards?: components["schemas"]["RelayForwardRef"][];
             /**
              * Reset Day
              * @default 1
@@ -5044,6 +4961,8 @@ export interface components {
         };
         /** Editor */
         Editor: {
+            /** Forwards */
+            forwards?: components["schemas"]["PortForward"][];
             /** Inbounds */
             inbounds: components["schemas"]["Inbound"][];
             /** Outbounds */
@@ -5575,7 +5494,7 @@ export interface components {
             maintenance_grace_seconds: number;
             /**
              * Offline Action
-             * @default stop
+             * @default keep_running
              * @enum {string}
              */
             offline_action: "stop" | "keep_running";
@@ -5679,11 +5598,6 @@ export interface components {
             /** Username */
             username: string;
         };
-        /** MachineBindingRequest */
-        MachineBindingRequest: {
-            /** Machine Id */
-            machine_id?: string | null;
-        };
         /** MaintenanceProgress */
         MaintenanceProgress: {
             /** Backlog Count */
@@ -5734,8 +5648,6 @@ export interface components {
         };
         /** MasterProbe */
         MasterProbe: {
-            /** Challenge */
-            challenge: string;
             /** Target Digest */
             target_digest: string;
         };
@@ -5962,6 +5874,11 @@ export interface components {
             /** Task Notifications Enabled */
             task_notifications_enabled?: boolean | null;
         };
+        /** NotificationTestResult */
+        NotificationTestResult: {
+            /** Message */
+            message: string;
+        };
         /** Observatory */
         Observatory: {
             /** Concurrency */
@@ -6008,7 +5925,7 @@ export interface components {
              * Domain Strategy
              * @enum {string}
              */
-            domain_strategy: "AsIs" | "UseIP" | "UseIPv4" | "UseIPv6";
+            domain_strategy: "AsIs" | "UseIP" | "UseIPv4" | "UseIPv6" | "UseIPv4v6" | "UseIPv6v4";
             /** Enabled */
             enabled: boolean;
             /**
@@ -6174,6 +6091,8 @@ export interface components {
              * @default 1
              */
             multiplier: string;
+            /** Relay Forwards */
+            relay_forwards?: components["schemas"]["RelayForwardRef"][];
             /**
              * Reset Day
              * @default 1
@@ -6242,6 +6161,8 @@ export interface components {
              * @default 1
              */
             multiplier: number | string;
+            /** Relay Forwards */
+            relay_forwards?: components["schemas"]["RelayForwardRef"][];
             /**
              * Speed Limit Mbps
              * @default 0
@@ -6276,6 +6197,8 @@ export interface components {
              * @default 1
              */
             multiplier: string;
+            /** Relay Forwards */
+            relay_forwards?: components["schemas"]["RelayForwardRef"][];
             /**
              * Speed Limit Mbps
              * @default 0
@@ -6436,6 +6359,47 @@ export interface components {
             traffic_mode: components["schemas"]["TrafficMode"];
             /** Updated At */
             updated_at: string;
+        };
+        /** PortForward */
+        PortForward: {
+            /**
+             * Enable
+             * @default true
+             */
+            enable: boolean;
+            /** Id */
+            id: string;
+            /**
+             * Listen
+             * @default
+             */
+            listen: string;
+            /**
+             * Network
+             * @default tcp,udp
+             * @enum {string}
+             */
+            network: "tcp" | "udp" | "tcp,udp";
+            /** Port */
+            port: number;
+            /**
+             * Remark
+             * @default
+             */
+            remark: string;
+            /**
+             * Target Address
+             * @default
+             */
+            target_address: string;
+            target_inbound?: components["schemas"]["ResourceTarget"] | null;
+            /** Target Port */
+            target_port?: number | null;
+            /**
+             * Target Type
+             * @enum {string}
+             */
+            target_type: "inbound" | "custom";
         };
         /** PortalLinkRecord */
         PortalLinkRecord: {
@@ -6756,6 +6720,44 @@ export interface components {
             subscriptionId: string;
             /** Updatedat */
             updatedAt: string;
+        };
+        /** RelayForwardCatalog */
+        RelayForwardCatalog: {
+            /** Items */
+            items: components["schemas"]["RelayForwardOption"][];
+        };
+        /** RelayForwardOption */
+        RelayForwardOption: {
+            /** Client Id */
+            client_id: string;
+            /** Client Name */
+            client_name: string;
+            /** Forward Id */
+            forward_id: string;
+            /** Host */
+            host: string;
+            /**
+             * Network
+             * @enum {string}
+             */
+            network: "tcp" | "udp" | "tcp,udp";
+            /** Online */
+            online: boolean;
+            /** Port */
+            port: number;
+            /** Published */
+            published: boolean;
+            /** Remark */
+            remark: string;
+            /** Target Key */
+            target_key: string;
+        };
+        /** RelayForwardRef */
+        RelayForwardRef: {
+            /** Client Id */
+            client_id: string;
+            /** Forward Id */
+            forward_id: string;
         };
         /** ReleaseSource */
         ReleaseSource: {
@@ -7191,7 +7193,7 @@ export interface components {
              * Freedom Strategy
              * @enum {string}
              */
-            freedom_strategy: "" | "AsIs" | "UseIP" | "UseIPv4" | "UseIPv6" | "ForceIP" | "ForceIPv4" | "ForceIPv6";
+            freedom_strategy: "" | "AsIs" | "UseIP" | "UseIPv4" | "UseIPv6" | "UseIPv4v6" | "UseIPv6v4" | "ForceIP" | "ForceIPv4" | "ForceIPv6" | "ForceIPv4v6" | "ForceIPv6v4";
             /**
              * Log Level
              * @enum {string}
@@ -7415,8 +7417,6 @@ export interface components {
             missing_geoip: string | null;
             /** More */
             more: boolean;
-            /** Source Geoip */
-            source_geoip: boolean;
         };
         /** SourceImportPayload */
         SourceImportPayload: {
@@ -8015,37 +8015,6 @@ export interface components {
             /** Name */
             name?: string | null;
         };
-        /** TokenConflictInfo */
-        TokenConflictInfo: {
-            /** Count */
-            count: number;
-            /** Detected At */
-            detected_at: string;
-            /** Existing Ip */
-            existing_ip: string;
-            /**
-             * Incoming Hostname
-             * @default
-             */
-            incoming_hostname: string;
-            /** Incoming Ip */
-            incoming_ip: string;
-            /**
-             * Incoming Machine Id
-             * @default
-             */
-            incoming_machine_id: string;
-            /**
-             * Incoming Os
-             * @default
-             */
-            incoming_os: string;
-            /**
-             * Reason
-             * @enum {string}
-             */
-            reason: "machine_mismatch" | "live_session";
-        };
         /** ToolActionView */
         ToolActionView: {
             /** Confirm */
@@ -8415,11 +8384,6 @@ export interface components {
             period_start?: string | null;
             /** Reported At */
             reported_at: string | null;
-            /**
-             * Requested Reset Sequence
-             * @default 0
-             */
-            requested_reset_sequence: string;
             /**
              * Reset Sequence
              * @default 0
@@ -11308,41 +11272,6 @@ export interface operations {
             };
         };
     };
-    unbind_machine_api_v1_clients__client_id__machine_unbind_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                client_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["MachineBindingRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_ClientRecord_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     status_api_v1_clients__client_id__master_url_get: {
         parameters: {
             query?: never;
@@ -11406,37 +11335,6 @@ export interface operations {
         };
     };
     refresh_api_v1_clients__client_id__refresh_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                client_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_ClientRecord_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    clear_token_conflict_api_v1_clients__client_id__token_conflict_delete: {
         parameters: {
             query?: never;
             header?: never;
@@ -13375,6 +13273,26 @@ export interface operations {
             };
         };
     };
+    relay_forwards_api_v1_plans_relay_forwards_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RelayForwardCatalog_"];
+                };
+            };
+        };
+    };
     assign_api_v1_plans_users__user_id__put: {
         parameters: {
             query?: {
@@ -13921,46 +13839,6 @@ export interface operations {
             };
         };
     };
-    disconnect_push_api_v1_remote_disconnect_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    report_api_v1_remote_heartbeat_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
     bootstrap_api_v1_remote_installation_get: {
         parameters: {
             query: {
@@ -14022,55 +13900,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    report_api_v1_remote_probe__action__post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                action: "sync" | "applied" | "epoch" | "report";
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    remote_sync_api_v1_remote_xray_sync_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
                 };
             };
         };
@@ -14615,12 +14444,12 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Successful Response */
-            202: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiResponse_TaskCreated_"];
+                    "application/json": components["schemas"]["ApiResponse_NotificationTestResult_"];
                 };
             };
         };

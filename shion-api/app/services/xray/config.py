@@ -10,7 +10,7 @@ import uuid
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from app.common.errors import Invalid
+from app.common.errors import Conflict, Invalid
 from app.services.xray.addresses import is_cloudflare, validate_vless_security
 
 USER_PROTOCOLS = frozenset({"vless", "vmess", "trojan", "hysteria", "shadowsocks", "mixed", "http"})
@@ -274,7 +274,7 @@ def outbound(item, strategy):
     )
 
 
-RESERVED_PREFIXES = ("shion-auto-",)
+RESERVED_PREFIXES = ("shion-auto-", "shion-fwd-")
 
 
 def listening_networks(item):
@@ -319,6 +319,46 @@ def register_listener(listeners, label, listen, port, networks):
     listeners.setdefault(port, []).append((label, addresses, networks))
 
 
+def register_forward(listeners, item):
+    register_listener(
+        listeners,
+        f"端口转发 {item.get('remark') or item['id']}",
+        item.get("listen", ""),
+        item["port"],
+        set(item["network"].split(",")),
+    )
+
+
+def check_site_forwards(editor, address, port):
+    listeners = {}
+    register_listener(listeners, "伪装站", address, port, {"tcp"})
+    for item in editor.get("forwards", []):
+        if item.get("enable") and item["port"] == port:
+            try:
+                register_forward(listeners, item)
+            except Invalid as exc:
+                raise Conflict(exc.detail) from None
+
+
+def forward_inbound(item, targets):
+    if item["targetType"] == "inbound":
+        target = targets.get("forward:" + target_key(item["targetInbound"]))
+        if not target:
+            raise Invalid("端口转发的目标入站尚未解析")
+        address, port = target["address"], target["port"]
+    else:
+        address, port = item["targetAddress"], item["targetPort"]
+    return compact(
+        {
+            "tag": f"shion-fwd-{item['id']}",
+            "listen": item["listen"],
+            "port": item["port"],
+            "protocol": "dokodemo-door",
+            "settings": {"address": address, "port": port, "network": item["network"]},
+        }
+    )
+
+
 def generate(data: dict, resolved=None):
     """Compile the editor already validated/serialized by save_in_session."""
     if len(json.dumps(data, ensure_ascii=False).encode()) > 3 * 1024**2:
@@ -341,6 +381,11 @@ def generate(data: dict, resolved=None):
     listeners = {}
     for item in ins:
         register_listener(listeners, f"入站 {item['tag']}", item["listen"], item["port"], listening_networks(item))
+    forwards = [item for item in data.get("forwards", []) if item["enable"]]
+    for item in forwards:
+        register_forward(listeners, item)
+    if forwards and not any(item["protocol"] == "freedom" and not item.get("target") for item in outs):
+        raise Invalid("启用端口转发需要至少一个启用的 Freedom 出站")
     if not outs:
         raise Invalid("至少需要一个启用的出站")
     if s["defaultOutbound"]:
@@ -376,6 +421,8 @@ def generate(data: dict, resolved=None):
         if item["mux"]["enabled"]:
             if compiled["protocol"] not in {"vless", "vmess"}:
                 raise Invalid("仅 VLESS/VMess 出站支持 Mux")
+            if compiled["protocol"] == "vless" and compiled["settings"].get("flow"):
+                raise Invalid("VLESS Vision 与 Mux 不能同时启用")
             compiled["mux"] = {"enabled": True, "concurrency": item["mux"]["concurrency"]}
         append_out(compiled)
     managed = {}
@@ -468,6 +515,17 @@ def generate(data: dict, resolved=None):
     pinned = [r for r in rules if r.get("ruleTag") in user_routes]
     rules = [r for r in rules if r.get("ruleTag") not in user_routes]
     rules[block_count:block_count] = pinned
+    forward_configs = [forward_inbound(item, resolved["targets"]) for item in forwards]
+    if forward_configs:
+        direct_tag = next(item["tag"] for item in out_configs if item["protocol"] == "freedom")
+        rules.insert(
+            0,
+            {
+                "ruleTag": "shion-fwd-direct",
+                "inboundTag": [item["tag"] for item in forward_configs],
+                "outboundTag": direct_tag,
+            },
+        )
     rule_tags = [rule["ruleTag"] for rule in rules if rule.get("ruleTag")]
     if len(set(rule_tags)) != len(rule_tags):
         raise Invalid("路由 ruleTag 重复")
@@ -490,13 +548,13 @@ def generate(data: dict, resolved=None):
                 "disableFallback": s["dnsDisableFallback"] or None,
             }
         ),
-        "inbounds": list(map(inbound, ins)),
+        "inbounds": [*map(inbound, ins), *forward_configs],
         "outbounds": out_configs,
         "routing": {"domainStrategy": s["routingStrategy"], "rules": rules},
         "policy": {
             "levels": {
                 "0": {
-                    "handshake": 4,
+                    "handshake": 8,
                     "connIdle": s["connIdle"],
                     **({"bufferSize": s["bufferSize"]} if s["bufferSize"] else {}),
                     "statsUserUplink": s["statsUser"],

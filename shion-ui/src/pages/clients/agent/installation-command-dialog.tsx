@@ -1,14 +1,11 @@
 import {
-  Alert02Icon as Alert,
   CheckIcon as Check,
   ArrowRight01Icon as Chevron,
   CopyIcon as Copy,
-  EyeIcon as Eye,
-  ViewOffSlashIcon as EyeOff,
   TerminalIcon as Terminal,
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
-import { type ReactNode, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { LoadingBlock } from '@/components/feedback/loading';
 import { Notice } from '@/components/feedback/notice';
 import { IconWell } from '@/components/panels/settings';
@@ -30,14 +27,6 @@ export type InstallationCommandState = {
 const requirements = ['Linux amd64 / arm64', 'systemd', 'root 权限', 'curl'];
 const logCommand = 'journalctl -u shion-agent.service -f';
 
-/** 把命令中的接入凭据替换为圆点，复制时仍使用完整命令。 */
-function maskToken(command: string) {
-  return command.replace(
-    /(--token\s+)('[^']*'|"[^"]*"|\S+)/,
-    (_, flag: string, token: string) => `${flag}${'•'.repeat(Math.min(24, Math.max(8, token.length)))}`,
-  );
-}
-
 function InlineCode({ children, copy }: { children: string; copy?: boolean }) {
   return (
     <span className="inline-flex max-w-full items-center gap-1 rounded-xs bg-inset px-1.5 py-px align-middle font-mono text-11 text-fg shadow-[inset_0_0_0_1px_var(--line-subtle)]">
@@ -53,20 +42,6 @@ function InlineCode({ children, copy }: { children: string; copy?: boolean }) {
         </button>
       )}
     </span>
-  );
-}
-
-function Step({ index, title, children }: { index: number; title: string; children: ReactNode }) {
-  return (
-    <li className="grid grid-cols-[1.25rem_minmax(0,1fr)] gap-x-2.5">
-      <span className="grid size-5 place-items-center rounded-full bg-inset font-mono text-11 text-fg-2 shadow-[inset_0_0_0_1px_var(--line)]">
-        {index}
-      </span>
-      <div className="min-w-0 pt-px">
-        <p className="text-13 font-medium text-fg">{title}</p>
-        <p className="mt-0.5 text-12 leading-relaxed text-fg-3">{children}</p>
-      </div>
-    </li>
   );
 }
 
@@ -116,18 +91,14 @@ export function InstallationCommandDialog({
 }) {
   // 关闭退场时保留最后一次的命令与说明，避免弹窗内容清空后闪成空框
   const state = useRetained(current);
-  const [reveal, setReveal] = useState(false);
   const [copied, setCopied] = useState(false);
   const ready = state?.status === 'ready' && Boolean(state.command);
-  // 每次打开（或切换客户端）重置显示状态
+  // 每次打开（或切换客户端）重置复制反馈
   const key = state ? `${state.id}:${state.status}` : '';
   const [shownKey, setShownKey] = useState(key);
   if (key !== shownKey) {
     setShownKey(key);
-    if (key) {
-      setReveal(false);
-      setCopied(false);
-    }
+    if (key) setCopied(false);
   }
   useEffect(() => {
     if (!copied) return;
@@ -151,7 +122,7 @@ export function InstallationCommandDialog({
       bodyClassName="pb-5"
       footer={
         <>
-          <span className="mr-auto hidden text-12 text-fg-3 sm:inline">命令只在此处显示，不进入列表或审计记录。</span>
+          <span className="mr-auto hidden text-12 text-fg-3 sm:inline">命令含客户端接入凭据，请勿公开分享。</span>
           <Button variant="ghost" onClick={onClose}>
             关闭
           </Button>
@@ -195,73 +166,16 @@ export function InstallationCommandDialog({
           {ready && (
             <div className="relative overflow-hidden rounded-card bg-inset shadow-[inset_0_0_0_1px_var(--line)]">
               <div className="flex items-center justify-between gap-2 border-b border-line-subtle px-3 py-1.5">
-                <span className="truncate text-11 text-fg-3">
-                  {reveal ? 'bash · root' : '凭据已隐藏，复制仍为完整命令'}
-                </span>
-                <div className="flex items-center gap-0.5">
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    aria-pressed={reveal}
-                    onClick={() => setReveal((v) => !v)}
-                    className="text-fg-3"
-                  >
-                    <HugeiconsIcon aria-hidden="true" icon={reveal ? EyeOff : Eye} />
-                    {reveal ? '隐藏凭据' : '显示凭据'}
-                  </Button>
-                  <Button size="xs" variant="ghost" onClick={() => void copy()} className="text-fg-3">
-                    <HugeiconsIcon aria-hidden="true" icon={copied ? Check : Copy} />
-                    {copied ? '已复制' : '复制'}
-                  </Button>
-                </div>
+                <span className="truncate text-11 text-fg-3">bash · root</span>
               </div>
-              <pre
-                className={cn(
-                  'max-h-40 overflow-auto px-3 py-2.5 font-mono text-12 leading-6 break-all whitespace-pre-wrap text-fg',
-                  reveal ? 'select-all' : 'select-none',
-                )}
-              >
+              <pre className="max-h-40 overflow-auto px-3 py-2.5 font-mono text-12 leading-6 break-all whitespace-pre-wrap text-fg select-all">
                 <span aria-hidden="true" className="mr-2 text-fg-4 select-none">
                   #
                 </span>
-                {reveal ? state.command : maskToken(state.command)}
+                {state.command}
               </pre>
             </div>
           )}
-
-          {state.status !== 'error' && (
-            <div className="flex items-start gap-2.5 rounded-control bg-amber/10 px-3 py-2.5 text-12 leading-relaxed text-fg-2 shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--data-amber)_25%,transparent)]">
-              <HugeiconsIcon
-                icon={Alert}
-                className="mt-0.5 size-3.5 shrink-0 text-amber"
-                strokeWidth={1.75}
-                aria-hidden="true"
-              />
-              <p>
-                命令中的 <InlineCode>--token</InlineCode>{' '}
-                是该客户端的接入凭据，持有者可以冒充此客户端接入主控。请勿发到群聊、工单或公开仓库；复制时会包含完整凭据。
-              </p>
-            </div>
-          )}
-
-          <section aria-labelledby="install-steps" className="flex flex-col gap-2.5">
-            <h3 id="install-steps" className="text-12 font-medium text-fg-2">
-              执行后会发生什么
-            </h3>
-            <ol className="flex flex-col gap-3">
-              <Step index={1} title="下载并校验安装包">
-                从主控获取已验证的发布清单与临时下载地址（30 分钟有效），下载对应架构的 Agent 并校验文件完整性。
-              </Step>
-              <Step index={2} title="写入配置并注册服务">
-                安装到 <InlineCode>/usr/local/bin/shion-agent</InlineCode>，配置写入{' '}
-                <InlineCode>/etc/shion-agent/config.yml</InlineCode>，注册并启动 systemd 服务
-                shion-agent；启动失败会恢复原安装文件。
-              </Step>
-              <Step index={3} title="接入主控">
-                Agent 按客户端的连接模式接入主控，首次上报后显示系统信息与监控数据。
-              </Step>
-            </ol>
-          </section>
 
           <ConnectionStatus id={state.id} />
 

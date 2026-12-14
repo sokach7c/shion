@@ -1,8 +1,4 @@
-import {
-  CheckmarkCircle02Icon as CheckCircle,
-  PlusIcon as Plus,
-  Settings02Icon as Settings,
-} from '@hugeicons/core-free-icons';
+import { CheckmarkCircle02Icon as CheckCircle, PlusIcon as Plus } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
@@ -61,7 +57,6 @@ export default function AlertsPage() {
   const rules = useQuery({
     queryKey: queryKeys.alerts.rules,
     queryFn: ({ signal }) => listAlertRulesApi(signal),
-    refetchInterval: 15_000,
   });
   const firing = useQuery({ ...firingAlertsQuery(), refetchInterval: 15_000 });
   const clients = useQuery({
@@ -201,16 +196,10 @@ export default function AlertsPage() {
         </span>
       }
       actions={() => (
-        <>
-          <Button variant="outline" onClick={() => setTab('notifications')}>
-            <HugeiconsIcon icon={Settings} strokeWidth={1.75} aria-hidden="true" />
-            <span className="max-sm:sr-only">通知设置</span>
-          </Button>
-          <Button variant="primary" disabled={!metrics.data} onClick={() => openRule({ ...blankRule })}>
-            <HugeiconsIcon icon={Plus} strokeWidth={1.75} aria-hidden="true" />
-            <span className="max-sm:sr-only">新增规则</span>
-          </Button>
-        </>
+        <Button variant="primary" disabled={!metrics.data} onClick={() => openRule({ ...blankRule })}>
+          <HugeiconsIcon icon={Plus} strokeWidth={1.75} aria-hidden="true" />
+          <span className="max-sm:sr-only">新增规则</span>
+        </Button>
       )}
       tabs={
         <ViewTabs

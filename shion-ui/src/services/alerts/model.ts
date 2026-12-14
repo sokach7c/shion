@@ -1,3 +1,4 @@
+import type { Dto } from '@/apis/dto';
 import type { RecordBase } from '@/apis/infrastructure';
 
 /** 告警规则、事件与通知模板的数据模型。 */
@@ -23,12 +24,7 @@ export type Rule = RecordBase & {
   active_count?: number;
 };
 
-export type AlertDelivery = {
-  status: 'pending' | 'running' | 'sent' | 'failed' | 'interrupted' | 'suppressed' | 'unknown' | 'not_applicable';
-  reason: string | null;
-  task_id: string | null;
-  sent_at: string | null;
-};
+export type AlertDelivery = Dto<'AlertDelivery'>;
 
 export type AlertEvent = RecordBase & {
   recovery_value: string | null;

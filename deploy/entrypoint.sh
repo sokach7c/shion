@@ -6,4 +6,4 @@ umask 077
 if [[ ${1:-serve} != serve ]]; then
   exec "$@"
 fi
-exec python /app/shion-api/run.py --config "${SHION_CONFIG:-/app/shion-api/config.yml}"
+exec python /app/shion-api/run.py

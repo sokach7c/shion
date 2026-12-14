@@ -220,9 +220,6 @@ export function ToolWorkspace({ server, tool }: { server: Client; tool: ToolDefi
 
   const historyItems = historyQuery.data?.items ?? [];
   const runningExec = historyItems.find((item) => item.status === 'running' || item.status === 'unknown') ?? null;
-  if (runningExec && activeExecId === null) {
-    setActiveExecId(runningExec.id);
-  }
   const shownExecId = activeExecId ?? runningExec?.id ?? null;
 
   const executionQuery = useQuery({
@@ -457,11 +454,11 @@ export function ToolWorkspace({ server, tool }: { server: Client; tool: ToolDefi
                 <Button
                   type="button"
                   variant="outline"
-                  size="sm"
+                  size="xs"
                   disabled={executionQuery.isFetching}
                   onClick={() => void executionQuery.refetch()}
                 >
-                  核对执行
+                  刷新状态
                 </Button>
               )}
               {(isRunning || currentExec.status === 'unknown') && (

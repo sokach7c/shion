@@ -9,35 +9,33 @@ from app.common.errors import Conflict, Invalid, NotFound
 from app.core.database import Database
 from app.models import Client, ExternalInbound, InboundIdentity, XrayPublication, XrayVersion
 from app.models.plans import UserInbound
+from app.services.plans import relays
 from app.services.plans.grants import inbound_plan_usages
 from app.services.xray import queries
 from app.services.xray.resources import requested, target
 
 
 def references(editor):
-    for item in editor.get("outbounds", []):
-        if item.get("target"):
-            yield item["target"]
-    for item in editor.get("rules", []):
-        if item.get("outboundTarget"):
-            yield item["outboundTarget"]
+    for _, _, ref in reference_owners(editor):
+        yield ref
 
 
 def resource_enabled(scope, item):
-    return item.get("enable" if scope == "inbounds" else "enabled", True)
+    return item.get("enable" if scope in {"inbounds", "forwards"} else "enabled", True)
 
 
 def resource_name(item):
+    if item.get("targetType") == "inbound":
+        return "端口转发 " + (item.get("remark") or item["id"])
     return item.get("name") or item.get("tag") or item["id"]
 
 
 def reference_owners(editor):
     """Stopping a caller does not detach its reference."""
-    for scope in ("outbounds", "rules"):
+    for scope, field in (("outbounds", "target"), ("rules", "outboundTarget"), ("forwards", "targetInbound")):
         for item in editor.get(scope, []):
-            for field in ("target", "outboundTarget"):
-                if item.get(field):
-                    yield scope, item, item[field]
+            if item.get(field):
+                yield scope, item, item[field]
 
 
 def local_references(editor):
@@ -66,6 +64,20 @@ async def current_drafts(db: AsyncSession):
     return await queries.latest_many(db, XrayVersion, client_ids)
 
 
+def published_inbound_references(published, cid, removed, disabled):
+    for caller, versions in published.items():
+        if caller == cid:
+            continue
+        for version in versions:
+            for scope, owner, ref in reference_owners(version.editor):
+                if ref.get("clientId") != cid or ref["kind"] != "inbound":
+                    continue
+                if ref["resourceId"] in removed or (
+                    scope == "forwards" and owner.get("enable") and ref["resourceId"] in disabled
+                ):
+                    yield f"客户端 {caller} 发布的 {resource_name(owner)}（需先解除引用并确认发布）"
+
+
 async def validate_drafts(db: AsyncSession, replacements, *, previous=None, published=None):
     external = {
         ref["resourceId"] for editor in replacements.values() for ref in references(editor) if ref["kind"] == "external"
@@ -83,6 +95,17 @@ async def validate_drafts(db: AsyncSession, replacements, *, previous=None, publ
     for cid, editor in replacements.items():
         before = previous[cid].editor if cid in previous else {}
         validate_local(editor)
+        after_forwards = relays.by_id(editor)
+        await relays.protect_removal(
+            db,
+            cid,
+            {
+                fid
+                for fid, forward in relays.by_id(before).items()
+                if relays.target_key(forward) != relays.target_key(after_forwards.get(fid))
+            },
+            remarks={item["id"]: item.get("remark", "") for item in before.get("forwards", [])},
+        )
         # Empty default means the first enabled outbound; never silently switch it on deletion.
         implicit = next((item for item in before.get("outbounds", []) if item["enabled"]), None)
         if (
@@ -111,15 +134,10 @@ async def validate_drafts(db: AsyncSession, replacements, *, previous=None, publ
                 for owner, _, target_scope, tag in local_references(editor):
                     if target_scope == scope and tag in removed_tags:
                         problems.append(f"{owner}：{tag}（不能用同名新资源替换被引用的身份）")
-            if scope == "inbounds" and removed:
-                kind = "inbound"
-                for caller, versions in published.items():
-                    if caller != cid and any(
-                        ref.get("clientId") == cid and ref["kind"] == kind and ref["resourceId"] in removed
-                        for version in versions
-                        for ref in references(version.editor)
-                    ):
-                        problems.append(f"客户端 {caller} 的发布配置（需先解除引用并确认发布）")
+            if scope == "inbounds":
+                disabled = {key for key, item in after.items() if not resource_enabled(scope, item)}
+                if removed or disabled:
+                    problems.extend(published_inbound_references(published, cid, removed, disabled))
         if problems:
             raise Conflict("资源仍被引用，无法删除或停用；" + "；".join(dict.fromkeys(problems)))
     for cid, editor in editors.items():
@@ -127,6 +145,8 @@ async def validate_drafts(db: AsyncSession, replacements, *, previous=None, publ
             target = ref.get("clientId")
             if not target or (cid not in replacements and target not in replacements):
                 continue
+            if scope == "forwards" and cid == target:
+                raise Invalid("端口转发不能指向当前客户端自身")
             target_scope = "inbounds"
             item = next(
                 (item for item in editors.get(target, {}).get(target_scope, []) if item["id"] == ref["resourceId"]),
@@ -195,8 +215,8 @@ async def affected_publication_callers(db: AsyncSession, resources, cid, editor)
                     affected.add(caller)
                     continue
                 try:
-                    before = await target(resources, db, caller, ref, mode == "proxy", source=(client, original))
-                    after = await target(resources, db, caller, ref, mode == "proxy", source=source)
+                    before = await target(resources, db, caller, ref, mode, source=(client, original))
+                    after = await target(resources, db, caller, ref, mode, source=source)
                 except (Conflict, Invalid, NotFound):
                     # Removed targets also require reviewing their callers.
                     # Candidate validation still rejects surviving invalid refs.
@@ -223,8 +243,17 @@ async def protect_client_removal(db: AsyncSession, cid):
     ):
         raise Conflict("客户端存在未确认发布，请先核对结果")
     drafts = await current_drafts(db)
+    await relays.protect_removal(
+        db,
+        cid,
+        remarks={item["id"]: item.get("remark", "") for item in drafts[cid].editor.get("forwards", [])}
+        if cid in drafts
+        else None,
+    )
     published, _ = await published_versions(db)
-    if any(ref for version in published.get(cid, []) for ref in references(version.editor)):
+    if any(
+        scope != "forwards" for version in published.get(cid, []) for scope, _, _ in reference_owners(version.editor)
+    ):
         raise Conflict("客户端发布配置仍引用其他资源，请先解除引用并确认发布，再删除客户端")
     for caller in set(drafts) | set(published):
         if caller == cid:

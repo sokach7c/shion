@@ -8,7 +8,7 @@
 | --- | --- |
 | `shion-api/` | Python 3.12+、FastAPI、SQLAlchemy、Alembic（基线 `0001_initial_schema`，0.1.0 发布后的结构变更按序追加迁移，不再改写基线）、uv；默认 SQLite，生产 Compose 支持 PostgreSQL 18 / SQLite |
 | `shion-ui/` | React 19、TypeScript、Vite 8、pnpm 10、Biome（Lint）+ Prettier（格式化）、Tailwind CSS、Base UI、React Query + Zustand；`pnpm build` 输出 `dist/` |
-| `deploy/` / `scripts/` / `.github/` | 容器入口与健康探测；纯 bash 的检查（`check.sh`）、部署初始化（`setup.sh`）、发布包（`build-release.sh`）与本地镜像（`build-image.sh`）脚本；单一 Release 工作流（`v*.*.*` tag 触发发布） |
+| `deploy/` / `scripts/` / `.github/` | 容器入口与健康探测；纯 bash 的检查（`check.sh`）、部署初始化（`setup.sh`）、发布包（`build-release.sh`）与本地镜像（`build-image.sh`）脚本；Docker（`v*.*.*` tag 触发）与 Release（手动触发无版本号部署包）双工作流 |
 
 主控入口 `shion-api/run.py`（装配在 `app/lifecycle.py`、`app/main.py`）。
 
@@ -28,7 +28,7 @@
 - 路由声明 `ApiResponse[...]`、tags 与权限依赖（集中在 `api/v1/deps.py`）；业务失败抛 `ServiceError`，日志用 `loguru.logger`，写操作接入稳定审计 action（严禁记录密码、Token 或解密正文）。
 - 写事务统一 `Database.session(write=True, lock_key=...)`（客户端锁 `client:{cid}`）；SQLite 串行化 `BEGIN IMMEDIATE`，PG 使用事务级 advisory lock，不以 DB 锁替代跨 `await` 领域锁。
 - 雪花 BIGINT ID 统一十进制字符串传输；业务时间存 UTC 毫秒文本；禁止物理外键；业务 DTO 用 `snake_case`；schema 变更须同步 ORM、迁移、DTO 与测试，兼容 SQLite 与 PostgreSQL。
-- 主控单进程、单副本运行，禁止启用多 Uvicorn worker 或复制已有雪花 worker 状态。
+- 主控单进程、单副本运行，禁止启用多 Uvicorn worker。雪花 ID 在进程内生成，离线恢复默认沿用备份中的节点号。
 
 ### 前端（`shion-ui`）
 
@@ -52,12 +52,12 @@
 
 ## 配置与安全契约
 
-- **配置与数据库**：`--config` > `SHION_CONFIG`；普通相对路径相对配置目录，SQLite 相对路径相对 `server.data_dir`。`SHION_DATABASE_TYPE` 显式选型，`SHION_SQLITE_PATH` / `POSTGRES_*` 覆盖字段；仅在 YAML 未设 `database.type` 且未设 `SHION_DATABASE_TYPE` 时，存在 `POSTGRES_*` 才自动切到 PG。生产镜像开启 `SHION_REQUIRE_UI=1`。
+- **配置与数据库**：后端采用 `pydantic-settings`（`app/core/config.py`）+ `.env` / 环境变量配置，不再使用独立 `config.yml`；加载顺序 `--env-file` > `SHION_ENV_FILE` > 当前目录/上级目录/后端目录 `.env`（无文件时直接读进程环境变量），进程环境变量优先于 `.env`。普通相对路径以 `.env` 所在目录（或当前工作目录）为基准，SQLite 相对路径以 `server.data_dir` 为基准。`SHION_DATABASE_TYPE` 显式选型，`SHION_SQLITE_PATH` / `POSTGRES_*` 配置连接字段；未设 `SHION_DATABASE_TYPE` 且存在非空 `POSTGRES_*` 时自动切到 PG。生产镜像开启 `SHION_REQUIRE_UI=1`。
 - **加密与会话**：Vault 使用 `shion:v1:` 用途隔离格式，**已有数据的 `auth.secret_key` 禁止轮换或重新生成**；禁止在服务层重复加密 ORM 加密字段。浏览器使用 HttpOnly `shion_session` + 同源 + `X-Shion-Request: 1` + 写操作 `X-CSRF-Token`；保留 `X-Shion-Session` / `X-Shion-Session-Changed` 与门户会话隔离。
-- **Agent 通信与发布**：使用 `securechan-v1` 与 `Authorization: Shion-Proof`。WebSocket 与 HTTP 推送握手须同时下发 v1 签名（旧版 Agent）与签名 v2（WS `signature_v2` 字段、HTTP `X-Key-Exchange-Signature` 头，内容为 `channel.handshake_message`），新版 Agent 只认 v2；HTTP 推送 `handshake: true` 的明文握手只含身份字段且不入库心跳。Agent 对主控文档严格解码，主控新增下发字段须同步 Agent 结构体。Pull 所有 `X-Encrypted: 1` 请求（含 GET 与空体 POST）必须加密信封（空正文加密 `b''`），拒绝同时携带 `X-Key-Exchange` 与 `X-Encrypted: 1`；`User-Agent` 不用于鉴权。发布验签固定公钥 `shion-agent/internal/selfupdate/public-key.txt`，清单域前缀 `"shion-agent-release\n"`。
-- **运行态策略**：GEO 按实际配置与授权依赖按需下载和更新（无依赖不自动下载，管理员 force 仍可用）；授权 `offline_action` 支持 `stop` / `keep_running`（默认 `stop`），不绕过账本代次、序号和恢复确认；Xray `applying`/`unknown` 发布可在 `Load()` 与实时 `Notify()` 自愈并核验修订与摘要；WARP/FakeSite 允许重试收敛，不形成永久 `unknown` 锁，WARP license 仅在已注册且 `license_active is True` 时确认成功；证书/GEO 回执按 Snowflake ID 降序保留最新 50 条并持久化 `retired` 水位。
-- **敏感文件**：禁止提交 `.env`、`config.yml`、私钥、Token、数据库、日志、`.shionbak` 与构建产物；Docker 上下文与发布包坚持白名单，镜像仓库由 `release` 环境的 `DOCKER_REPO` 指定。源码中的 `setup.sh`、`.env.example` 与 Compose 默认 `sokacho/shion:latest`；发布包由 `build-release.sh` 固定为当期版本 `REPO:X.Y.Z`。
-- **CI/CD**：脚本只用 bash（兼容 macOS 自带 bash 3.2：不用 `mapfile`，非 ASCII 文字前的变量写成 `${var}`，空数组用 `${a[@]+"${a[@]}"}`），并须通过 `shellcheck --severity=style`；断言不用 `! cmd`（`set -e` 下不生效），改用 `if cmd; then fail; fi`。工作流保持简单：只有一个 `release.yml`，仅在推送 `vX.Y.Z` tag 时运行（tag 去掉 `v` 即版本号，镜像与发布包仍为 `X.Y.Z`），不在 CI 中运行检查，**打 tag 前须本地通过 `./scripts/check.sh`**；Action 使用主版本标签，不引入 Dependabot 等机器人；默认 `contents: read`，只有 `release` job 可写；发布包附 `.sha256`，同一输入逐字节可复现。只有 Release 工作流推送镜像，`build-image.sh` 仅本地 `--load`。
+- **Agent 通信与发布**：Agent 从 `master_url`（HTTPS）主动建立 WSS 连接，首帧 `auth` 携带 `token` 和 `instance_id`（也可由 Upgrade 请求携带 `Authorization: Bearer <token>`）。同客户端新连接接管旧连接。心跳、探针、Xray 同步和管理 RPC 统一使用 JSON 文本帧，主控迁移探针通过 HTTPS Bearer 校验 `target_digest`。Agent 对主控文档严格解码，主控新增下发字段须同步 Agent 结构体。`User-Agent` 不用于鉴权。发布验签固定公钥 `shion-agent/internal/selfupdate/public-key.txt`，清单域前缀 `"shion-agent-release\n"`。
+- **运行态策略**：GEO 按实际配置与授权依赖按需下载和更新（无依赖不自动下载，管理员 force 仍可用）；授权 `offline_action` 支持 `stop` / `keep_running`（默认 `keep_running`），单份 `entries` 授权携带主控用量基线，按 `reset_sequence` 与周期单调合并，首次同步自动补齐账户和网卡日流量；Xray `applying`/`unknown` 发布可在 `Load()` 与实时 `Notify()` 自愈并核验修订与摘要；WARP/FakeSite 允许重试收敛，不形成永久 `unknown` 锁，WARP license 仅在已注册且 `license_active is True` 时确认成功；证书/GEO 回执按 Snowflake ID 降序保留最新 50 条并持久化 `retired` 水位。
+- **敏感文件**：禁止提交 `.env`、`config.yml`、私钥、Token、数据库、日志、`.shionbak` 与构建产物；Docker 上下文与发布包坚持白名单，镜像仓库由 `release` 环境的 `DOCKER_REPO` 指定。源码与发布包中的 `setup.sh`、`.env.example` 与 Compose 统一使用 `<REPO>:latest`（默认 `sokacho/shion:latest`）。
+- **CI/CD**：脚本只用 bash（兼容 macOS 自带 bash 3.2：不用 `mapfile`，非 ASCII 文字前的变量写成 `${var}`，空数组用 `${a[@]+"${a[@]}"}`），并须通过 `shellcheck --severity=style`；断言不用 `! cmd`（`set -e` 下不生效），改用 `if cmd; then fail; fi`。工作流拆分为两个独立文件：`docker.yml` 仅在推送 `vX.Y.Z` tag 时构建并推送多架构镜像 `DOCKER_REPO:X.Y.Z` 与 `:latest`；`release.yml` 仅手动触发（`workflow_dispatch`），构建不带版本号的部署包 `shion.zip` 与 `.sha256`（镜像使用 `DOCKER_REPO:latest`）并更新滚动 `latest` Release。不在 CI 中运行检查，**打 tag 前须本地通过 `./scripts/check.sh`**；Action 使用主版本标签，不引入 Dependabot 等机器人；默认 `contents: read`，只有 `release` job 可写；发布包附 `.sha256`，同一输入逐字节可复现。只有 Docker 工作流推送镜像，`build-image.sh` 仅本地 `--load`。
 
 ## 验证命令
 
@@ -74,7 +74,7 @@
 
 # 其他常用命令
 (cd shion-ui && pnpm gen:api) # 后端 schema 变更后重新生成 src/apis/schema.d.ts（需 uv）
-./scripts/build-release.sh test       # 刷新 dev_test/ 测试部署模板（不清理已有数据）
-./scripts/build-release.sh 0.0.0      # 生成 dist/shion-0.0.0.zip 与 .sha256（不覆盖已有文件）
+./scripts/build-release.sh test       # 刷新 dev_test/ 测试部署模板（不清理已有数据与 .env）
+./scripts/build-release.sh            # 生成 dist/shion.zip 与 .sha256（无版本号，镜像 :latest）
 ./scripts/build-image.sh              # 本地构建 shion:dev 镜像（只 --load，不推送）
 ```

@@ -98,7 +98,7 @@ function stats(rows: Row[], key: string) {
   const values = rows.map((row) => row[key]).filter((value): value is number => typeof value === 'number');
   if (!values.length) return null;
   return {
-    last: typeof rows.at(-1)?.[key] === 'number' ? (rows.at(-1)?.[key] as number) : null,
+    last: values.at(-1) ?? null,
     avg: values.reduce((sum, value) => sum + value, 0) / values.length,
     peak: Math.max(...values),
     sum: values.reduce((sum, value) => sum + value, 0),

@@ -15,16 +15,14 @@ import { NumberInput, TextInput, TokenInput } from '@/components/form/fields';
 import { IconWell, Row, SettingsCard, SwitchRow } from '@/components/panels/settings';
 import { Button } from '@/components/ui/button';
 import { Segmented } from '@/components/ui/segmented';
-import { toast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
-import { useSettingsDraft } from '@/pages/clients/detail/xray/shared';
 import type { Client as Server } from '@/services/clients/model';
-import { jsonError } from '@/services/xray/model';
+import { jsonError, type SettingsSectionKey, validateXraySettings } from '@/services/xray/model';
 import { useXrayConfig } from '@/services/xray/queries';
-import { xrayActions } from '@/services/xray/store';
+import { useXraySavedSettings, xrayActions } from '@/services/xray/store';
 import type { XraySettings } from '@/services/xray/types';
 
-type SectionKey = 'general' | 'connection' | 'logs' | 'dns' | 'observatory' | 'advanced';
+type SectionKey = SettingsSectionKey;
 
 const sections: {
   key: SectionKey;
@@ -73,30 +71,10 @@ const sections: {
     label: '高级 JSON',
     icon: Braces,
     description:
-      '补充表单未覆盖的顶层字段（如 fakeDns、burstObservatory、version）。inbounds、outbounds、routing 由表单管理，写入后无法保存。',
+      '补充表单未覆盖的顶层字段（如 fakeDns、burstObservatory、version）。inbounds、outbounds、routing 由表单管理，写入后无法发布。',
     fields: ['advancedJson'],
   },
 ];
-
-function validate(settings: XraySettings): { section: SectionKey; message: string } | null {
-  if (settings.connIdle === null || !Number.isInteger(settings.connIdle) || settings.connIdle < 0)
-    return { section: 'connection', message: '空闲时限必须是非负整数。' };
-  if (settings.bufferSize === null || !Number.isInteger(settings.bufferSize) || settings.bufferSize < 0)
-    return { section: 'connection', message: '缓冲区必须是非负整数。' };
-  const servers = jsonError(settings.dnsServers, 'array');
-  if (servers) return { section: 'dns', message: `DNS 服务器：${servers}` };
-  const hosts = jsonError(settings.dnsHosts, 'object');
-  if (hosts) return { section: 'dns', message: `Hosts：${hosts}` };
-  if (settings.observatory.enabled) {
-    if (!/^\d+(?:\.\d+)?(?:ms|s|m|h)$/.test(settings.observatory.probeInterval.trim()))
-      return { section: 'observatory', message: '探测间隔格式如 30s、1m。' };
-    if (!/^https?:\/\//.test(settings.observatory.probeUrl))
-      return { section: 'observatory', message: '探测 URL 必须是 HTTP(S) 地址。' };
-  }
-  const advanced = jsonError(settings.advancedJson, 'object');
-  if (advanced) return { section: 'advanced', message: `高级 JSON：${advanced}` };
-  return null;
-}
 
 /** 字段标签：已修改的字段带强调色圆点。 */
 function FieldLabel({ changed, children }: { changed: boolean; children: ReactNode }) {
@@ -202,7 +180,7 @@ function SettingsSection({
             </span>
           ) : dirty ? (
             <span className="inline-flex h-5 shrink-0 items-center rounded-xs bg-accent-soft px-1.5 text-11 text-accent-text">
-              未保存
+              草稿
             </span>
           ) : undefined
         }
@@ -250,34 +228,18 @@ function SectionMark({ state }: { state: 'error' | 'dirty' | null }) {
 }
 
 function SettingsForm({ server, settings }: { server: Server; settings: XraySettings }) {
-  const { draft, base, update: setDraft, clear } = useSettingsDraft(server.id, settings);
-  const [error, setError] = useState<{ section: SectionKey; message: string } | null>(null);
-  const set = (patch: Partial<XraySettings>) => {
-    setDraft((current) => ({ ...current, ...patch }));
-    setError(null);
-  };
-  const changed = (key: keyof XraySettings) => JSON.stringify(draft[key]) !== JSON.stringify(settings[key]);
+  const saved = useXraySavedSettings(server.id);
+  const actions = xrayActions(server.id);
+  const draft = settings;
+  const error = validateXraySettings(draft);
+  const set = (patch: Partial<XraySettings>) => actions.saveSettings({ ...draft, ...patch });
+  const changed = (key: keyof XraySettings) => JSON.stringify(draft[key]) !== JSON.stringify(saved[key]);
   const label = (key: keyof XraySettings, text: string) => <FieldLabel changed={changed(key)}>{text}</FieldLabel>;
   const observatoryChanged = (key: keyof XraySettings['observatory']) =>
-    JSON.stringify(draft.observatory[key]) !== JSON.stringify(settings.observatory[key]);
+    JSON.stringify(draft.observatory[key]) !== JSON.stringify(saved.observatory[key]);
   const dirtySections = sections.filter((item) => item.fields.some(changed)).map((item) => item.key);
   const dirty = dirtySections.length > 0;
   const { observatory } = draft;
-  async function save() {
-    const invalid = validate(draft);
-    if (invalid) {
-      scrollToSection(invalid.section);
-      return setError(invalid);
-    }
-    if (!(await xrayActions(server.id, base).saveSettings(draft))) return;
-    clear();
-    toast.success('高级设置已保存', { description: '仅暂存于当前浏览器，发布后生效。' });
-  }
-
-  const undo = () => {
-    clear();
-    setError(null);
-  };
   const [active, setActive] = useActiveSection();
   const jump = (key: SectionKey) => {
     setActive(key);
@@ -287,9 +249,9 @@ function SettingsForm({ server, settings }: { server: Server; settings: XraySett
   const status = error ? (
     <span className="text-rose">{error.message}</span>
   ) : dirty ? (
-    <span className="text-accent-text">{dirtySections.length} 个分区有未保存的修改</span>
+    <span className="text-accent-text">{dirtySections.length} 个分区已修改，可在顶部重置或发布</span>
   ) : (
-    <span className="text-fg-3">保存到浏览器草稿，发布后生效</span>
+    <span className="text-fg-3">修改实时写入本地草稿，顶部点击发布后生效</span>
   );
 
   return (
@@ -338,15 +300,10 @@ function SettingsForm({ server, settings }: { server: Server; settings: XraySett
                 {status}
               </p>
             </div>
-            {dirty && (
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button variant="ghost" size="sm" onClick={undo}>
-                  撤销
-                </Button>
-                <Button size="sm" variant="primary" onClick={save}>
-                  保存设置
-                </Button>
-              </div>
+            {error && (
+              <Button variant="outline" size="sm" onClick={() => jump(error.section)}>
+                定位错误
+              </Button>
             )}
           </div>
           <SettingsSection id="general" error={error} dirty={dirtySections.includes('general')}>
@@ -358,9 +315,21 @@ function SettingsForm({ server, settings }: { server: Server; settings: XraySett
                 }
                 options={[
                   { value: 'inherit', label: '继承各出站' },
-                  ...(['AsIs', 'UseIP', 'UseIPv4', 'UseIPv6', 'ForceIP', 'ForceIPv4', 'ForceIPv6'] as const).map(
-                    (value) => ({ value, label: value }),
-                  ),
+                  ...(
+                    [
+                      'AsIs',
+                      'UseIP',
+                      'UseIPv4',
+                      'UseIPv6',
+                      'UseIPv4v6',
+                      'UseIPv6v4',
+                      'ForceIP',
+                      'ForceIPv4',
+                      'ForceIPv6',
+                      'ForceIPv4v6',
+                      'ForceIPv6v4',
+                    ] as const
+                  ).map((value) => ({ value, label: value })),
                 ]}
                 ariaLabel="直连解析策略"
                 className="h-8 w-full"
@@ -561,7 +530,7 @@ function SettingsForm({ server, settings }: { server: Server; settings: XraySett
   );
 }
 
-/** 高级设置：左侧分区菜单，右侧居中定宽的单列表单；编辑后在表单上方的吸顶栏保存。 */
+/** 高级设置：左侧分区菜单，右侧居中定宽的单列表单；修改实时写入本地草稿。 */
 export function SettingsView({ server }: { server: Server }) {
   const config = useXrayConfig(server.id);
   return <SettingsForm key={server.id} server={server} settings={config.settings} />;

@@ -42,7 +42,7 @@ services:
       - -c
       - "log_timezone=${TZ:-Asia/Shanghai}"
     volumes:
-      - ./pg-data:/var/lib/postgresql
+      - ./data/postgres:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p \"$$POSTGRES_PORT\" -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s

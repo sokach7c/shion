@@ -100,13 +100,10 @@ class MetricIngestState(TimestampMixin, Base):
     config_revision: Mapped[str] = mapped_column(SnowflakeID(), comment="目标配置修订")
     applied_revision: Mapped[str | None] = mapped_column(SnowflakeID(), comment="确认配置修订")
     report_epoch: Mapped[str | None] = mapped_column(String(36), comment="上报代次")
-    last_sequence: Mapped[int | None] = mapped_column(BigInteger, comment="提交序号")
-    payload_hash: Mapped[str | None] = mapped_column(String(64), comment="提交批次摘要")
     committed_at: Mapped[str | None] = mapped_column(UTCText(), comment="提交时间")
     group_status: Mapped[dict] = mapped_column(
         JSON().with_variant(JSONB(), "postgresql"), default=dict, comment="采集组状态"
     )
-    __table_args__ = (CheckConstraint("last_sequence IS NULL OR last_sequence > 0", name="ck_metric_ingest_sequence"),)
 
 
 class MetricMaintenanceState(EntityMixin, Base):

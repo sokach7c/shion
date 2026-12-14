@@ -46,12 +46,9 @@ export function useClientActions({
       return;
     }
 
-    toast.success(`已登记 ${config.name}`, {
-      description: '在客户端上运行安装命令，探针首次上报后自动补全系统信息。',
-      action: { label: '复制安装命令', onClick: () => void install({ id, name: config.name }) },
-      duration: 10_000,
-    });
+    toast.success(`已登记 ${config.name}`);
     onCreated?.(id);
+    void install({ id, name: config.name });
   }
 
   async function remove(server: Client) {
@@ -68,15 +65,6 @@ export function useClientActions({
   }
 
   async function toggleEnabled(server: Client) {
-    if (server.enabled) {
-      const ok = await confirmDialog({
-        title: `停用 ${server.name} 的接入？`,
-        description: '停用后探针将被拒绝接入，不再接收监控上报；远端服务不受影响，可随时重新启用。',
-        confirmText: '停用接入',
-        variant: 'warning',
-      });
-      if (!ok) return;
-    }
     await clientActions.setEnabled(server.id, !server.enabled);
     toast.success(server.enabled ? '已停用接入' : '已启用接入');
   }

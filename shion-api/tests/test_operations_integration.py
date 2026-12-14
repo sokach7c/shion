@@ -5,11 +5,9 @@ import base64
 import io
 import json
 import sqlite3
-import time
 import zipfile
 from unittest.mock import AsyncMock, Mock, patch
 
-import httpx
 from sqlalchemy import select, text
 from support import SQLiteCase
 from test_xray_editor import inbound_payload
@@ -19,6 +17,7 @@ from app.lifecycle import build_resources
 from app.models import (
     CertificateDnsCredential,
     CertificateExecution,
+    CertificateTarget,
     Client,
     ClientFakeSite,
     ClientRuntime,
@@ -164,7 +163,6 @@ class OperationsIntegrationTests(SQLiteCase):
                     name="node",
                     token_hash="a" * 64,
                     token_ciphertext="test",
-                    agent_address="https://agent.example",
                     runtime=ClientRuntime(),
                 )
             )
@@ -348,7 +346,7 @@ class OperationsIntegrationTests(SQLiteCase):
         history = cert_dto.ExecutionHistory.model_validate(await certs.history(self.certs, cid, 0))
         self.assertEqual(history.items[0].status, "success")
 
-    async def test_certificate_disconnect_keeps_unknown_and_queries_only(self):
+    async def test_certificate_disconnect_marks_failed_and_allows_manual_receipt_and_redeploy(self):
         cid = await self.self_signed()
         task, payload = await self.prepare_deploy(cid)
         self.call.side_effect = ConnectionError("offline")
@@ -357,7 +355,7 @@ class OperationsIntegrationTests(SQLiteCase):
         async with self.db.session() as session:
             execution = await session.get(CertificateExecution, payload["execution_ids"][0])
             assert execution
-            self.assertEqual(execution.status, "unknown")
+            self.assertEqual((execution.status, execution.error_code), ("failed", "deployment_unconfirmed"))
             with self.assertRaises(Conflict):
                 await certs.protect_client_removal(session, "1")
         await self.finish_job(task)
@@ -366,6 +364,58 @@ class OperationsIntegrationTests(SQLiteCase):
         self.call.return_value = {"status": "unknown"}
         await certs.reconcile(self.certs, cid, payload["execution_ids"][0])
         self.assertEqual(self.call.call_args.args[2], "/api/v1/operations/certificate_receipt")
+
+        await certs.enqueue_deploy(self.certs, cid, None)
+
+    async def test_certificate_cancellation_releases_running_execution(self):
+        cid = await self.self_signed()
+        task, payload = await self.prepare_deploy(cid)
+        eid = payload["execution_ids"][0]
+
+        async def cancel(*args, **kwargs):
+            async with self.db.session() as session:
+                execution = await session.get(CertificateExecution, eid)
+                assert execution
+                self.assertEqual(execution.status, "running")
+            raise asyncio.CancelledError
+
+        self.call.side_effect = cancel
+        with self.assertRaises(asyncio.CancelledError):
+            await certs.run_deploy(self.certs, payload)
+        await self.finish_job(task)
+        async with self.db.session() as session:
+            execution = await session.get(CertificateExecution, eid)
+            assert execution
+            self.assertEqual((execution.status, execution.error_code), ("failed", "deployment_unconfirmed"))
+        await certs.enqueue_deploy(self.certs, cid, None)
+
+    async def test_certificate_reconcile_preserves_stage_failure_and_can_retry_command_once(self):
+        cid = await self.self_signed()
+        target = cert_dto.Deployment(type="agent", client_id="1", command="true")
+        await certs.get_targets(self.certs, cid, cert_dto.Deployments(deployments=[target], auto_deploy=False))
+        task = await certs.enqueue_deploy(self.certs, cid, None)
+        payload = await self.job_payload(task)
+        eid = payload["execution_ids"][0]
+        self.call.side_effect = TimeoutError()
+        with self.assertRaises(TaskFailure):
+            await certs.run_deploy(self.certs, payload)
+        await self.finish_job(task)
+        self.call.side_effect = None
+        self.call.return_value = {
+            "status": "partial",
+            "file_status": "success",
+            "command_status": "failed",
+            "error_code": "command_failed",
+            "exit_code": 1,
+        }
+        await certs.reconcile(self.certs, cid, eid)
+        retry = await certs.retry_command(self.certs, cid, eid, None)
+        self.call.return_value = {"status": "success"}
+        await certs.run_deploy(self.certs, await self.job_payload(retry))
+        self.assertEqual(self.call.call_args.args[3]["retry_of"], eid)
+        await self.finish_job(retry)
+        with self.assertRaises(Conflict):
+            await certs.retry_command(self.certs, cid, eid, None)
 
     async def test_master_tls_selection_and_hostname_check(self):
         cid = await self.self_signed()
@@ -385,7 +435,7 @@ class OperationsIntegrationTests(SQLiteCase):
         self.assertIsNotNone(loaded)
         self.assertEqual(intent["desired"]["version_id"], vid)
 
-    async def test_receipt_rotation_and_expiry_never_replay(self):
+    async def test_legacy_unknown_allows_edit_and_expired_receipt_never_replays(self):
         cid = await self.self_signed()
         task, payload = await self.prepare_deploy(cid)
         await self.finish_job(task)
@@ -394,23 +444,8 @@ class OperationsIntegrationTests(SQLiteCase):
             first = await session.get(CertificateExecution, eid)
             assert first
             first.status = "unknown"
-            for _ in range(5):
-                session.add(
-                    CertificateExecution(
-                        version_id=first.version_id,
-                        target_id=first.target_id,
-                        client_id="1",
-                        snapshot={},
-                        status="unknown",
-                    )
-                )
-        with patch.object(certs, "reconcile", AsyncMock(side_effect=ConnectionError)) as probe:
-            await certs.reconcile_pending(self.certs)
-            await certs.reconcile_pending(self.certs)
-            execution_ids = {call.args[2] for call in probe.await_args_list}
-            self.assertEqual(len(execution_ids), 6)
-        for execution_id in execution_ids:
-            await certs.apply_result(self.certs, execution_id, {"status": "unknown", "error_code": "receipt_expired"})
+        await certs.flags(self.certs, cid, cert_dto.Flags(auto_deploy=False))
+        await certs.apply_result(self.certs, eid, {"status": "unknown", "error_code": "receipt_expired"})
         with self.assertRaises(Conflict):
             await certs.reconcile(self.certs, cid, eid)
         with self.assertRaises(Conflict):
@@ -452,7 +487,7 @@ class OperationsIntegrationTests(SQLiteCase):
                 self.assertEqual((execution.status, execution.error_code), ("failed", "deployment_not_started"))
             await sites.protect_client_removal(session, "1")
 
-    async def test_failed_deploy_does_not_change_binding_on_stop_or_allow_delete(self):
+    async def test_failed_deploy_preserves_binding_and_allows_client_removal(self):
         await self.make_site()
         async with self.db.session(write=True) as session:
             row = ClientFakeSite(
@@ -470,14 +505,14 @@ class OperationsIntegrationTests(SQLiteCase):
                 assert row
                 self.assertIsNone(row.pending_site_id)
                 self.assertEqual(row.site_id, "previous")
-                with self.assertRaises(Conflict):
-                    await sites.protect_client_removal(session, "1")
+                await sites.protect_client_removal(session, "1")
             task = await sites.enqueue(
                 self.sites,
                 "1",
                 site_dto.Operation.model_validate({"action": action, "expected_updated_at": row.updated_at}),
             )
-            operation = (await self.job_payload(task))["operation"]
+            payload = await self.job_payload(task)
+            operation = payload["operation"]
             await self.finish_job(task)
             enabled = action == "start"
             reply = {
@@ -489,12 +524,29 @@ class OperationsIntegrationTests(SQLiteCase):
             }
             for wrong in ({"running": not enabled}, {"enabled": not enabled}, {"operation_id": "wrong"}):
                 with self.assertRaises(Conflict):
-                    await sites.accept(self.sites, "1", operation["id"], {**reply, **wrong})
-            await sites.accept(self.sites, "1", operation["id"], reply)
+                    await sites.accept(self.sites, payload, {**reply, **wrong})
+            await sites.accept(self.sites, payload, reply)
         async with self.db.session() as session:
             row = await sites.binding(session, "1")
             assert row
             self.assertEqual(row.site_id, "previous")
+
+    async def test_site_deployment_cannot_claim_published_forward_port(self):
+        site = await self.make_site()
+        editor = editor_payload()
+        editor["forwards"] = [
+            {
+                "id": "web",
+                "port": 20667,
+                "target_type": "custom",
+                "target_address": "example.org",
+                "target_port": 443,
+            }
+        ]
+        await xray.save(self.resources.xray, "1", 0, editor, "forward", "test")
+        await xray.publish(self.resources.xray, "1", 1, "0", False, None)
+        with self.assertRaisesRegex(Conflict, "端口转发"):
+            await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
 
     async def test_site_deploy_signed_download_and_confirmation(self):
         site = await self.make_site()
@@ -529,8 +581,7 @@ class OperationsIntegrationTests(SQLiteCase):
             assert row
             self.assertEqual(row.site_id, site["id"])
             self.assertEqual(row.status, "confirmed")
-            with self.assertRaises(Conflict):
-                await sites.protect_client_removal(session, "1")
+            await sites.protect_client_removal(session, "1")
 
     async def test_removed_catalog_site_can_be_configured_and_removed_with_snapshot(self):
         site = await self.make_site()
@@ -653,7 +704,7 @@ class OperationsIntegrationTests(SQLiteCase):
         self.assertEqual(operation["action"], "deploy")
         self.assertTrue(storage.build_path(self.db, operation["digest"]).is_file())
 
-    async def test_site_failed_operation_falls_back_to_status_and_allows_redeployment(self):
+    async def test_site_failed_operation_checks_status_and_allows_redeployment(self):
         site = await self.make_site()
         task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
         payload = await self.job_payload(task)
@@ -664,7 +715,7 @@ class OperationsIntegrationTests(SQLiteCase):
         self.call.side_effect = None
         self.call.return_value = {"status": "unknown"}
         await sites.reconcile(self.sites, "1")
-        self.assertEqual([c.args[3]["action"] for c in self.call.call_args_list], ["deploy", "receipt", "status"])
+        self.assertEqual([c.args[3]["action"] for c in self.call.call_args_list], ["deploy", "status"])
         async with self.db.session() as session:
             row = await sites.binding(session, "1")
             assert row
@@ -752,8 +803,7 @@ class OperationsIntegrationTests(SQLiteCase):
         with self.assertRaises(Conflict):
             await warp.enqueue(self.warp, "1", warp_dto.Operation(action="unregister"), None, None)
         async with self.db.session() as session:
-            with self.assertRaises(Conflict):
-                await warp.protect_client_removal(session, "1")
+            await warp.protect_client_removal(session, "1")
             raw = await session.scalar(text("SELECT material FROM warp_profiles"))
             self.assertNotIn("secretKey", raw)
 
@@ -782,6 +832,14 @@ class OperationsIntegrationTests(SQLiteCase):
             {"peers": [{}]},
             {"peers": [{"publicKey": "invalid", "endpoint": "bad"}]},
             {"secretKey": None},
+            {"secretKey": base64.b64encode(b"k" * 31).decode()},
+            {"address": ["127.0.0.1/33"]},
+            {"reserved": [0, 1, True]},
+            {"reserved": [0, 1, 256]},
+            {"reserved": [1, 2]},
+            {"mtu": 65536},
+            {"mtu": "1420"},
+            {"noKernelTun": 1},
         ):
             report = warp_report()
             report["outbounds"][0]["settings"].update(update)
@@ -792,7 +850,25 @@ class OperationsIntegrationTests(SQLiteCase):
         with self.assertRaises(Conflict):
             await warp.accept(self.warp, "1", report)
 
-    async def test_warp_unknown_recovery_queries_receipt(self):
+        for endpoint in (
+            "host:0",
+            "host:65536",
+            "host",
+            "user@host:443",
+            "host:443/path",
+            "host:443?x=1",
+            "bad host:443",
+        ):
+            report = warp_report()
+            report["outbounds"][0]["settings"]["peers"][0]["endpoint"] = endpoint
+            with self.subTest(endpoint=endpoint), self.assertRaises(Conflict):
+                await warp.accept(self.warp, "1", report)
+        report = warp_report()
+        report["outbounds"][1]["tag"] = "warp-v4"
+        with self.assertRaises(Conflict):
+            await warp.accept(self.warp, "1", report)
+
+    async def test_warp_unknown_recovery_queries_status(self):
         task = await warp.enqueue(
             self.warp, "1", warp_dto.Operation(action="register", terms_accepted=True), None, None
         )
@@ -804,7 +880,7 @@ class OperationsIntegrationTests(SQLiteCase):
         self.call.side_effect = None
         self.call.return_value = warp_report()
         await warp.reconcile(self.warp, "1", payload["operation_id"])
-        self.assertEqual(self.call.call_args.args[3]["action"], "receipt")
+        self.assertEqual(self.call.call_args.args[3]["action"], "status")
         async with self.db.session() as session:
             op = await session.get(WarpOperation, payload["operation_id"])
             assert op
@@ -910,7 +986,7 @@ class OperationsIntegrationTests(SQLiteCase):
             self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"], expected_updated_at=updated)
         )
 
-    async def test_site_receipt_unsupported_falls_back_to_current_status(self):
+    async def test_site_reconcile_applies_live_status_even_after_lost_reply(self):
         site = await self.make_site()
         task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
         operation = (await self.job_payload(task))["operation"]
@@ -924,61 +1000,39 @@ class OperationsIntegrationTests(SQLiteCase):
             "port": operation["port"],
             "access": operation["access"],
         }
-        self.call.side_effect = [AgentResponseError(404), result]
+        result.update(operation_id="42", port=21999, access={"port": 21999})
+        self.call.return_value = result
         confirmed = await sites.reconcile(self.sites, "1")
         self.assertEqual(confirmed["status"], "confirmed")
-        self.assertEqual([c.args[3]["action"] for c in self.call.call_args_list], ["receipt", "status"])
+        self.assertEqual([c.args[3]["action"] for c in self.call.call_args_list], ["status"])
         async with self.db.session() as session:
             row = await sites.binding(session, "1")
             assert row
             self.assertEqual(row.site_id, site["id"])
 
-    async def test_site_reconcile_settles_unapplied_operation_and_preserves_running(self):
-        site = await self.make_site()
-        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
-        payload = await self.job_payload(task)
-        operation = payload["operation"]
-        self.call.side_effect = ConnectionError("offline")
-        with self.assertRaises(ConnectionError):
-            await sites.run(self.sites, payload)
-        await self.finish_job(task)
+            self.assertEqual((row.status, row.port, row.applied_access), ("confirmed", 21999, {"port": 21999}))
+            self.assertIsNone(row.pending_site_id)
+            original = await session.get(Task, task)
+            assert original
+            self.assertEqual(original.status, "interrupted")
 
-        # Agent still running the job: reconcile must report running without marking failed.
+    async def test_site_reconcile_checks_instance_and_clears_absent_site_without_remove_request(self):
         async with self.db.session(write=True) as session:
-            row = await sites.binding(session, "1")
-            assert row
-            row.status = "unknown"
-        self.call.side_effect = None
-        self.call.return_value = {"status": "running"}
-        running = await sites.reconcile(self.sites, "1")
-        self.assertEqual(running["status"], "running")
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            self.assertEqual(row.status, "unknown")
-
-        # Real Agent behavior when op was never applied: receipt -> unknown, status -> confirmed (older/empty op_id).
-        self.call.side_effect = [
-            {"status": "unknown", "instance_id": operation["instance_id"], "operation_id": ""},
-            {
-                "status": "confirmed",
-                "instance_id": operation["instance_id"],
-                "operation_id": "",
-                "running": False,
-                "removed": True,
-            },
-        ]
-        settled = await sites.reconcile(self.sites, "1")
-        self.assertEqual(settled["status"], "failed")
-        self.assertEqual(settled["error_code"], "fake_site_unconfirmed")
+            row = ClientFakeSite(client_id="1", status="unknown", site_id="old")
+            session.add(row)
+            await session.flush()
+            instance_id = row.id
+        self.call.return_value = {"status": "confirmed", "instance_id": "999", "removed": True}
+        result = await sites.reconcile(self.sites, "1")
+        self.assertEqual(result["status"], "failed")
         async with self.db.session() as session:
             row = await sites.binding(session, "1")
             assert row
             self.assertEqual(row.status, "failed")
-            self.assertEqual(row.result["error_code"], "fake_site_unconfirmed")
-            t = await session.get(Task, task)
-            assert t
-            self.assertEqual(t.status, "failed")
+        self.call.return_value = {"status": "confirmed", "instance_id": instance_id, "removed": True}
+        await sites.reconcile(self.sites, "1")
+        async with self.db.session() as session:
+            self.assertIsNone(await sites.binding(session, "1"))
 
     async def test_site_reconcile_confirms_remove_when_agent_instance_already_absent(self):
         site = await self.make_site()
@@ -997,10 +1051,8 @@ class OperationsIntegrationTests(SQLiteCase):
         await self.finish_job(task)
 
         # Agent reinstalled or cleared state: status reports removed=True without operation_id.
-        self.call.side_effect = [
-            {"status": "unknown", "instance_id": row_id},
-            {"status": "confirmed", "running": False, "removed": True, "instance_id": row_id},
-        ]
+        self.call.side_effect = None
+        self.call.return_value = {"status": "confirmed", "running": False, "removed": True, "instance_id": row_id}
         confirmed = await sites.reconcile(self.sites, "1")
         self.assertEqual(confirmed["status"], "confirmed")
         self.assertTrue(confirmed["removed"])
@@ -1008,9 +1060,9 @@ class OperationsIntegrationTests(SQLiteCase):
             self.assertIsNone(await sites.binding(session, "1"))
             t = await session.get(Task, task)
             assert t
-            self.assertEqual(t.status, "succeeded")
+            self.assertEqual(t.status, "interrupted")
 
-    async def test_site_client_state_auto_syncs_confirmed_receipt_and_survives_agent_errors(self):
+    async def test_site_client_state_is_read_only_and_survives_agent_errors(self):
         site = await self.make_site()
         task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
         payload = await self.job_payload(task)
@@ -1020,8 +1072,8 @@ class OperationsIntegrationTests(SQLiteCase):
             await sites.run(self.sites, payload)
         await self.finish_job(task)
 
-        # AgentResponseError and httpx.HTTPError must degrade live status to unknown, not crash GET /fake-site.
-        for err in (AgentResponseError(500), httpx.ConnectError("agent unreachable")):
+        # A rejected or interrupted WebSocket RPC leaves the live status unknown.
+        for err in (AgentResponseError(500), ConnectionError("agent unreachable"), TimeoutError()):
             with self.subTest(err=type(err).__name__):
                 self.call.side_effect = err
                 view = await sites.client_state(self.sites, "1")
@@ -1052,120 +1104,21 @@ class OperationsIntegrationTests(SQLiteCase):
             self.assertEqual(during_lock["site"]["live"]["status"], "confirmed")
             self.assertTrue(during_lock["site"]["live"]["running"])
 
-        # Once unlocked, matching operation_id in live status auto-reconciles the DB record.
-        synced = await sites.client_state(self.sites, "1")
-        assert synced["site"] is not None
-        self.assertEqual(synced["site"]["status"], "confirmed")
-        self.assertEqual(synced["site"]["site_id"], site["id"])
-        self.assertTrue(synced["site"]["live"]["running"])
-
-    async def test_site_reconcile_pending_syncs_interrupted_operations_and_avoids_repeat_loops(self):
-        site = await self.make_site()
-        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
-        operation = (await self.job_payload(task))["operation"]
-        await sites.recover(self.sites)
-        await self.finish_job(task)
-        self.resources.clients.seen["1"] = time.monotonic()
-
-        self.call.return_value = {
-            "status": "confirmed",
-            "operation_id": operation["id"],
-            "instance_id": operation["instance_id"],
-            "digest": operation["digest"],
-            "address": operation["address"],
-            "port": operation["port"],
-            "enabled": True,
-            "running": True,
-            "removed": False,
-            "access": operation["access"],
-        }
-        await sites.reconcile_pending(self.sites)
+        view = await sites.client_state(self.sites, "1")
+        assert view["site"]
+        self.assertEqual(view["site"]["status"], "failed")
+        self.assertIsNone(view["site"]["site_id"])
+        self.assertTrue(view["site"]["live"]["running"])
         async with self.db.session() as session:
             row = await sites.binding(session, "1")
             assert row
-            self.assertEqual(row.status, "confirmed")
-            self.assertEqual(row.site_id, site["id"])
-            updated = row.updated_at
-
-        # Unapplied failed op is reconciled once and skipped on subsequent periodic ticks.
-        task2 = await sites.enqueue(
-            self.sites, "1", site_dto.Operation(action="configure", port=20669, expected_updated_at=updated)
-        )
-        op2 = (await self.job_payload(task2))["operation"]
-        await sites.recover(self.sites)
-        await self.finish_job(task2)
-        self.call.reset_mock()
-        self.call.side_effect = [
-            {"status": "unknown", "instance_id": op2["instance_id"], "operation_id": operation["id"]},
-            {
-                "status": "confirmed",
-                "instance_id": op2["instance_id"],
-                "operation_id": operation["id"],
-                "running": True,
-                "enabled": True,
-                "digest": operation["digest"],
-            },
-        ]
-        await sites.reconcile_pending(self.sites)
-        self.assertEqual(self.call.call_count, 2)
-        await sites.reconcile_pending(self.sites)
-        self.assertEqual(self.call.call_count, 2)
-
-        # Permanently failed bindings on other clients must not starve an interrupted client behind LIMIT 4.
-        async with self.db.session(write=True) as session:
-            for idx in range(2, 7):
-                cid = str(idx)
-                session.add(
-                    Client(
-                        id=cid,
-                        name=f"node-{cid}",
-                        token_hash=cid * 64,
-                        token_ciphertext="test",
-                        agent_address=f"https://agent-{cid}.example",
-                        runtime=ClientRuntime(),
-                    )
-                )
-                session.add(
-                    ClientFakeSite(
-                        id=str(idx),
-                        client_id=cid,
-                        operation_id=f"900{idx}",
-                        status="failed",
-                        result={"status": "failed", "error_code": "website_download_failed"},
-                    )
-                )
-            row = await sites.binding(session, "1")
-            assert row
-            updated = row.updated_at
-        task3 = await sites.enqueue(
-            self.sites, "1", site_dto.Operation(action="configure", port=20670, expected_updated_at=updated)
-        )
-        op3 = (await self.job_payload(task3))["operation"]
-        await sites.recover(self.sites)
-        await self.finish_job(task3)
-        self.sites.reconcile_cursor = None
-        self.call.reset_mock()
-        self.call.side_effect = None
-        self.call.return_value = {
-            "status": "confirmed",
-            "operation_id": op3["id"],
-            "instance_id": op3["instance_id"],
-            "digest": operation["digest"],
-            "address": op3["address"],
-            "port": op3["port"],
-            "enabled": True,
-            "running": True,
-            "removed": False,
-            "access": op3["access"],
-        }
-        await sites.reconcile_pending(self.sites)
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            self.assertEqual(row.status, "confirmed")
-            self.assertEqual(row.port, 20670)
+            self.assertEqual(row.status, "failed")
+            original = await session.get(Task, task)
+            assert original
+            self.assertEqual(original.status, "interrupted")
 
     async def test_sqlite_online_backup_and_restore(self):
+        import io
         import tarfile
         from decimal import Decimal
 
@@ -1219,16 +1172,35 @@ class OperationsIntegrationTests(SQLiteCase):
         with patch.object(backups, "MAX_ENTRIES", 2), self.assertRaises(ValueError):
             await asyncio.to_thread(backups._create, self.resources.backups, "123", PASSPHRASE, "a" * 64)
         self.assertEqual(await backups.list_items(self.resources.backups), [])
+        (self.db.data_dir / "0.json").write_text("legacy reservation")
         backup = await backups.create(self.resources.backups, None, None, PASSPHRASE)
         path = backups.get_path(self.resources.backups, backup["id"])
         self.assertTrue(path.name.endswith(".shionbak"))
         self.assertFalse(tarfile.is_tarfile(path))
         self.assertEqual((await backups.list_items(self.resources.backups))[0]["id"], backup["id"])
+        with path.open("rb") as source, io.BytesIO() as plain:
+            await asyncio.to_thread(backups._decrypt, source, plain, PASSPHRASE)
+            with tarfile.open(fileobj=plain, mode="r:gz") as archive:
+                self.assertNotIn("data/0.json", archive.getnames())
         destination = self.root / "restored"
-        with self.assertRaises(ValueError):
-            await asyncio.to_thread(backups.restore, path, destination, 0, PASSPHRASE)
+        for worker in (-1, 1024, True):
+            with self.assertRaises(ValueError):
+                await asyncio.to_thread(backups.restore, path, destination, worker, PASSPHRASE)
         self.assertFalse(destination.exists())
-        await asyncio.to_thread(backups.restore, path, destination, 1, PASSPHRASE)
+        await asyncio.to_thread(backups.restore, path, destination, passphrase=PASSPHRASE)
+        override = self.root / "override"
+        await asyncio.to_thread(backups.restore, path, override, 1023, PASSPHRASE)
+        self.assertTrue((destination / ".env").is_file())
+        self.assertFalse((destination / "config.yml").exists())
+        import os
+
+        from app.core.config import load_config
+
+        with patch.dict(os.environ, {}, clear=True), patch("app.core.config.configure_timezone"):
+            restored_cfg = load_config(destination / ".env")
+            self.assertEqual(load_config(override / ".env").ids.worker_id, 1023)
+        self.assertEqual(restored_cfg.ids.worker_id, self.resources.backups.config.ids.worker_id)
+        self.assertEqual(restored_cfg.auth.secret_key, self.resources.backups.config.auth.secret_key)
         self.assertEqual(
             (destination / "data/fake-sites" / ("repo-" + "a" * 64) / "blog/index.html").read_text(), "<h1>Shion</h1>"
         )
@@ -1359,12 +1331,14 @@ class OperationsIntegrationTests(SQLiteCase):
         await sites.reconcile(self.sites, "1")
         async with self.db.session() as session:
             self.assertIsNone(await sites.binding(session, "1"))
+            self.assertIsNone(await session.scalar(select(CertificateTarget)))
         await certs.remove(self.certs, cert_id)
 
     async def test_fake_site_stale_or_wrong_digest_receipt_does_not_commit(self):
         site = await self.make_site()
         task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
-        operation = (await self.job_payload(task))["operation"]
+        payload = await self.job_payload(task)
+        operation = payload["operation"]
         for changes in ({"instance_id": "999"}, {"digest": "0" * 64}, {"port": 1}):
             result = {
                 "status": "confirmed",
@@ -1378,7 +1352,7 @@ class OperationsIntegrationTests(SQLiteCase):
                 **changes,
             }
             with self.assertRaises(Conflict):
-                await sites.accept(self.sites, "1", operation["id"], result)
+                await sites.accept(self.sites, payload, result)
         async with self.db.session() as session:
             row = await sites.binding(session, "1")
             assert row

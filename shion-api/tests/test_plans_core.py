@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import Table, event, select
+from sqlalchemy import Table, event, select, text
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.schema import CreateTable
@@ -30,6 +30,7 @@ from app.models import (
     InboundIdentity,
     Log,
     Setting,
+    Task,
     User,
     XrayPublication,
     XrayVersion,
@@ -44,37 +45,9 @@ from app.services.identity import auth, users
 from app.services.identity.auth import AuthState
 from app.services.identity.security import SecurityState
 from app.services.plans import direct, ledger, service
-from app.services.plans.authorization import check_payloads, configuration
-from app.services.plans.ledger_recovery import baseline_digest
+from app.services.plans.authorization import authorization, check_payloads, configuration
 from app.services.subscription import portal
 from app.services.subscription import short_links as link_origin
-
-
-def test_agent_baseline_digest():
-    recovery = dict(
-        id="42",
-        generation="a" * 32,
-        sequence="100",
-        stopped=True,
-        client_traffic_days={"20000": {"rx": "200", "tx": "50", "legacy": "123"}},
-        records=[
-            dict(
-                user_uuid="test-user",
-                inbound_id="2",
-                uplink="80",
-                downlink="40",
-                billed_bytes="150",
-                remainder="5000",
-                period_start="2026-01-01T00:00:00.123Z",
-                next_reset="0001-01-01T00:00:00Z",
-                reset_sequence="7",
-                connections=0,
-                state="revoked",
-            )
-        ],
-    )
-    assert baseline_digest(recovery) == "1c88c03bc2655578accb849df0eb8eb9fa0f095b94e84ad72e85aaaeb927339b"
-
 
 with warnings.catch_warnings():
     warnings.filterwarnings(
@@ -120,33 +93,26 @@ def test_model_ddl(dialect):
         ddl = str(CreateTable(table).compile(dialect=dialect))
         assert "CREATE TABLE" in ddl
         assert " ~ " not in ddl
-        if model is models.RetiredLedger:
-            assert [column.name for column in table.primary_key] == ["client_id", "generation"]
-            continue
         # 1:1 rows are keyed by their owner; everything else uses a snowflake ID.
         assert [c.name for c in table.primary_key.columns] in (["id"], ["user_id"], ["client_id"])
         assert table.columns[0].name == table.primary_key.columns[0].name
         assert [c.name for c in list(table.columns)[-2:]] == ["created_at", "updated_at"]
 
 
-def test_inbound_filter_authorization_capabilities():
+def test_inbound_filters_are_always_compiled():
     editor = {"inbounds": [dict(INBOUND)]}
 
-    def compile_entry(**report):
-        return configuration("10", editor, [], {}, {}, set(), b"", report)[0]
+    def compile_entry():
+        return configuration("10", editor, [], {}, {}, set(), b"")[0]
 
     assert "ip_filter" not in compile_entry()
     inbound = editor["inbounds"][0]
     inbound["ip_filter"] = {"mode": "off", "entries": []}
     assert "ip_filter" not in compile_entry()
     inbound["ip_filter"] = {"mode": "deny", "entries": ["192.0.2.1"]}
-    assert compile_entry(inbound_ip_filter=True)["ip_filter"] == {"mode": "deny", "entries": ["192.0.2.1/32"]}
+    assert compile_entry()["ip_filter"] == {"mode": "deny", "entries": ["192.0.2.1/32"]}
     inbound["ipFilter"] = {"mode": "allow", "entries": ["GeoIP:CN", "192.0.2.1"]}
-    for capabilities in ({}, {"source_geoip": True}, {"inbound_ip_filter": True}):
-        with pytest.raises(Conflict) as exc:
-            compile_entry(**capabilities)
-        assert exc.value.code == "agent_upgrade_required"
-    assert compile_entry(inbound_ip_filter=True, source_geoip=True)["ip_filter"] == {
+    assert compile_entry()["ip_filter"] == {
         "mode": "allow",
         "entries": ["geoip:cn", "192.0.2.1/32"],
     }
@@ -285,63 +251,6 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             user = await session.get(User, "1")
             assert user and not user.enabled
 
-    async def test_recovery_chunks_retired_watermark_and_legacy_traffic(self):
-        day = str(int(datetime.now(UTC).timestamp()) // 86400)
-        fresh = dict(
-            generation="b" * 32,
-            ledger_protocol=1,
-            storage_error=False,
-            sequence="1",
-            records=[],
-            recovery_eligible=True,
-            client_traffic_days={},
-            client_traffic_source="interface",
-            recovery_chunks=True,
-        )
-        async with self.db.session(write=True) as session:
-            session.add(
-                models.ClientAuthorization(
-                    client_id="10",
-                    revision="50",
-                    digest="a" * 64,
-                    payload={},
-                    report={
-                        "generation": "a" * 32,
-                        "retired_generations": [f"{index:032x}" for index in range(128)],
-                        "client_traffic_days": {day: {"bytes": "123"}},
-                    },
-                )
-            )
-            for index in range(4097):
-                iid = str(10000 + index)
-                session.add(InboundIdentity(id=iid, client_id="10", editor_id=f"archived{index}"))
-                usage = service.new_usage("1", iid)
-                usage.billed_bytes = index
-                session.add(usage)
-        first = await ledger.ingest(self.state, "10", fresh)
-        assert first
-        self.assertEqual(len(first["records"]), 4096)
-        self.assertEqual(first["client_traffic_days"][day], {"rx": "0", "tx": "0", "legacy": "123"})
-        last = await ledger.ingest(
-            self.state, "10", {**fresh, "recovery_cursor": 4096, "recovery_cursor_id": first["id"]}
-        )
-        assert last
-        self.assertEqual((last["offset"], last["total"], last["digest"]), (4096, 4097, first["digest"]))
-        self.assertEqual(last["records"][0]["billed_bytes"], "4096")
-        ack = {
-            **fresh,
-            "recovery_eligible": False,
-            "sequence": first["sequence"],
-            "recovery_id": first["id"],
-            "client_traffic_days": first["client_traffic_days"],
-        }
-        with self.assertRaises(Conflict):
-            await ledger.ingest(self.state, "10", {**ack, "recovery_digest": "bad"})
-        await ledger.ingest(self.state, "10", {**ack, "recovery_digest": first["digest"]})
-        with self.assertRaises(Conflict) as error:
-            await ledger.ingest(self.state, "10", {**fresh, "generation": "0" * 32})
-        self.assertEqual(error.exception.code, "ledger_generation_retired")
-
     async def test_fault_snapshot_monotonic_days_and_error_time(self):
         day = str(int(datetime.now(UTC).timestamp()) // 86400)
         async with self.db.session(write=True) as session:
@@ -351,7 +260,7 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
                     revision="50",
                     digest="a" * 64,
                     payload={},
-                    report={"generation": "a" * 32, "sequence": "1"},
+                    report={},
                 )
             )
             user = await session.get(User, "1")
@@ -371,11 +280,8 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             state="active",
         )
         data = dict(
-            generation="a" * 32,
-            sequence="2",
             ledger_protocol=1,
             storage_error=True,
-            client_traffic_source="interface",
             client_traffic_days={day: {"rx": "11", "tx": "22"}},
             records=[{**record, "inbound_id": str(index)} for index in range(40, 101)],
         )
@@ -398,18 +304,53 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
         async with self.db.session() as session:
             auth = await session.get(models.ClientAuthorization, "10")
             assert auth
-            reported_at = auth.report["reported_at"]
+            self.assertFalse(auth.report["ledger_error"])
         for days in ({}, {day: {"rx": "10", "tx": "23"}}, {day: {"rx": "12", "tx": "21"}}):
-            with self.assertRaises(Conflict):
-                await ledger.ingest(self.state, "10", {**data, "sequence": "3", "client_traffic_days": days})
+            await ledger.ingest(self.state, "10", {**data, "storage_error": False, "client_traffic_days": days})
+        with self.assertRaises(Invalid):
+            await ledger.ingest(self.state, "10", {**data, "client_traffic_days": {day: {"bytes": "1"}}})
         async with self.db.session() as session:
             auth = await session.get(models.ClientAuthorization, "10")
             assert auth
-            self.assertEqual(auth.report["reported_at"], reported_at)
+            self.assertEqual(auth.report["client_traffic_days"], {day: {"rx": "12", "tx": "23"}})
             self.assertTrue(auth.report["ledger_error_at"])
-            self.assertEqual(await ledger.monthly_totals(session, {"10": await session.get(Client, "10")}), {})
+            totals = await ledger.monthly_totals(session, {"10": await session.get(Client, "10")})
+            self.assertEqual(totals["10"], ("35", True))
+        grant = await authorization(self.state, "10")
+        self.assertEqual(grant["client_traffic"]["baseline_days"], {day: {"rx": "12", "tx": "23"}})
 
-    async def test_counter_reset_requires_authorized_month_boundary(self):
+    def test_clock_skew_and_day_retention(self):
+        now = datetime.now(UTC)
+        day = int(now.timestamp()) // 86400
+        days = {str(d): {"rx": "2", "tx": "3"} for d in range(day - 31, day)}
+        merged = ledger.merge_days(days, {str(day): {"rx": "1", "tx": "2"}})
+        self.assertEqual(len(merged), 31)
+        self.assertNotIn(str(day - 31), merged)
+        with self.assertRaises(Invalid):
+            ledger.merge_days(days, {str(day + 1): {"rx": "1", "tx": "2"}})
+        usage = service.new_usage("1", "40")
+        row = dict(
+            uplink="1",
+            downlink="0",
+            billed_bytes="1",
+            period_start=(now + timedelta(minutes=4)).isoformat(),
+            next_reset="0001-01-01T00:00:00Z",
+            connections=0,
+            reset_sequence="0",
+            state="active",
+        )
+        ledger.apply_usage(usage, row, False)
+        self.assertEqual(usage.billed_bytes, 1)
+        with self.assertRaises(Conflict):
+            ledger.apply_usage(
+                service.new_usage("1", "40"), {**row, "period_start": (now + timedelta(minutes=6)).isoformat()}, False
+            )
+        with self.assertRaises(Conflict):
+            ledger.apply_usage(
+                usage, {**row, "next_reset": (now + timedelta(days=33)).isoformat()}, False, {"monthly_reset": False}
+            )
+
+    def test_counter_reset_requires_authorized_month_boundary(self):
         usage = service.new_usage("1", "40")
         usage.period_start = "2024-01-31T00:00:00.000Z"
         usage.next_reset = "2024-02-29T00:00:00.000Z"
@@ -431,23 +372,27 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             {"period_start": "9999-01-01T00:00:00Z"},
         ):
             with self.assertRaises(Conflict):
-                await ledger.apply_usage(usage, {**row, **changes}, "3", False, policy)
+                ledger.apply_usage(usage, {**row, **changes}, False, policy)
         with self.assertRaises(Conflict):
-            await ledger.apply_usage(usage, {**row, "next_reset": "0001-01-01T00:00:00Z"}, "3", False)
-        await ledger.apply_usage(usage, row, "3", False, policy)
+            ledger.apply_usage(usage, {**row, "next_reset": "0001-01-01T00:00:00Z"}, False)
+        with self.assertRaises(Conflict):
+            ledger.apply_usage(usage, row, False, {"monthly_reset": False, "reset_day": 31})
+        self.assertEqual(usage.billed_bytes, 30)
+        ledger.apply_usage(usage, row, False, policy)
+        self.assertEqual(usage.billed_bytes, 0)
+        ledger.apply_usage(usage, {**row, "period_start": "2024-01-31T00:00:00Z", "billed_bytes": "99"}, False, policy)
         self.assertEqual(usage.billed_bytes, 0)
         usage.billed_bytes = 15
         usage.next_reset = "2024-03-15T00:00:00.000Z"
         changed = {**row, "period_start": "2024-03-15T00:00:00Z", "next_reset": "2024-03-20T00:00:00Z"}
         with self.assertRaises(Conflict):
-            await ledger.apply_usage(
+            ledger.apply_usage(
                 usage,
                 {**changed, "period_start": "2024-03-16T00:00:00Z"},
-                "4",
                 False,
                 {"monthly_reset": True, "reset_day": 20},
             )
-        await ledger.apply_usage(usage, changed, "4", False, {"monthly_reset": True, "reset_day": 20})
+        ledger.apply_usage(usage, changed, False, {"monthly_reset": True, "reset_day": 20})
         self.assertEqual(usage.billed_bytes, 0)
 
     async def asyncSetUp(self):
@@ -472,6 +417,7 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             XrayVersion,
             XrayPublication,
             Setting,
+            Task,
             *plan_models(),
             SubscriptionLink,
         ]
@@ -499,7 +445,7 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
                     domain="proxy.example.com",
                     token_hash="a" * 64,
                     token_ciphertext="unused",
-                    runtime=ClientRuntime(id="10", authorization_receipt={}),
+                    runtime=ClientRuntime(id="10"),
                 )
             )
             session.add(
@@ -543,6 +489,66 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
         )
         return pid, aid
 
+    async def test_plan_wakes_affected_clients_after_commit(self):
+        saved = []
+
+        async def wake(cid):
+            async with self.db.session() as session:
+                row = await session.scalar(select(models.UserPlan))
+                saved.append((cid, row.enabled if row else None))
+
+        self.state.wake = wake
+        pid, aid = await self.assigned()
+        await service.set_assignment_enabled(self.state, aid, False)
+        stamp = (await service.list_items(self.state))["plans"][0]["updated_at"]
+        await service.save_plan(self.state, PlanPatch(inbounds=[], expected_updated_at=stamp), pid, partial=True)
+        self.assertEqual(saved, [("10", True), ("10", False), ("10", False)])
+        with self.assertRaises(Conflict):
+            await service.save_plan(self.state, PlanPatch(inbounds=[], expected_updated_at=stamp), pid, partial=True)
+        self.assertEqual(len(saved), 3)
+
+    async def test_cached_grants_follow_sql_overrides_resets_credentials_and_editor(self):
+        await self.assigned()
+        async with self.db.session(write=True) as session:
+            session.add(
+                models.ClientAuthorization(
+                    client_id="10",
+                    revision="500",
+                    digest="a" * 64,
+                    payload={},
+                    report={},
+                )
+            )
+        first = await authorization(self.state, "10")
+        with patch("app.services.plans.authorization.get_client", side_effect=AssertionError("recomputed credentials")):
+            self.assertEqual(await authorization(self.state, "10"), first)
+        async with self.db.session(write=True) as session:
+            await session.execute(text("DELETE FROM plan_usage"))
+        self.assertEqual(await authorization(self.state, "10"), first)
+        async with self.db.session(write=True) as session:
+            self.assertIsNotNone(await session.scalar(select(models.PlanUsage)))
+            await session.execute(text("UPDATE user_plan_overrides SET traffic_limit_bytes=99"))
+        limited = await authorization(self.state, "10")
+        self.assertEqual(limited["entries"][0]["policies"][0]["traffic_limit_bytes"], "99")
+        async with self.db.session(write=True) as session:
+            await session.execute(text("UPDATE plan_usage SET reset_sequence=123"))
+        reset = await authorization(self.state, "10")
+        self.assertEqual(reset["entries"][0]["policies"][0]["reset_sequence"], "123")
+        await direct.rotate(self.db, "1", 0)
+        rotated = await authorization(self.state, "10")
+        self.assertNotEqual(rotated["entries"][0]["clients"], first["entries"][0]["clients"])
+        async with self.db.session(write=True) as session:
+            version = await session.get(XrayVersion, "20")
+            assert version
+            version.editor = {"inbounds": [{**INBOUND, "tag": "changed"}]}
+        changed = await authorization(self.state, "10")
+        self.assertEqual(changed["entries"][0]["tag"], "changed")
+        async with self.db.session(write=True) as session:
+            await session.execute(text("UPDATE user_plans SET enabled=false"))
+        revoked = await authorization(self.state, "10")
+        self.assertEqual(revoked["entries"][0]["clients"], [])
+        self.assertEqual(len({g["revision"] for g in (first, limited, reset, rotated, changed, revoked)}), 6)
+
     async def test_plan_assignment_limits_reset_and_crud(self):
         pid, aid = await self.assigned()
         data = await service.list_items(self.state)
@@ -555,11 +561,11 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
         await service.reset_usage(self.state, aid, "10:in1")
         data = await service.list_items(self.state)
         usage = data["userPlans"][0]["usage"]["10:in1"]
-        self.assertNotEqual(usage["requested_reset_sequence"], usage["reset_sequence"])
-        before = usage["requested_reset_sequence"]
+        self.assertNotEqual(usage["reset_sequence"], "0")
+        before = usage["reset_sequence"]
         await service.reset_usage(self.state, aid, "10:in1")
-        self.assertEqual(
-            (await service.list_items(self.state))["userPlans"][0]["usage"]["10:in1"]["requested_reset_sequence"],
+        self.assertNotEqual(
+            (await service.list_items(self.state))["userPlans"][0]["usage"]["10:in1"]["reset_sequence"],
             before,
         )
         await service.set_assignment_enabled(self.state, aid, False)
@@ -663,51 +669,100 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
         self.assertFalse(await portal_origin.classify(listener, True, scope, send))
         self.assertEqual(send.await_args_list[0].args[0]["status"], 404)
 
-    async def test_authorization_recovery_compile_ingest(self):
+    async def test_exchange_realigns_old_report_after_reset_schedule_changes(self):
+        from app.services.plans.authorization import PlansAuthorizationProvider
+        from app.services.xray import service as xray
+        from app.services.xray.policies import AuthorizationState
+
+        _, aid = await self.assigned()
+        provider = PlansAuthorizationProvider(self.state)
+        runtime = xray.XrayState(self.db, self.clients, Mock(), Mock(), AuthorizationState(self.db, provider), Mock())
+        initial = await provider.compile("10")
+        zero = "0001-01-01T00:00:00Z"
+        row = {
+            "user_uuid": initial["entries"][0]["policies"][0]["user_uuid"],
+            "inbound_id": "40",
+            "uplink": "100",
+            "downlink": "20",
+            "billed_bytes": "120",
+            "reset_sequence": "0",
+            "period_start": "2025-01-01T00:00:00Z",
+            "next_reset": zero,
+            "connections": 1,
+            "state": "active",
+        }
+        report = {
+            "ledger_protocol": 1,
+            "storage_error": False,
+            "records": [row],
+            "authorization_revision": initial["revision"],
+        }
+        payload = {
+            "state": {"running": False, "stopped": True, "sync_status": "unconfigured"},
+            "usage": report,
+            "known_authorization_revision": initial["revision"],
+        }
+        await provider.ingest("10", report)
+        for monthly, day, aligned in (
+            (True, 15, "2025-01-15T00:00:00.000Z"),
+            (True, 20, "2025-01-20T00:00:00.000Z"),
+            (False, 20, ""),
+        ):
+            async with self.db.session(write=True) as session:
+                assignment = await session.get(models.UserPlan, aid)
+                assert assignment
+                assignment.is_reset, assignment.reset_day = monthly, day
+            # The controller has persisted the new terms, but the reply never reached the Agent.
+            lost = await provider.compile("10")
+            self.assertNotEqual(lost["revision"], payload["known_authorization_revision"])
+            row["uplink"] = str(int(row["uplink"]) + 10)
+            row["downlink"] = "10"
+            row["billed_bytes"] = str(int(row["billed_bytes"]) + 10)
+            result = await xray.exchange(runtime, "10", payload)
+            self.assertEqual(result["authorization_error_code"], "")
+            grant = result["authorization"]
+            assert isinstance(grant, dict)
+            self.assertEqual(grant["revision"], lost["revision"])
+            policy = grant["entries"][0]["policies"][0]
+            self.assertEqual((policy["monthly_reset"], policy["reset_day"]), (monthly, day))
+            self.assertEqual(policy["baseline_uplink"], row["uplink"])
+            self.assertEqual(policy["baseline_downlink"], "20")
+            self.assertEqual(policy["baseline_billed_bytes"], row["billed_bytes"])
+            self.assertEqual(
+                policy["baseline_next_reset"], row["next_reset"] if monthly and row["next_reset"] != zero else ""
+            )
+
+            row.update(next_reset=aligned or zero, downlink="20")
+            payload["known_authorization_revision"] = report["authorization_revision"] = grant["revision"]
+            result = await xray.exchange(runtime, "10", payload)
+            renewal = result["authorization"]
+            assert isinstance(renewal, dict)
+            self.assertTrue(renewal["lease_only"])
+            updated = await provider.compile("10")
+            self.assertEqual(updated["entries"][0]["policies"][0]["baseline_next_reset"], aligned)
+
+    async def test_authorization_compiles_and_restores_monotonic_baselines(self):
         from app.schemas.authorization import AuthorizationReceipt
         from app.services.plans.authorization import PlansAuthorizationProvider
         from app.services.xray.policies import AuthorizationProvider
 
         await self.assigned()
         provider: AuthorizationProvider = PlansAuthorizationProvider(self.state)
-        fresh = {
-            "ledger_protocol": 1,
-            "storage_error": False,
-            "generation": "a" * 32,
-            "sequence": "1",
-            "records": [],
-            "client_traffic_days": {},
-            "authorization_revision": "",
-            "recovery_id": "",
-            "recovery_eligible": True,
-            "keys": [],
-            "source_geoip": True,
-            "inbound_ip_filter": True,
-            "ip_policy_version": 1,
-        }
-        baseline = await provider.ingest("10", fresh)
-        self.assertIsNotNone(baseline)
-        assert baseline is not None
-        ack = {
-            **fresh,
-            "recovery_eligible": False,
-            "sequence": baseline["sequence"],
-            "records": baseline["records"],
-            "recovery_id": baseline["id"],
-        }
-        await provider.ingest("10", ack)
+        fresh = {"ledger_protocol": 1, "storage_error": False, "records": [], "client_traffic_days": {}}
+        initial = await provider.compile("10")
+        self.assertEqual(initial["entries"][0]["policies"][0]["baseline_billed_bytes"], "0")
+        await provider.ingest("10", fresh)
         from app.services.plans.ledger import monthly_totals
 
         async with self.db.session() as session:
             client = await session.get(Client, "10")
             assert client
-            self.assertTrue((await provider.receipt(session, "10")).report["inbound_ip_filter"])
             totals = await monthly_totals(session, {"10": client})
             self.assertEqual(totals["10"][0], "0")
-        authorization = await provider.compile("10", set())
-        self.assertIn("30", authorization["configurations"])
-        self.assertTrue(authorization["configurations"]["30"][0]["clients"])
-        self.assertNotIn("route_client", authorization["configurations"]["30"][0])
+        authorization = await provider.compile("10")
+        self.assertEqual([entry["key"] for entry in authorization["entries"]], ["10:in1"])
+        self.assertTrue(authorization["entries"][0]["clients"])
+        self.assertNotIn("route_client", authorization["entries"][0])
         async with self.db.session(write=True) as session:
             ref = {"kind": "inbound", "clientId": "10", "resourceId": "in1"}
             session.add(
@@ -732,8 +787,8 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
                 )
             )
             session.add(XrayPublication(id="31", client_id="11", version=1, status="applied", report={}))
-        authorization = await provider.compile("10", set())
-        self.assertIn("route_client", authorization["configurations"]["30"][0])
+        authorization = await provider.compile("10")
+        self.assertIn("route_client", authorization["entries"][0])
         async with self.db.session() as session:
             user = await session.get(User, "1")
             assert user
@@ -747,7 +802,6 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             "uplink": "100",
             "downlink": "200",
             "billed_bytes": "300",
-            "remainder": "1234",
             "reset_sequence": "0",
             "period_start": "2026-01-01T00:00:00Z",
             "next_reset": "0001-01-01T00:00:00Z",
@@ -755,10 +809,8 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             "state": "active",
         }
         report = {
-            **ack,
-            "sequence": str(int(ack["sequence"]) + 1),
+            **fresh,
             "records": [record],
-            "inbound_ip_filter": False,
             "authorization_revision": authorization["revision"],
         }
         await provider.ingest("10", report)
@@ -767,18 +819,14 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             usage = await session.scalar(select(models.PlanUsage))
             assert usage
             self.assertEqual(usage.billed_bytes, 300)
-            self.assertFalse((await provider.receipt(session, "10")).report["inbound_ip_filter"])
-            self.assertEqual(usage.remainder, 1234)
         await provider.ingest("10", {**report, "storage_error": True})
-        with self.assertRaises(Conflict):
-            await provider.compile("10", set())
+        self.assertEqual((await provider.compile("10"))["revision"], authorization["revision"])
         async with self.db.session() as session:
             usage = await session.scalar(select(models.PlanUsage))
             assert usage
             self.assertEqual(usage.state, "storage_error")
-        # Health-only recovery can reuse the exact acknowledged snapshot/sequence.
         await provider.ingest("10", report)
-        await provider.compile("10", set())
+        await provider.compile("10")
         async with self.db.session() as session:
             usage = await session.scalar(select(models.PlanUsage))
             assert usage
@@ -786,41 +834,42 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             auth = await session.scalar(select(models.ClientAuthorization))
             assert auth
             self.assertFalse(auth.report["ledger_error"])
-            self.assertFalse(auth.report["client_traffic_fault"])
-        with self.assertRaises(Conflict):
-            await provider.ingest("10", {**report, "records": [{**record, "uplink": "999"}]})
-        with self.assertRaises(Conflict):
-            await provider.ingest(
-                "10", {**report, "sequence": str(int(report["sequence"]) + 1), "records": [{**record, "uplink": "1"}]}
-            )
+        await provider.ingest("10", {**report, "records": [{**record, "uplink": "999"}]})
+        await provider.ingest("10", {**report, "records": [{**record, "uplink": "1", "billed_bytes": "2"}]})
+        await provider.ingest("10", fresh)
+        restored = await provider.compile("10")
+        policy = restored["entries"][0]["policies"][0]
+        self.assertEqual(policy["baseline_uplink"], "999")
+        self.assertEqual(policy["baseline_downlink"], "200")
+        self.assertEqual(policy["baseline_billed_bytes"], "300")
+        self.assertEqual(policy["baseline_period_start"], "2026-01-01T00:00:00.000Z")
+        self.assertEqual(policy["baseline_next_reset"], "")
+        self.assertEqual(authorization["revision"], restored["revision"])
+        from app.services.xray.policies import negotiated_grant
 
-        # Reinstallation must restore charged usage and retain an unacknowledged reset.
+        request = {
+            "state": {"cached_revision": "29"},
+            "usage": report,
+            "known_authorization_revision": restored["revision"],
+        }
+        self.assertEqual(negotiated_grant(restored, request), restored)
+        request["usage"] = fresh
+        self.assertEqual(negotiated_grant(restored, request), restored)
+        request["usage"] = {**report, "records": [{**record, "uplink": "999"}]}
+        self.assertTrue(negotiated_grant(restored, request)["lease_only"])
         aid = (await service.list_items(self.state))["userPlans"][0]["id"]
         await service.reset_usage(self.state, aid, "10:in1")
-        replacement = await provider.ingest("10", {**fresh, "generation": "b" * 32})
-        assert replacement
-        self.assertEqual(replacement["records"][0]["billed_bytes"], "300")
-        self.assertEqual(replacement["records"][0]["remainder"], "1234")
-        self.assertEqual(replacement["records"][0]["reset_sequence"], "0")
-        await provider.ingest(
-            "10",
-            {
-                **fresh,
-                "generation": "b" * 32,
-                "sequence": replacement["sequence"],
-                "records": replacement["records"],
-                "recovery_id": replacement["id"],
-                "recovery_eligible": False,
-            },
-        )
+        await provider.ingest("10", report)
+        reset = await provider.compile("10")
+        policy = reset["entries"][0]["policies"][0]
+        self.assertNotEqual(policy["reset_sequence"], "0")
+        self.assertEqual(policy["baseline_billed_bytes"], "0")
         async with self.db.session() as session:
             usage = await session.scalar(select(models.PlanUsage))
             assert usage
-            self.assertEqual(usage.billed_bytes, 300)
-            self.assertIsNotNone(usage.reset_sequence)
-            self.assertIsNone(usage.applied_reset_sequence)
-        with self.assertRaises(Conflict):
-            await provider.ingest("10", report)
+            self.assertEqual((usage.uplink, usage.downlink, usage.billed_bytes, usage.connections), (0, 0, 0, 0))
+            self.assertEqual(usage.period_start, policy["baseline_period_start"])
+            self.assertEqual(usage.state, "active")
 
     async def test_subscription_export_settings_and_link_expiry(self):
         from app.services.subscription import personal, settings
@@ -897,7 +946,7 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
                     revision="50",
                     digest="a" * 64,
                     payload={},
-                    report={"ip_policy_version": 1, "source_geoip": True},
+                    report={},
                 )
             )
         app = FastAPI()
@@ -1092,8 +1141,8 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
 @pytest.mark.parametrize(
     "changes,record_changes",
     [
-        ({"sequence": True}, {}),
-        ({"sequence": "-1"}, {}),
+        ({"ledger_protocol": True}, {}),
+        ({"storage_error": "no"}, {}),
         ({}, {"state": []}),
         ({}, {"period_start": "2026-01-01T00:00:00"}),
         ({}, {"uplink": "-1"}),
@@ -1111,7 +1160,6 @@ def test_ledger_invalid_boundary(changes, record_changes):
         "downlink": "0",
         "billed_bytes": "0",
         "reset_sequence": "0",
-        "remainder": "0",
         "connections": 0,
         "state": "active",
         "period_start": "2026-01-01T00:00:00Z",
@@ -1121,8 +1169,6 @@ def test_ledger_invalid_boundary(changes, record_changes):
     data = {
         "ledger_protocol": 1,
         "storage_error": False,
-        "generation": "a" * 32,
-        "sequence": "1",
         "records": [row],
         **changes,
     }

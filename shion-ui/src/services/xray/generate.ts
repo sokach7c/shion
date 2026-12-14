@@ -11,6 +11,7 @@ import {
 } from '@/services/xray/model';
 import type {
   InboundProtocol,
+  PortForward,
   RoutingRule,
   Transport,
   XrayConfig,
@@ -256,6 +257,25 @@ export function buildOutbound(outbound: XrayOutbound, freedomStrategy = ''): Jso
   });
 }
 
+export function buildForwardInbound(item: PortForward): Json {
+  const address =
+    item.targetType === 'custom'
+      ? item.targetAddress
+      : `[由主控解析: ${item.targetInbound?.clientId ?? ''}/${item.targetInbound?.resourceId ?? ''}]`;
+  const port = item.targetType === 'custom' ? item.targetPort : 0;
+  return compact({
+    tag: `shion-fwd-${item.id}`,
+    listen: item.listen || undefined,
+    port: item.port,
+    protocol: 'dokodemo-door',
+    settings: {
+      address,
+      port,
+      network: item.network,
+    },
+  });
+}
+
 export function buildRule(rule: RoutingRule): Json {
   return compact({
     ruleTag: rule.name || undefined,
@@ -327,14 +347,25 @@ export function generateConfig(config: XrayConfig): GeneratedConfig {
   if (!ordered.length) warnings.push('没有启用的出站，Xray 将无法转发流量。');
 
   const inbounds = config.inbounds.filter((item) => item.enable);
-  const listeners = inbounds;
-  const byPort = new Map<number | null, typeof listeners>();
+  const forwards = (config.forwards ?? []).filter((item) => item.enable);
+  const listeners: (XrayInbound | PortForward)[] = [...inbounds, ...forwards];
+  const byPort = new Map<number | null, (XrayInbound | PortForward)[]>();
   for (const item of listeners) {
     const others = byPort.get(item.port) ?? [];
     const conflict = listenerConflict(item, others);
     if (conflict) warnings.push(conflict);
     others.push(item);
     byPort.set(item.port, others);
+  }
+  const forwardInbounds = forwards.map(buildForwardInbound);
+  if (forwards.length && !direct) {
+    warnings.push('已启用端口转发，但没有启用的 Freedom 出站，发布时将无法通过校验。');
+  } else if (forwardInbounds.length && direct) {
+    rules.unshift({
+      ruleTag: 'shion-fwd-direct',
+      inboundTag: forwardInbounds.map((item) => item.tag),
+      outboundTag: direct,
+    });
   }
   const json: Json = compact({
     log: compact({
@@ -353,13 +384,13 @@ export function generateConfig(config: XrayConfig): GeneratedConfig {
       disableCache: settings.dnsDisableCache || undefined,
       disableFallback: settings.dnsDisableFallback || undefined,
     }),
-    inbounds: inbounds.map(buildInbound),
+    inbounds: [...inbounds.map(buildInbound), ...forwardInbounds],
     outbounds: ordered.map((item) => buildOutbound(item, settings.freedomStrategy)),
     routing: { domainStrategy: settings.routingStrategy, rules },
     policy: {
       levels: {
         0: compact({
-          handshake: 4,
+          handshake: 8,
           connIdle: settings.connIdle,
           bufferSize: settings.bufferSize || undefined,
         }),

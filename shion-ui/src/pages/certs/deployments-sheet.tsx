@@ -185,7 +185,7 @@ function DeploymentTarget({
               detail={item.last_deployed_at ? relativeTime(item.last_deployed_at) : undefined}
             />
           )}
-          {offline && <span className="text-amber">探针当前离线，部署会在重新接入后失败或待核对</span>}
+          {offline && <span className="text-amber">客户端当前离线，请在重新连接后部署</span>}
         </p>
       )}
 

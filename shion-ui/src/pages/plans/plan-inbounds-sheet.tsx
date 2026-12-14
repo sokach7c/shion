@@ -11,6 +11,7 @@ import { TableSearch } from '@/components/table/table-toolbar';
 import { Button } from '@/components/ui/button';
 import { SegmentFilter } from '@/components/ui/segmented';
 import { InboundFieldRow } from '@/features/subscription/inbound-form';
+import { RelayForwardsField } from '@/features/subscription/relay-forwards-field';
 import { SourceFilterField } from '@/features/subscription/source-ip-fields';
 import { cn } from '@/lib/utils';
 import {
@@ -21,10 +22,11 @@ import {
   modeLabel,
   type PlanInbound,
   type ProxyPlan,
+  type RelayForwardOption,
   sourceIPError,
   type TrafficMode,
 } from '@/services/plans/model';
-import { planActions } from '@/services/plans/queries';
+import { planActions, useRelayForwards } from '@/services/plans/queries';
 import type { InboundOption } from '@/services/xray/generate';
 import { protocolLabels } from '@/services/xray/model';
 import { confirmDialog } from '@/stores/confirmation';
@@ -56,6 +58,7 @@ function syncLabel(option: InboundOption) {
 function newRule(key: string): PlanInbound {
   return {
     key,
+    relay_forwards: [],
     traffic_direction: 'total',
     traffic_limit_gb: 0,
     multiplier: 1,
@@ -268,6 +271,9 @@ function RuleCard({
   option,
   plan,
   version,
+  relayOptions,
+  relayLoading,
+  relayError,
   onChange,
   onRemove,
 }: {
@@ -275,11 +281,15 @@ function RuleCard({
   option: InboundOption | undefined;
   plan: ProxyPlan;
   version: number;
+  relayOptions: RelayForwardOption[];
+  relayLoading: boolean;
+  relayError: boolean;
   onChange: (patch: Partial<RuleDraft>) => void;
   onRemove: () => void;
 }) {
   const status = option ? syncLabel(option) : null;
   const issue = ruleError(rule);
+  const relayCount = rule.relay_forwards?.length ?? 0;
   return (
     <section
       aria-label={option ? `${option.serverName} ${option.tag}` : rule.key}
@@ -302,6 +312,7 @@ function RuleCard({
                 {protocolLabels[option.protocol]} · {option.port}
               </Pill>
             )}
+            {relayCount > 0 && <Pill tone="violet">中转 +{relayCount}</Pill>}
           </h3>
           <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-12 text-fg-3">
             <span className="truncate font-mono text-11">{option?.tag ?? rule.key}</span>
@@ -349,6 +360,16 @@ function RuleCard({
             onFilter={(ip_filter) => onChange({ ip_filter: ip_filter ?? disabledFilter })}
           />
         </InboundFieldRow>
+        <RelayForwardsField
+          targetKey={rule.key}
+          options={relayOptions}
+          loading={relayLoading}
+          error={relayError}
+          value={rule.relay_forwards ?? []}
+          ipLimit={rule.ip_limit}
+          ipFilter={rule.ip_filter}
+          onChange={(relay_forwards) => onChange({ relay_forwards })}
+        />
         <InboundFieldRow label="统计方向">
           <SegmentFilter
             label="计费统计方向"
@@ -410,6 +431,8 @@ export function PlanInboundsSheet({
 }) {
   const [rules, setRules] = useState<RuleDraft[]>(plan.inbounds);
   const [error, setError] = useState<string | null>(null);
+  const relayQuery = useRelayForwards();
+  const relayOptions = relayQuery.data ?? [];
   const { mutate: saveInbounds, isPending: saving } = useMutation({
     mutationFn: (inbounds: PlanInbound[]) => planActions.patchPlan(plan.id, { inbounds }, plan.updated_at),
     onSuccess: () => onClose(),
@@ -481,6 +504,7 @@ export function PlanInboundsSheet({
     saveInbounds(
       sorted.map((rule) => ({
         ...rule,
+        relay_forwards: rule.relay_forwards ?? [],
         traffic_limit_gb: Number(rule.traffic_limit_gb),
         multiplier: Number(rule.multiplier),
         speed_limit_mbps: Number(rule.speed_limit_mbps),
@@ -650,6 +674,9 @@ export function PlanInboundsSheet({
                   option={options.find((item) => item.key === rule.key)}
                   plan={plan}
                   version={version}
+                  relayOptions={relayOptions}
+                  relayLoading={relayQuery.isPending}
+                  relayError={relayQuery.isError}
                   onChange={(patch) => change(rule.key, patch)}
                   onRemove={() => remove([rule.key])}
                 />

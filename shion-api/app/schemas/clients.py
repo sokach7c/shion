@@ -6,8 +6,7 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.common.urls import http_url
-from app.models.enums import BillingCycle, ClientColor, ConnectionMode, Currency
+from app.models.enums import BillingCycle, ClientColor, Currency
 from app.schemas.records import TaskRecord
 
 
@@ -36,8 +35,6 @@ class ClientCreate(BaseModel):
     traffic_count_mode: Literal["one_way", "two_way"] = "two_way"
     enabled: bool = True
     maintenance: bool = False
-    connection_mode: ConnectionMode = ConnectionMode.AUTO
-    agent_address: str | None = Field(default=None, max_length=2048)
     show_ipv6: bool = True
 
     @field_validator("bandwidth_mbps", mode="before")
@@ -71,15 +68,9 @@ class ClientCreate(BaseModel):
         return list(dict.fromkeys(tags))
 
     @model_validator(mode="after")
-    def valid_address(self):
+    def valid_traffic_limit(self):
         if self.traffic_block_percent and self.traffic_limit_bytes is None:
             raise ValueError("启用入站阻断需要流量限额")
-        if self.agent_address == "":
-            self.agent_address = None
-        if self.connection_mode in {"http", "pull"} and not self.agent_address:
-            raise ValueError("HTTP/Pull 模式需要 Agent 地址")
-        if self.agent_address:
-            self.agent_address = http_url(self.agent_address, base=True, allow_empty=False)
         return self
 
 
@@ -133,28 +124,10 @@ class LogAction(BaseModel):
 
 class MasterProbe(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    challenge: str = Field(pattern=r"^[a-f0-9]{64}$")
     target_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
-class TokenConflictInfo(BaseModel):
-    reason: Literal["machine_mismatch", "live_session"]
-    detected_at: str
-    incoming_ip: str
-    existing_ip: str
-    incoming_machine_id: str = ""
-    incoming_hostname: str = ""
-    incoming_os: str = ""
-    count: int
-
-
-class MachineBindingRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    machine_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-
-
 class ClientRecord(BaseModel):
-    token_conflict: TokenConflictInfo | None = None
     id: str
     name: str
     domain: str | None
@@ -179,8 +152,6 @@ class ClientRecord(BaseModel):
     traffic_count_mode: Literal["one_way", "two_way"]
     enabled: bool
     maintenance: bool
-    connection_mode: ConnectionMode
-    agent_address: str | None
     show_ipv6: bool
     hostname: str | None
     os_name: str | None
@@ -197,7 +168,6 @@ class ClientRecord(BaseModel):
     latitude: float | None
     longitude: float | None
     agent_version: str | None
-    bound_machine_id: str | None = None
     first_seen_at: str | None
     last_seen_at: str | None
     info_updated_at: str | None

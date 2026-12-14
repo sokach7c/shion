@@ -1,9 +1,11 @@
 """与服务器配置编辑器一致的持久化模型；拒绝未知和不完整配置。"""
 
+import ipaddress
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.common.urls import valid_host
 from app.schemas.ids import ID, canonical_id
 from app.schemas.plans import IPFilter
 
@@ -123,6 +125,39 @@ class ResourceTarget(Model):
         return self
 
 
+class PortForward(Model):
+    id: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_.-]+$")
+    remark: str = Field(default="", max_length=200)
+    enable: bool = True
+    listen: str = ""
+    port: int = Field(ge=1, le=65535)
+    network: Literal["tcp", "udp", "tcp,udp"] = "tcp,udp"
+    target_type: Literal["inbound", "custom"] = Field(serialization_alias="targetType")
+    target_inbound: ResourceTarget | None = Field(default=None, serialization_alias="targetInbound")
+    target_address: str = Field(default="", max_length=255, serialization_alias="targetAddress")
+    target_port: int | None = Field(default=None, ge=1, le=65535, serialization_alias="targetPort")
+
+    @model_validator(mode="after")
+    def validate_forward(self):
+        if self.listen and self.listen.lower() != "localhost":
+            try:
+                ipaddress.ip_address(self.listen)
+                if "%" in self.listen:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("端口转发监听地址须为 IP、localhost 或空字符串") from None
+        if self.target_type == "inbound":
+            if not self.target_inbound or self.target_inbound.kind != "inbound":
+                raise ValueError("请选择目标客户端的入站")
+            if self.target_address or self.target_port is not None:
+                raise ValueError("入站转发不能同时指定自定义地址或端口")
+        else:
+            self.target_address = valid_host(self.target_address)
+            if self.target_inbound or not self.target_address or self.target_port is None:
+                raise ValueError("自定义转发须指定目标地址和端口，不能同时选择入站")
+        return self
+
+
 class Outbound(Model):
     target: ResourceTarget | None = None
     warp: ID | None = None
@@ -144,7 +179,9 @@ class Outbound(Model):
     tls: TLS
     reality: RealityClient
     mux: Mux
-    domain_strategy: Literal["AsIs", "UseIP", "UseIPv4", "UseIPv6"] = Field(serialization_alias="domainStrategy")
+    domain_strategy: Literal["AsIs", "UseIP", "UseIPv4", "UseIPv6", "UseIPv4v6", "UseIPv6v4"] = Field(
+        serialization_alias="domainStrategy"
+    )
     send_through: str = Field(serialization_alias="sendThrough")
 
 
@@ -174,9 +211,20 @@ class Observatory(Model):
 
 class Settings(Model):
     routing_strategy: Literal["AsIs", "IPIfNonMatch", "IPOnDemand"] = Field(serialization_alias="routingStrategy")
-    freedom_strategy: Literal["", "AsIs", "UseIP", "UseIPv4", "UseIPv6", "ForceIP", "ForceIPv4", "ForceIPv6"] = Field(
-        serialization_alias="freedomStrategy"
-    )
+    freedom_strategy: Literal[
+        "",
+        "AsIs",
+        "UseIP",
+        "UseIPv4",
+        "UseIPv6",
+        "UseIPv4v6",
+        "UseIPv6v4",
+        "ForceIP",
+        "ForceIPv4",
+        "ForceIPv6",
+        "ForceIPv4v6",
+        "ForceIPv6v4",
+    ] = Field(serialization_alias="freedomStrategy")
     log_level: Literal["debug", "info", "warning", "error", "none"] = Field(serialization_alias="logLevel")
     access_log: bool = Field(serialization_alias="accessLog")
     mask_address: Literal["", "quarter", "half", "full"] = Field(serialization_alias="maskAddress")
@@ -204,13 +252,14 @@ class Settings(Model):
 
 class Editor(Model):
     inbounds: list[Inbound] = Field(max_length=1000)
+    forwards: list[PortForward] = Field(default_factory=list, max_length=500)
     outbounds: list[Outbound] = Field(max_length=1000)
     rules: list[Rule] = Field(max_length=2000)
     settings: Settings
 
     @model_validator(mode="after")
     def unique_identifiers(self):
-        for items in (self.inbounds, self.outbounds, self.rules):
+        for items in (self.inbounds, self.outbounds, self.rules, self.forwards):
             if len({item.id for item in items}) != len(items):
                 raise ValueError("配置条目的 id 重复")
         for items in (self.inbounds, self.outbounds):

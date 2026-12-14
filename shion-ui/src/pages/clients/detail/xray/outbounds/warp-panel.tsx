@@ -1,26 +1,16 @@
 import {
   ArrowRight01Icon as ArrowRight,
-  CheckIcon as Check,
-  Clock01Icon as Clock,
   CloudIcon as Cloud,
   CopyIcon as Copy,
   LoaderCircleIcon as Loader,
-  RefreshCwIcon as Refresh,
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useState } from 'react';
-import {
-  getWarpDraftApi,
-  getWarpStateApi,
-  operateWarpApi,
-  reconcileWarpApi,
-  type WarpOperation,
-  type WarpState,
-} from '@/apis/warp';
+import { getWarpDraftApi, getWarpStateApi, operateWarpApi, type WarpOperation, type WarpState } from '@/apis/warp';
 import { Pill } from '@/components/display/pill';
 import { ConfirmPopover } from '@/components/feedback/confirm-popover';
-import { EmptyState, Notice } from '@/components/feedback/notice';
+import { Notice } from '@/components/feedback/notice';
 import { TextInput } from '@/components/form/fields';
 import { ViewSheet } from '@/components/panels/settings';
 import { Button, ButtonLink } from '@/components/ui/button';
@@ -33,9 +23,9 @@ import { useXrayConfig } from '@/services/xray/queries';
 import { configFor, syncFor, useXrayStore } from '@/services/xray/store';
 import { copyText } from '@/utils/clipboard';
 import { errorMessage } from '@/utils/errors';
-import { formatDateTime, relativeTime } from '@/utils/format';
+import { relativeTime } from '@/utils/format';
 
-type Action = 'register' | 'refresh' | 'license' | 'unregister' | 'draft' | 'reconcile';
+type Action = 'register' | 'refresh' | 'license' | 'unregister' | 'draft';
 const statusMeta: Record<
   string,
   {
@@ -83,7 +73,6 @@ const actionLabel: Record<string, string> = {
   license: '设置 WARP+',
   unregister: '注销账户',
   draft: '生成出站草稿',
-  reconcile: '核对状态',
 };
 const busyStatuses = ['pending', 'running'];
 function operationText(operation: WarpOperation) {
@@ -98,13 +87,13 @@ function operationText(operation: WarpOperation) {
         : '')
   );
 }
-function useWarp(clientId: string, open: boolean) {
+function useWarp(clientId: string) {
   const query = useQuery({
     queryKey: queryKeys.clients.warp(clientId),
     queryFn: ({ signal }) => getWarpStateApi(clientId, signal),
-    // 关闭时只读一次用于摘要；打开或有操作执行中时每 5 秒刷新。
-    refetchInterval: (q) =>
-      open || q.state.data?.operations.some((o) => busyStatuses.includes(o.status)) ? 5000 : false,
+    // 仅在有操作执行中时短轮询；空闲时停止轮询。
+    refetchInterval: (q) => (q.state.data?.operations.some((o) => busyStatuses.includes(o.status)) ? 3000 : false),
+    refetchIntervalInBackground: false,
   });
   const config = useXrayConfig(clientId);
   const outbounds = config.outbounds.filter((o) => o.warp);
@@ -140,45 +129,6 @@ function Field({ label, value, mono, copy }: { label: string; value?: string | n
   );
 }
 
-/** 配置流程中的一步：序号或完成标记、标题与说明、右侧操作。 */
-function Step({
-  index,
-  done,
-  title,
-  description,
-  action,
-  last,
-}: {
-  index: number;
-  done: boolean;
-  title: string;
-  description: ReactNode;
-  action?: ReactNode;
-  last?: boolean;
-}) {
-  return (
-    <li className="relative grid grid-cols-[1.5rem_minmax(0,1fr)] gap-x-3">
-      <div className="relative flex justify-center">
-        <span
-          className={cn(
-            'z-[1] grid size-6 place-items-center rounded-full font-mono text-11',
-            done ? 'bg-teal text-on-accent' : 'bg-raised text-fg-2 shadow-[inset_0_0_0_1px_var(--line)]',
-          )}
-        >
-          {done ? <HugeiconsIcon icon={Check} className="size-3" strokeWidth={2.5} aria-hidden="true" /> : index}
-        </span>
-        {!last && <span aria-hidden className="absolute top-6 bottom-0 w-px bg-line" />}
-      </div>
-      <div className={cn('flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-2', !last && 'pb-5')}>
-        <div className="min-w-0 flex-1 basis-48">
-          <p className="text-13 font-medium text-fg">{title}</p>
-          <p className="mt-0.5 text-12 leading-relaxed text-fg-3">{description}</p>
-        </div>
-        {action && <div className="flex shrink-0 flex-wrap gap-1.5">{action}</div>}
-      </div>
-    </li>
-  );
-}
 function Card({
   title,
   description,
@@ -225,6 +175,7 @@ function WarpSheet({
   const queryClient = useQueryClient();
   const [license, setLicense] = useState('');
   const running = state?.operations.find((o) => busyStatuses.includes(o.status));
+  const latestOp = state?.operations[0];
   const pending = Boolean(running);
   const registered = state?.status === 'registered';
   const snapshot = () => {
@@ -235,19 +186,19 @@ function WarpSheet({
     };
   };
   const mutation = useMutation({
-    mutationFn: async ({ action, operation }: { action: Action; operation?: string }) => {
+    mutationFn: async ({ action }: { action: Action }) => {
       if (action === 'draft') {
         const before = snapshot();
         const result = await getWarpDraftApi(clientId, before);
         if (configFor(clientId) !== before.editor) throw new Error('本地修改已变化，请重新生成');
         useXrayStore.getState().update(clientId, () => result.editor, before.base);
-      } else if (action === 'reconcile') await reconcileWarpApi(clientId, operation);
-      else
+      } else {
         await operateWarpApi(clientId, {
           action,
           license: action === 'license' ? license : '',
           terms_accepted: action === 'register',
         });
+      }
       if (action === 'license') setLicense('');
     },
     onSuccess: async (_result, { action }) => {
@@ -259,25 +210,14 @@ function WarpSheet({
           queryKey: queryKeys.clients.xray(clientId),
         }),
       ]);
-      toast.success(
-        action === 'draft'
-          ? 'WARP 出站已暂存到浏览器，请检查后手动发布'
-          : action === 'reconcile'
-            ? '账户状态已核对'
-            : '操作已受理，请查看执行记录',
-      );
+      toast.success(action === 'draft' ? 'WARP 出站已写入本地草稿，发布后生效' : '操作已提交，完成后自动刷新');
     },
   });
   const busy: Action | null = mutation.isPending ? mutation.variables.action : null;
   const locked = Boolean(busy) || pending;
-  function run(action: Action, operation?: string) {
+  function run(action: Action) {
     if (busy) return Promise.resolve();
-    return mutation
-      .mutateAsync({
-        action,
-        operation,
-      })
-      .catch(() => undefined);
+    return mutation.mutateAsync({ action }).catch(() => undefined);
   }
   const spin = (action: Action) =>
     busy === action ? (
@@ -313,13 +253,7 @@ function WarpSheet({
           <Card
             title="账户"
             description={
-              state.reported_at ? `最近由 Agent 确认于 ${relativeTime(state.reported_at)}` : '尚未从 Agent 确认状态'
-            }
-            aside={
-              <Button size="xs" variant="ghost" disabled={locked} onClick={() => void run('reconcile')}>
-                {spin('reconcile') ?? <HugeiconsIcon icon={Refresh} aria-hidden="true" />}
-                读取 Agent 状态
-              </Button>
+              state.reported_at ? `最近由 Agent 确认于 ${relativeTime(state.reported_at)}` : '尚未注册 WARP 账户'
             }
           >
             <div className="flex items-center gap-2">
@@ -334,90 +268,65 @@ function WarpSheet({
             </dl>
             {running && (
               <Notice tone="info">
-                正在{actionLabel[running.action] ?? running.action}（{statusOf(running.status).label}），Agent
-                完成后自动刷新。
+                正在{actionLabel[running.action] ?? running.action}（{statusOf(running.status).label}
+                ），完成后自动刷新。
+              </Notice>
+            )}
+            {!running && latestOp?.status === 'failed' && (
+              <Notice tone="error">
+                上次{actionLabel[latestOp.action] ?? latestOp.action}失败：
+                {operationText(latestOp) || '请稍后重试'}
               </Notice>
             )}
           </Card>
 
-          <Card title="配置流程" description="账户操作与出站草稿分开进行；出站只有在手动发布后才会生效。">
-            <ol className="flex flex-col">
-              <Step
-                index={1}
-                done={registered}
-                title="注册 WARP 账户"
-                description={
-                  registered
-                    ? '账户已注册。需要更换设备或密钥时可刷新配置。'
-                    : '在 Agent 上注册 Cloudflare WARP 账户，注册即表示接受其服务条款。'
-                }
-                action={
-                  registered ? (
-                    <Button size="sm" variant="outline" disabled={locked} onClick={() => void run('refresh')}>
-                      {spin('refresh')}
-                      刷新配置并生成草稿
-                    </Button>
-                  ) : (
-                    <ConfirmPopover
-                      align="end"
-                      variant="warning"
-                      title="注册 Cloudflare WARP？"
-                      description="注册表示接受 Cloudflare WARP 服务条款。成功后生成 warp-v4 / warp-v6 草稿，手动发布后生效。"
-                      confirmText="接受并注册"
-                      onConfirm={() => run('register')}
-                      trigger={
-                        <Button size="sm" variant="primary" disabled={locked}>
-                          注册并生成草稿
-                        </Button>
-                      }
-                    />
-                  )
-                }
-              />
-              <Step
-                index={2}
-                done={outbounds.length > 0}
-                title="生成出站草稿"
-                description={
-                  outbounds.length ? (
-                    <span className="flex flex-wrap items-center gap-1">
-                      当前配置已包含
-                      {outbounds.map((o) => (
-                        <Pill key={o.tag} mono tone="violet">
-                          {o.tag}
-                        </Pill>
-                      ))}
-                    </span>
-                  ) : (
-                    '把账户密钥写入 warp-v4 / warp-v6 出站，暂存到当前浏览器草稿。'
-                  )
-                }
-                action={
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={locked || !registered}
-                    onClick={() => void run('draft')}
-                  >
+          <Card
+            title="出站配置"
+            description={
+              registered
+                ? '更新账户密钥或重新生成 warp-v4 / warp-v6 出站草稿，发布 Xray 配置后生效。'
+                : '注册 Cloudflare WARP 账户并生成 warp-v4 / warp-v6 出站草稿，注册即表示接受其服务条款。'
+            }
+          >
+            {outbounds.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-12 text-fg-3">
+                <span>当前出站：</span>
+                {outbounds.map((o) => (
+                  <Pill key={o.tag} mono tone="violet">
+                    {o.tag}
+                  </Pill>
+                ))}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {!registered ? (
+                <Button size="sm" variant="primary" disabled={locked} onClick={() => void run('register')}>
+                  {spin('register')}
+                  注册并生成出站
+                </Button>
+              ) : (
+                <>
+                  <Button size="sm" variant="primary" disabled={locked} onClick={() => void run('draft')}>
                     {spin('draft')}
-                    {outbounds.length ? '重新生成' : '生成出站草稿'}
+                    {outbounds.length ? '重新生成出站草稿' : '写入出站草稿'}
                   </Button>
-                }
-              />
-              <Step
-                index={3}
-                done={false}
-                last
-                title="检查并发布"
-                description="在配置预览中检查差异后手动发布；之后可在路由规则中把流量指向 warp-v4 / warp-v6。"
-                action={
-                  <ButtonLink size="sm" variant="ghost" to={serverSectionHref(clientId, 'config')} onClick={onClose}>
-                    前往配置预览
+                  <Button size="sm" variant="outline" disabled={locked} onClick={() => void run('refresh')}>
+                    {spin('refresh')}
+                    刷新密钥
+                  </Button>
+                  <ButtonLink
+                    size="sm"
+                    variant="ghost"
+                    className="ml-auto"
+                    to={serverSectionHref(clientId, 'config')}
+                    onClick={onClose}
+                  >
+                    配置预览
                     <HugeiconsIcon icon={ArrowRight} aria-hidden="true" />
                   </ButtonLink>
-                }
-              />
-            </ol>
+                </>
+              )}
+            </div>
           </Card>
 
           {registered && (
@@ -455,48 +364,6 @@ function WarpSheet({
             </Card>
           )}
 
-          <Card title="执行记录" description="账户操作与草稿结果分别记录；结果不明时可核对回执，不会自动重试。">
-            {!state.operations.length ? (
-              <EmptyState size="sm" icon={Clock} description="暂无操作记录" />
-            ) : (
-              <ol className="flex flex-col [&>li+li]:border-t [&>li+li]:border-line-subtle">
-                {state.operations.map((operation) => (
-                  <li key={operation.id} className="flex items-start gap-2.5 py-2.5 first:pt-0 last:pb-0">
-                    <StatusDot status={operation.status} className="mt-1.5" />
-                    <div className="min-w-0 flex-1">
-                      <p className="flex flex-wrap items-baseline gap-x-2 text-13">
-                        <span className="font-medium">{actionLabel[operation.action] ?? operation.action}</span>
-                        <span className="text-12 text-fg-3">{statusOf(operation.status).label}</span>
-                        <span
-                          className="ml-auto text-11 text-fg-3 tabular-nums"
-                          title={formatDateTime(operation.updated_at)}
-                        >
-                          {relativeTime(operation.updated_at)}
-                        </span>
-                      </p>
-                      {operationText(operation) && (
-                        <p className={cn('mt-0.5 text-12', operation.result.error ? 'text-rose' : 'text-fg-3')}>
-                          {operationText(operation)}
-                        </p>
-                      )}
-                      {(operation.status === 'failed' || operation.status === 'unknown') && (
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          className="mt-1.5"
-                          disabled={Boolean(busy)}
-                          onClick={() => void run('reconcile', operation.id)}
-                        >
-                          核对回执
-                        </Button>
-                      )}
-                    </div>
-                  </li>
-                ))}
-              </ol>
-            )}
-          </Card>
-
           {registered && (
             <section className="flex flex-wrap items-center justify-between gap-3 rounded-card px-4 py-3 shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--data-rose)_30%,transparent)]">
               <div className="min-w-0">
@@ -526,7 +393,7 @@ function WarpSheet({
 /** 出站页顶部的 WARP 卡片：账户状态、地址与出站是否已生成，点击打开管理抽屉。 */
 export function WarpPanel({ clientId }: { clientId: string }) {
   const [open, setOpen] = useState(false);
-  const { query, state, outbounds } = useWarp(clientId, open);
+  const { query, state, outbounds } = useWarp(clientId);
   const status = state?.status ?? 'unregistered';
   const pending = Boolean(state?.operations.some((o) => busyStatuses.includes(o.status)));
   const addresses = [state?.addr_v4, state?.addr_v6].filter(Boolean).join(' · ');

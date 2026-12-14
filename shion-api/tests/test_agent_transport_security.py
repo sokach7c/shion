@@ -1,107 +1,60 @@
-"""Pull handshake and HTTP proof contracts shared with the Go Agent."""
+"""Agent installation and authenticated controller migration."""
 
-import base64
-import copy
 import hashlib
-import time
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+import yaml
+from fastapi import FastAPI
 from sqlalchemy.orm import Session
+from support import MemoryCase, required_row
 
-from app.common.errors import Unauthorized
+from app.api.exceptions import register_exception_handlers
+from app.api.v1 import deps, master_migration
 from app.models import Client
-from app.services.fleet import clients
-from app.services.fleet.channel import Channel, encoded, raw
-from app.services.fleet.transport import PULL_PROOF_AGENT, PULL_PROOF_MASTER, pull_proof
-from tests.support import MemoryCase, http_proof, required_row
-from tests.test_probe_api import agent_channel as reciprocal
+from app.services.fleet import installation
+from app.services.fleet import master_migration as migration
 
 
-class AgentTransportSecurityTests(MemoryCase):
-    async def test_pull_handshake_binds_timestamp_and_route_with_query(self):
-        token = "protocol-test-token"
-        agent_channel = None
-        handshakes = 0
-
-        def handle(request):
-            nonlocal agent_channel, handshakes
-            if exchange := request.headers.get("X-Key-Exchange"):
-                master_text, signature_text, stamp = exchange.split("|")
-                master = base64.b64decode(master_text)
-                self.assertLess(abs(time.time() - int(stamp)), 5)
-                self.transport.identity.public_key().verify(
-                    base64.b64decode(signature_text), b"shion-pull-kx-v1\n" + stamp.encode() + b"\n" + master
-                )
-                self.assertEqual(
-                    request.headers["Authorization"],
-                    "Shion-Proof " + encoded(pull_proof(token, PULL_PROOF_MASTER, master, stamp.encode())),
-                )
-                private = X25519PrivateKey.generate()
-                agent = raw(private.public_key())
-                agent_channel = reciprocal(private, master)
-                # The Push helper uses agent=private.public_key, master=peer, as Pull does.
-                handshakes += 1
-                return httpx.Response(
-                    200,
-                    json={"ok": True},
-                    headers={
-                        "X-Key-Exchange": encoded(agent)
-                        + "|"
-                        + encoded(pull_proof(token, PULL_PROOF_AGENT, master, agent))
-                    },
-                )
-            assert agent_channel is not None
-            route = request.method.encode() + b"\n" + request.url.raw_path
-            self.assertEqual(agent_channel.decrypt(request.content, b"pull-req-v1\n" + route), b"")
-            self.assertEqual(request.url.raw_path, b"/api/v1/agent/info?q=a%2Fb+x")
-            return httpx.Response(
-                200,
-                headers={"X-Encrypted": "1"},
-                content=agent_channel.encrypt(b'{"ok":true}', b"pull-resp-v1\n" + route),
-            )
-
+class AgentTransportTests(MemoryCase):
+    def setUp(self):
+        super().setUp()
         with Session(self.engine) as session:
             row = required_row(session, Client, "1")
-            row.agent_address, row.connection_mode, row.token_ciphertext = "https://agent.example", "auto", token
+            row.token_hash = hashlib.sha256(b"token").hexdigest()
+            row.token_ciphertext = "token"
             session.commit()
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-            self.transport.http = http
-            for _ in range(2):
-                self.assertEqual(
-                    await self.transport.call("1", "GET", "/api/v1/agent/info", query={"q": "a/b x"}), {"ok": True}
-                )
-        self.assertEqual(handshakes, 1)
 
-    async def test_http_proof_rejects_bearer_wrong_domain_and_key_substitution(self):
-        token = "protocol-test-token"
-        with Session(self.engine) as session:
-            row = required_row(session, Client, "1")
-            row.token_ciphertext, row.token_hash = token, hashlib.sha256(token.encode()).hexdigest()
-            session.commit()
-        binding = bytes(range(32))
-        proof = http_proof(token, binding)
-        row = await clients.authenticate(self.clients, proof, proof_label=b"shion-http-push-v1", proof_binding=binding)
-        self.assertEqual(row.id, "1")
-        for credential, purpose, key in (
-            ("Bearer " + token, b"shion-http-push-v1", binding),
-            (proof, b"shion-master-probe-v1", binding),
-            (proof, b"shion-http-push-v1", bytes(reversed(binding))),
+    async def test_master_probe_requires_enabled_bearer_and_matching_target(self):
+        app = FastAPI()
+        app.include_router(master_migration.remote_router, prefix="/api/v1")
+        app.dependency_overrides[deps.migration_state] = lambda: self.migration
+        register_exception_handlers(app)
+        self.migration.base_path = "/panel"
+        self.enterContext(patch.object(migration, "public_url", return_value="https://master.test/"))
+        payload = {"target_digest": migration.url_digest("https://master.test/panel")}
+        path = "/api/v1/remote/master-probe"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://master.test") as http:
+            for auth in ("", "Basic token", "Bearer bad", "Bearer token extra"):
+                response = await http.post(path, json=payload, headers={"Authorization": auth})
+                self.assertEqual(response.status_code, 401)
+            http.headers["Authorization"] = "Bearer token"
+            response = await http.post(path, json=payload)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"ok": True})
+            response = await http.post(path, json={"target_digest": "0" * 64})
+            self.assertEqual(response.status_code, 409)
+            with Session(self.engine) as session:
+                required_row(session, Client, "1").enabled = False
+                session.commit()
+            self.assertEqual((await http.post(path, json=payload)).status_code, 401)
+
+    async def test_bootstrap_config_contains_only_url_and_token(self):
+        release = ({"config": SimpleNamespace(prefix="")}, {}, {"files": {"amd64": {"key": "agent"}}})
+        with (
+            patch.object(installation, "release", return_value=release),
+            patch.object(installation._system_storage, "download_url", return_value="https://files.test/agent"),
         ):
-            with self.assertRaises(Unauthorized):
-                await clients.authenticate(self.clients, credential, proof_label=purpose, proof_binding=key)
-
-    async def test_channel_matches_go_aad_vector(self):
-        private = X25519PrivateKey.from_private_bytes(bytes(range(32)))
-        agent = X25519PrivateKey.from_private_bytes(bytes(range(32, 64)))
-        channel = Channel(private, raw(agent.public_key()), raw(private.public_key()))
-        aad = b"pull-req-v1\nGET\n/api/v1/agent/info?q=a%2Fb+x"
-        self.assertEqual(channel.encrypt(b"", aad).hex(), "010000000000000001bf93aef8a248d3fab9442c0e77941640")
-        peer = copy.copy(channel)
-        peer.tx, peer.rx = channel.rx, channel.tx
-        peer.tx_nonce, peer.rx_nonce = channel.rx_nonce, channel.tx_nonce
-        encrypted = channel.encrypt(b"payload", aad)
-        with self.assertRaises(InvalidTag):
-            peer.decrypt(encrypted, b"pull-resp-v1\nGET\n/api/v1/agent/info?q=a%2Fb+x")
-        self.assertEqual(peer.decrypt(encrypted, aad), b"payload")
+            result = await installation.bootstrap(self.clients, None, "token", "https://master.test", "amd64")
+        self.assertEqual(yaml.safe_load(result["config"]), {"master_url": "https://master.test", "token": "token"})

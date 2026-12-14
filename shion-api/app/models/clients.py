@@ -17,8 +17,8 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base, EntityMixin, SnowflakeID, TimestampMixin
-from .enums import BillingCycle, ClientColor, ConnectionMode, Currency, check_in
-from .storage_types import BusinessDecimal, CoordinateDecimal, EncryptedText, PlainJSON, UTCText
+from .enums import BillingCycle, ClientColor, Currency, check_in
+from .storage_types import BusinessDecimal, CoordinateDecimal, EncryptedText, UTCText
 
 
 class ClientRuntime(TimestampMixin, Base):
@@ -34,7 +34,6 @@ class ClientRuntime(TimestampMixin, Base):
     id: Mapped[str] = mapped_column(
         SnowflakeID(), primary_key=True, autoincrement=False, sort_order=-100, comment="主键（与客户端 ID 相同）"
     )
-    authorization_receipt: Mapped[dict] = mapped_column(PlainJSON(), default=dict, comment="授权与账本回执")
     hostname: Mapped[str | None] = mapped_column(String(255), comment="主机名")
     os_name: Mapped[str | None] = mapped_column(String(255), comment="操作系统")
     kernel_version: Mapped[str | None] = mapped_column(String(255), comment="内核版本")
@@ -50,7 +49,6 @@ class ClientRuntime(TimestampMixin, Base):
     latitude: Mapped[float | None] = mapped_column(CoordinateDecimal(), comment="GEO纬度")
     longitude: Mapped[float | None] = mapped_column(CoordinateDecimal(), comment="GEO经度")
     agent_version: Mapped[str | None] = mapped_column(String(64), comment="Agent版本")
-    bound_machine_id: Mapped[str | None] = mapped_column(String(64), comment="绑定的服务器唯一标识")
     first_seen_at: Mapped[str | None] = mapped_column(UTCText(), comment="首次接入时间")
     last_seen_at: Mapped[str | None] = mapped_column(UTCText(), comment="最近在线时间")
     info_updated_at: Mapped[str | None] = mapped_column(UTCText(), comment="机器信息更新时间")
@@ -67,11 +65,6 @@ class Client(EntityMixin, Base):
         CheckConstraint(check_in("color", ClientColor), name="ck_clients_color"),
         CheckConstraint(check_in("price_currency", Currency), name="ck_clients_price_currency"),
         CheckConstraint(check_in("billing_cycle", BillingCycle), name="ck_clients_billing_cycle"),
-        CheckConstraint(check_in("connection_mode", ConnectionMode), name="ck_clients_connection_mode"),
-        CheckConstraint(
-            "connection_mode NOT IN ('http','pull') OR (agent_address IS NOT NULL AND length(agent_address) > 0)",
-            name="ck_clients_agent_address_required",
-        ),
         CheckConstraint("length(token_hash) = 64", name="ck_clients_token_digest"),
         {"comment": "客户端"},
     )
@@ -102,8 +95,6 @@ class Client(EntityMixin, Base):
     )
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, comment="接入开关")
     maintenance: Mapped[bool] = mapped_column(Boolean, default=False, comment="维护标记")
-    connection_mode: Mapped[str] = mapped_column(String(16), default="auto", comment="连接方式")
-    agent_address: Mapped[str | None] = mapped_column(String(2048), comment="Agent地址")
     show_ipv6: Mapped[bool] = mapped_column(Boolean, default=True, comment="显示IPv6")
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, comment="接入凭据哈希")
     token_ciphertext: Mapped[str] = mapped_column(EncryptedText("clients.token"), comment="接入凭据密文")

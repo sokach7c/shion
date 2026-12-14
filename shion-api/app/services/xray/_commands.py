@@ -13,10 +13,9 @@ from loguru import logger
 import app.services.fleet.clients as _clients_service
 from app.common.errors import Conflict, Invalid
 from app.models import XrayPublication
-from app.models.base import new_uuid
 from app.services.system.tasks import TaskFailure
 from app.services.xray import queries
-from app.services.xray.policies import LEDGER_ERRORS, LEDGER_RECOVERY_HINT, TERMINAL_SYNC_ERRORS
+from app.services.xray.policies import TERMINAL_SYNC_ERRORS
 
 if TYPE_CHECKING:
     from app.services.xray.service import XrayState
@@ -32,30 +31,8 @@ async def settle_control(db, row, status, explicit):
     return False
 
 
-def command_response(command, receipt, result, runtime=None):
-    """No awaits: complete a waiting command even while its caller holds the operation lock."""
-    if isinstance(receipt, dict):
-        result["acknowledged_receipt"] = receipt.get("id")
-        if command and receipt.get("id") == command["id"] and not command["future"].done():
-            value = receipt.get("success") is True
-            if command["action"] in {"start", "stop", "restart"}:
-                value = (value, runtime)
-            elif value and command["action"] in {"logs", "operation", "retire"}:
-                value = receipt.get("result")
-            command["future"].set_result(value)
-    if command and not command["sent"]:
-        command["sent"] = True
-        result["command"] = {
-            "id": command["id"],
-            "action": command["action"],
-            "publication": command.get("publication"),
-            **command.get("diagnostic", {}),
-        }
-    return result
-
-
 async def force_authorization_sync(state: XrayState, cid):
-    """Explicit reconciliation, never a bypass of grants or ledger recovery.
+    """Refresh current grants and reconcile usage with the Agent.
 
     The existing xray.control task lock prevents competing maintenance. Only
     this worker and the authenticated exchange may ignore that task's lock;
@@ -77,8 +54,7 @@ async def force_authorization_sync(state: XrayState, cid):
                         "error_code": "agent_offline",
                         "message": "Agent 已离线，请恢复连接后重新强制同步",
                     }
-                if cid in state.transport.peers or (client.agent_address and client.connection_mode != "websocket"):
-                    await operations.sync(state, cid, manual=True)
+                await state.transport.xray_wake(cid)
                 terminal = max(
                     (
                         value
@@ -92,8 +68,6 @@ async def force_authorization_sync(state: XrayState, cid):
                 )
                 if terminal:
                     break
-                # HTTP without a callback uses the next existing authenticated
-                # exchange. A heartbeat or a sent grant is not confirmation.
                 seen, runtime = state.observed.get(cid, (0, None))
                 async with state.db.session() as session:
                     auth = await state.authorization.provider.receipt(session, cid)
@@ -105,7 +79,6 @@ async def force_authorization_sync(state: XrayState, cid):
                     confirmed = bool(
                         recent
                         and not report.get("error")
-                        and not report.get("recovery_pending")
                         and state.sync_success.get(cid, 0) >= started
                         and (idle or report.get("applied_revision") == auth.revision)
                     )
@@ -157,24 +130,12 @@ async def force_authorization_sync(state: XrayState, cid):
     ]
     failure = terminal or max(failures, key=lambda value: value["last_seen"], default={})
     code = failure.get("code", "sync_unconfirmed")
-    if code in {
-        "ledger_generation_changed",
-        "ledger_generation_retired",
-        "ledger_sequence_rollback",
-        "ledger_recovery_ack_mismatch",
-        "ledger_recovery_storage_error",
-        "ledger_recovery_limit",
-        "ledger_recovery_history_limit",
-    }:
-        message = "账本校验未通过，自动恢复未完成；请核对配套 Agent 版本、账本状态与主控日志"
-    elif failure:
+    if failure:
         message = "授权同步未通过，请核对 Agent 连接、授权与账本状态后重试"
     else:
         message = "75 秒内未收到有效授权与运行状态确认，请刷新核对；后台自动同步仍会继续"
     if failure and failure.get("detail"):
         message = failure["detail"]
-    if code in LEDGER_ERRORS:
-        message = f"{LEDGER_ERRORS[code]}。{LEDGER_RECOVERY_HINT}"
     return {"confirmed": False, "error_code": code, "message": message}
 
 
@@ -187,25 +148,16 @@ async def logs(state: XrayState, cid, service, lines=500, action="", name=""):
         raise Conflict("客户端离线，无法读取日志")
     try:
         async with operations.lock(state, cid):
-            if row.agent_address or cid in state.transport.peers:
-                result = await state.transport.call(
-                    cid,
-                    "POST" if action else "GET",
-                    ("/api/v1/logs/files/cleanup" if action else "/api/v1/logs/files")
-                    if service == "files"
-                    else "/api/v1/logs",
-                    {"action": action, "name": name} if action else None,
-                    query={"service": service, "lines": lines},
-                    timeout=20,
-                )
-            else:
-                result = await _await_command(
-                    state,
-                    cid,
-                    "logs",
-                    25,
-                    diagnostic={"service": service, "lines": lines, "operation": action, "name": name},
-                )
+            result = await state.transport.call(
+                cid,
+                "POST" if action else "GET",
+                ("/api/v1/logs/files/cleanup" if action else "/api/v1/logs/files")
+                if service == "files"
+                else "/api/v1/logs",
+                {"action": action, "name": name} if action else None,
+                query={"service": service, "lines": lines},
+                timeout=20,
+            )
             if not isinstance(result, dict) or len(json.dumps(result).encode()) > 2 * 1024 * 1024:
                 raise ValueError("invalid diagnostic result")
             return result
@@ -258,37 +210,19 @@ async def control(state: XrayState, payload):
         return result
     async with operations.lock(state, cid):
         # Never replay start/stop/restart after an ambiguous transport failure.
-        client = await _clients_service.get(state.clients, cid)
-        if client.agent_address or cid in state.transport.peers:
-            try:
-                await state.transport.call(cid, "POST", f"/api/v1/xray/{action}", timeout=60)
-            except Exception as exc:
-                raise TaskFailure(
-                    "xray_command_unconfirmed", "Xray 控制指令未收到确认，请核对远端状态；不会自动重发"
-                ) from exc
-            logger.debug("Xray 控制指令已回执，正在核对状态：客户端={}，动作={}", cid, action)
-            try:
-                snapshot = await operations.observe(
-                    state, cid, await state.transport.call(cid, "GET", "/api/v1/xray", timeout=15)
-                )
-            except Exception as exc:
-                raise TaskFailure(
-                    "xray_state_unavailable", "Xray 指令已回执，但读取运行状态失败；请核对远端结果"
-                ) from exc
-        else:
-            try:
-                accepted, runtime = await _await_command(state, cid, action, 65)
-            except TimeoutError as exc:
-                raise TaskFailure(
-                    "xray_command_timeout", "65 秒内未收到 Xray 控制回执，请核对远端状态；不会自动重发"
-                ) from exc
-            if not accepted:
-                raise TaskFailure("xray_command_rejected", "Agent 明确拒绝 Xray 控制指令，请检查远端状态")
-            logger.debug("Xray 控制指令已回执，正在核对状态：客户端={}，动作={}", cid, action)
-            try:
-                snapshot = await operations.observe(state, cid, runtime)
-            except (ValueError, Invalid) as exc:
-                raise TaskFailure("xray_state_unavailable", "Xray 指令已回执，但尚无可验证的运行状态") from exc
+        try:
+            await state.transport.call(cid, "POST", f"/api/v1/xray/{action}", timeout=60)
+        except Exception as exc:
+            raise TaskFailure(
+                "xray_command_unconfirmed", "Xray 控制指令未收到确认，请核对远端状态；不会自动重发"
+            ) from exc
+        logger.debug("Xray 控制指令已回执，正在核对状态：客户端={}，动作={}", cid, action)
+        try:
+            snapshot = await operations.observe(
+                state, cid, await state.transport.call(cid, "GET", "/api/v1/xray", timeout=15)
+            )
+        except Exception as exc:
+            raise TaskFailure("xray_state_unavailable", "Xray 指令已回执，但读取运行状态失败；请核对远端结果") from exc
         if error := snapshot.get("error"):
             raise TaskFailure(snapshot.get("error_code") or "xray_state_unconfirmed", error)
         if snapshot["running"] != (action != "stop") or snapshot.get("sync_status") == "recovery_failed":
@@ -305,17 +239,14 @@ async def send_managed(state: XrayState, cid, payload, timeout=360):
     params = payload.get("payload", {})
     if kind not in {"geodata", "certificate", "certificate_receipt", "fake_site", "warp", "source_ips", "tool"}:
         raise Invalid("此托管能力尚未开放", code="managed_kind_unavailable")
-    receipt = None
-    if kind == "certificate":
-        receipt = {"kind": "certificate_receipt", "payload": {"id": params.get("id")}}
-    elif kind in {"warp", "fake_site"} and params.get("action") not in {"status", "receipt"}:
-        receipt_payload = {"id": params.get("id"), "action": "receipt"}
-        if kind == "fake_site":
-            receipt_payload["instance_id"] = params.get("instance_id")
-        receipt = {"kind": kind, "payload": receipt_payload}
+    if kind in {"warp", "fake_site"}:
+        return await operations._managed_once(state, cid, payload, timeout=timeout)
+    if kind != "certificate":
+        return await operations._managed_once(state, cid, payload, timeout=min(timeout, 25))
+    receipt = {"kind": "certificate_receipt", "payload": {"id": params.get("id")}}
     deadline = time.monotonic() + timeout
     result = await operations._managed_once(state, cid, payload, timeout=min(timeout, 25))
-    while isinstance(result, dict) and result.get("status") in {"running", "preparing"} and receipt:
+    while isinstance(result, dict) and result.get("status") in {"running", "preparing"}:
         remaining = deadline - time.monotonic()
         if remaining <= 5:
             raise TimeoutError("managed operation receipt pending")
@@ -329,30 +260,6 @@ async def send_managed(state: XrayState, cid, payload, timeout=360):
 
 async def _managed_once(state: XrayState, cid, payload, timeout: float = 25):
     """Caller holds the shared client lock. Commands are sent only once."""
-    client = await _clients_service.get(state.clients, cid)
-    if cid in state.transport.peers or (client.agent_address and client.connection_mode != "websocket"):
-        return await state.transport.call(
-            cid, "POST", f"/api/v1/operations/{payload['kind']}", payload["payload"], timeout=timeout
-        )
-    if not _clients_service.is_online(state.clients, client):
-        raise Conflict("客户端不在线", code="agent_offline")
-    result = await _await_command(state, cid, "operation", timeout, diagnostic={"payload": payload})
-    if not isinstance(result, dict):
-        raise Conflict("Agent 未确认操作结果", code="agent_unconfirmed")
-    return result
-
-
-async def _await_command(state: XrayState, cid, action, timeout: float, **fields):
-    """Queue one command for the next Agent sync and wait for its receipt; never resent."""
-    command = {
-        "id": new_uuid(),
-        "action": action,
-        "sent": False,
-        **fields,
-        "future": asyncio.get_running_loop().create_future(),
-    }
-    state.commands[cid] = command
-    try:
-        return await asyncio.wait_for(command["future"], timeout)
-    finally:
-        state.commands.pop(cid, None)
+    return await state.transport.call(
+        cid, "POST", f"/api/v1/operations/{payload['kind']}", payload["payload"], timeout=timeout
+    )

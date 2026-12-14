@@ -9,13 +9,10 @@ if TYPE_CHECKING:
     from app.services.xray.service import XrayState
 
 import asyncio
-import base64
 import copy
 import hashlib
-import ipaddress
 import json
 from functools import partial
-from urllib.parse import urlsplit
 
 from loguru import logger
 from sqlalchemy import select
@@ -24,9 +21,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app.services.fleet.clients as _clients_service
 import app.services.xray.service as _xray_service
 from app.common.errors import Conflict, Invalid, NotFound
-from app.common.urls import valid_host
 from app.models import Client, WarpAccount, WarpOperation, WarpProfile, XrayVersion
 from app.models.base import new_id, utc_now
+from app.schemas.warp import WarpReport
 from app.schemas.xray_dto import editor_dto
 from app.schemas.xray_editor import Editor
 from app.services.fleet.maintenance import client_task
@@ -143,81 +140,22 @@ STRATEGIES = {"warp-v4": "ForceIPv4v6", "warp-v6": "ForceIPv6v4"}
 
 
 def validated_profiles(data):
-    status = data.get("status")
-    out = data.get("outbounds", [])
-    if status == "unregistered" and not out:
+    report = WarpReport.model_validate(data, strict=True)
+    if report.status == "unregistered":
+        if report.outbounds:
+            raise ValueError("未注册账户不应携带出站")
         return []
-    if (
-        status != "registered"
-        or not isinstance(data.get("device_id"), str)
-        or not 0 < len(data["device_id"].strip()) <= 256
-    ):
-        raise ValueError()
-    if not isinstance(out, list) or len(out) != 2 or {item["tag"] for item in out} != STRATEGIES.keys():
-        raise ValueError()
-    profiles = []
-    for item in out:
-        settings = item["settings"]
-        if item["protocol"] != "wireguard" or not isinstance(settings, dict):
-            raise ValueError()
-        if (
-            not isinstance(settings["reserved"], list)
-            or len(settings["reserved"]) != 3
-            or any(type(value) is not int or not 0 <= value <= 255 for value in settings["reserved"])
-        ):
-            raise ValueError()
-        if not isinstance(settings["address"], list) or not settings["address"]:
-            raise ValueError()
-        for address in settings["address"]:
-            if not isinstance(address, str):
-                raise ValueError()
-            ipaddress.ip_interface(address)
-        if not isinstance(settings["peers"], list) or len(settings["peers"]) != 1:
-            raise ValueError()
-        peer = settings["peers"][0]
-        for key in (settings["secretKey"], peer["publicKey"]):
-            if not isinstance(key, str) or len(base64.b64decode(key, validate=True)) != 32:
-                raise ValueError()
-        if not isinstance(peer["endpoint"], str) or any(char.isspace() for char in peer["endpoint"]):
-            raise ValueError()
-        endpoint = urlsplit("//" + peer["endpoint"])
-        if (
-            not endpoint.port
-            or not valid_host(endpoint.hostname or "")
-            or endpoint.username is not None
-            or endpoint.path
-            or endpoint.query
-            or endpoint.fragment
-        ):
-            raise ValueError()
-        if (
-            type(settings.get("mtu", 1420)) is not int
-            or not 1 <= settings.get("mtu", 1420) <= 65535
-            or not isinstance(settings.get("noKernelTun", True), bool)
-        ):
-            raise ValueError()
-        profiles.append(
-            {
-                "protocol": "wireguard",
-                "tag": item["tag"],
-                "targetStrategy": STRATEGIES[item["tag"]],
-                "settings": {
-                    **{
-                        key: settings[key]
-                        for key in ("secretKey", "address", "reserved", "mtu", "noKernelTun")
-                        if key in settings
-                    },
-                    "peers": [{"publicKey": peer["publicKey"], "endpoint": peer["endpoint"]}],
-                },
-            }
-        )
-    return profiles
+    if not (report.device_id or "").strip() or {item.tag for item in report.outbounds} != STRATEGIES.keys():
+        raise ValueError("WARP 账户或出站不完整")
+    return [
+        {**item.model_dump(exclude_unset=True), "targetStrategy": STRATEGIES[item.tag]} for item in report.outbounds
+    ]
 
 
-async def accept(state: WarpState, cid, data):
+async def accept(state: WarpState, cid, data, oid=None):
     try:
         out = validated_profiles(data)
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except ValueError:
         raise Conflict("Agent 返回的账户资料无效，请刷新状态") from None
     status = data["status"]
     async with state.db.session(write=True, lock_key=("resources", f"client:{cid}")) as session:
@@ -249,6 +187,22 @@ async def accept(state: WarpState, cid, data):
             a.current_profile_id = p.id
         else:
             a.current_profile_id = None
+        if oid:
+            op = await session.get(WarpOperation, oid)
+            if op and op.client_id == cid and op.status in ("failed", "unknown"):
+                matched = matches_operation(op.action, data)
+                op.status = "success" if matched else "failed"
+                op.result = (
+                    {"account_status": status, "draft": "not_requested"}
+                    if matched
+                    else {"error": "当前账户状态未确认该操作，可重新操作"}
+                )
+                op.payload = {}
+
+
+def matches_operation(action, result):
+    expected = "unregistered" if action == "unregister" else "registered"
+    return result["status"] == expected and (action != "license" or result.get("license_active") is True)
 
 
 async def run(state: WarpState, payload):
@@ -284,10 +238,7 @@ async def run(state: WarpState, payload):
                 logger.warning("WARP 操作收到失败回执：操作={}，客户端={}", oid, cid)
                 raise ValueError("WARP request rejected")
             await accept(state, cid, result)
-            expected = "unregistered" if data["action"] == "unregister" else "registered"
-            if result.get("status") != expected or (
-                data["action"] == "license" and result.get("license_active") is not True
-            ):
+            if not matches_operation(data["action"], result):
                 confirmed_failed = True
                 logger.warning(
                     "WARP 操作状态未确认：操作={}，客户端={}，动作={}，状态={}",
@@ -338,37 +289,13 @@ async def reconcile(state: WarpState, cid, oid=None):
                 op = await session.get(WarpOperation, oid)
                 if not op or op.client_id != cid:
                     raise NotFound("WARP 操作不存在")
-        # Agent receipts return current account state, not a historical snapshot.
         result = await _xray_service.send_managed(
             state.xray,
             cid,
-            {"kind": "warp", "payload": {"id": oid or new_id(), "action": "receipt" if oid else "status"}},
+            {"kind": "warp", "payload": {"id": oid or new_id(), "action": "status"}},
             timeout=30,
         )
-        account_status = result.get("status") if isinstance(result, dict) else None
-        if account_status in ("registered", "unregistered"):
-            await accept(state, cid, result)
-        elif account_status not in ("failed", "unknown"):
-            raise Conflict("Agent 未返回有效账户状态，请稍后刷新")
-        async with state.db.session(write=True, lock_key=f"client:{cid}") as session:
-            for op in await session.scalars(
-                select(WarpOperation).where(
-                    WarpOperation.client_id == cid,
-                    WarpOperation.id == oid,
-                    WarpOperation.status.in_(("failed", "unknown")),
-                )
-            ):
-                expected = "unregistered" if op.action == "unregister" else "registered"
-                matched = account_status == expected and (
-                    op.action != "license" or result.get("license_active") is True
-                )
-                op.status = "success" if matched else "failed"
-                op.result = (
-                    {"account_status": account_status, "draft": "not_requested"}
-                    if matched
-                    else {"error": "当前账户状态未确认该操作，可重新操作"}
-                )
-                op.payload = {}
+        await accept(state, cid, result, oid)
     return await get_state(state, cid)
 
 
@@ -418,13 +345,10 @@ async def recover(state: WarpState):
 
 
 async def protect_client_removal(db: AsyncSession, cid):
-    account = await db.scalar(select(WarpAccount).where(WarpAccount.client_id == cid))
-    if account and account.status == "registered":
-        raise Conflict("请先注销客户端 WARP 账户")
     if await db.scalar(
         select(WarpOperation.id).where(WarpOperation.client_id == cid, WarpOperation.status.in_(["pending", "running"]))
     ):
-        raise Conflict("请先核对 WARP 操作")
+        raise Conflict("客户端 WARP 操作尚未完成")
 
 
 async def delete_client(db: AsyncSession, cid):

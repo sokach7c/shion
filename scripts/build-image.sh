@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the controller image into the local Docker engine (never pushes; publishing runs only in
-# the Release workflow).
+# the Docker workflow).
 #
 #   scripts/build-image.sh [VERSION] [--tag NAME] [--platform linux/amd64|linux/arm64]
 #

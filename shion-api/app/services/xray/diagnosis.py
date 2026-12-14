@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 
 from app.core.diagnostics import safe_detail
-from app.services.xray.policies import LEDGER_ERRORS, LEDGER_RECOVERY_HINT, TERMINAL_SYNC_ERRORS
+from app.services.xray.policies import TERMINAL_SYNC_ERRORS
 
 
 def diagnose(*, online, maintenance, runtime, publication, failures, required, geodata_ready, overdue):
@@ -34,15 +34,13 @@ def diagnose(*, online, maintenance, runtime, publication, failures, required, g
         status = "排队等待中" if maintenance["status"] == "pending" else "执行中"
         detail = f"【{maintenance['label']}】{status}，已耗时 {duration}"
         if failure:
-            reason = LEDGER_ERRORS.get(failure["code"]) or failure.get("detail") or "同步未确认"
+            reason = failure.get("detail") or "同步未确认"
             detail += f"；{reason} [{failure['code']}]"
         diagnosis = result(
             "maintenance",
             "客户端维护任务占用中",
             detail,
-            LEDGER_RECOVERY_HINT
-            if failure and failure["code"] in LEDGER_ERRORS
-            else "查看任务详情；可取消排队任务或纯状态核对等待，远端变更不可直接取消。",
+            "查看任务详情；可取消排队任务或纯状态核对等待，远端变更不可直接取消。",
             "open_tasks",
             failure["code"] if failure else "maintenance_busy",
         )
@@ -50,17 +48,6 @@ def diagnose(*, online, maintenance, runtime, publication, failures, required, g
     runtime = runtime or (publication.report.get("runtime", publication.report) if publication else {})
     code, stage = runtime.get("error_code", ""), runtime.get("error_stage", "")
     detail = runtime.get("error_detail") or runtime.get("error", "")
-    ledger_code = failure["code"] if failure and failure["code"] in LEDGER_ERRORS else code
-    if ledger_code in LEDGER_ERRORS:
-        return result(
-            "authorization",
-            "旧账本代次已退役" if ledger_code == "ledger_generation_retired" else "账本代次已变更",
-            LEDGER_ERRORS[ledger_code],
-            LEDGER_RECOVERY_HINT,
-            "none",
-            ledger_code,
-            failure["stage"] if failure else stage or "authorization",
-        )
     if code.startswith(("geoip_", "geosite_", "geodata_")) or required and not geodata_ready:
         files = (runtime.get("geodata") or {}).get("files", {})
         labels = {

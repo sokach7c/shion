@@ -39,7 +39,7 @@ async def check_certificate_task(session: AsyncSession, payload):
     cid = payload.get("certificate_id")
     if await session.get(Certificate, cid) is None:
         raise Conflict("证书不存在")
-    await idle(session, cid, deploying="execution_ids" in payload)
+    await idle(session, cid)
 
 
 async def attach_deploy(session: AsyncSession, row):
@@ -95,14 +95,7 @@ async def settle_deploy(session: AsyncSession, row, status, explicit):
     await skip_unsent(session, row.id)
     if not explicit:
         row.error_message = "操作未完整完成，请查看分阶段记录；未知结果请核对回执，不会自动重放"
-    return bool(
-        await session.scalar(
-            select(CertificateExecution.id).where(
-                CertificateExecution.id.in_(row.payload.get("execution_ids", [])),
-                CertificateExecution.status == "unknown",
-            )
-        )
-    )
+    return False
 
 
 async def queue(state: CertificateState, kind, cid, payload, actor=None, log=None):
@@ -236,7 +229,7 @@ async def run_deploy(state: CertificateState, payload):
                 )
             if e.status != "pending":
                 raise Conflict("部署已发送或已确认，请核对回执，不会重放")
-            e.status = "unknown"
+            e.status = "running"
             cid = e.client_id
             try:
                 snapshot = e.snapshot
@@ -262,12 +255,12 @@ async def run_deploy(state: CertificateState, payload):
                 eid,
                 safe_status,
             )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            await apply_result(state, eid, {"status": "failed", "error_code": "deployment_unconfirmed"})
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             logger.opt(exception=True).warning("证书部署回执未确认：执行={}，异常={}", eid, type(exc).__name__)
-            await apply_result(state, eid, {"status": "unknown", "error_code": "deployment_unconfirmed"})
-            failures.append(f"{eid}=unknown")
+            failures.append(f"{eid}=deployment_unconfirmed")
     if failures:
         preview = "，".join(failures[:5])
         if len(failures) > 5:
@@ -288,7 +281,10 @@ async def apply_result(state: CertificateState, eid, result):
             or (e.status == "success" and result.get("status") != "success")
         ):
             return
-        for key in ("status", "file_status", "reload_status", "command_status"):
+        status = result.get("status")
+        confirmed = status in ("success", "failed", "partial", "timeout")
+        e.status = status if confirmed else "failed"
+        for key in ("file_status", "reload_status", "command_status"):
             if result.get(key) in allowed:
                 setattr(e, key, result[key])
         e.error_code = (
@@ -312,6 +308,8 @@ async def apply_result(state: CertificateState, eid, result):
             else None
         )
 
+        if not confirmed and not e.error_code:
+            e.error_code = "deployment_unconfirmed"
         if e.error_code == "receipt_expired":
             e.status = "failed"
             e.command_status = "unknown"
@@ -329,6 +327,8 @@ async def reconcile(state: CertificateState, cid, eid):
         v = await session.get(CertificateVersion, e.version_id) if e else None
         if not v or v.certificate_id != cid:
             raise NotFound("部署记录不存在")
+        if e.status in ACTIVE:
+            raise Conflict("部署正在执行，请稍后核对")
         if e.error_code == "receipt_expired":
             raise Conflict("回执已淘汰，不能再次核对或重放命令", code="receipt_expired")
         client_id = e.client_id

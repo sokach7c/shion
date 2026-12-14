@@ -42,9 +42,7 @@ class IngestTests(MonitoringCase):
             for index in range(257)
         ]
         self.assertEqual((await self.report(points))["result"], "rejected")
-        self.sequence = 0
         self.assertEqual((await self.report([self.point(labels={"random": "value"})]))["result"], "rejected")
-        self.sequence = 0
         self.assertEqual((await self.report(points[:1]))["result"], "accepted")
 
     async def test_report_loads_only_the_series_and_rollups_in_this_batch(self):
@@ -68,26 +66,18 @@ class IngestTests(MonitoringCase):
         self.assertTrue(loaded_rollups)
         self.assertEqual(set(loaded_rollups), {loaded_series[0][0]})
 
-    async def test_sequence_digest_replay_out_of_order_and_atomic_rollback(self):
+    async def test_replay_and_nonconsecutive_reports_merge_by_sample_time(self):
         point = self.point()
-        first = await self.report([point])
-        self.assertEqual(first["result"], "accepted")
-        again = await self.dispatch(
-            "report", report_epoch=self.epoch, sequence="1", config_revision=self.revision, points=[point]
-        )
-        self.assertEqual(again["result"], "duplicate")
-        changed = await self.dispatch(
-            "report",
-            report_epoch=self.epoch,
-            sequence="1",
-            config_revision=self.revision,
-            points=[self.point(value="60")],
-        )
-        self.assertEqual(changed["result"], "rejected")
-        skipped = await self.dispatch(
-            "report", report_epoch=self.epoch, sequence="3", config_revision=self.revision, points=[]
-        )
-        self.assertEqual(skipped["result"], "rejected")
+        self.assertEqual((await self.report([point]))["result"], "accepted")
+        for sequence in ("9", "9", "2"):
+            result = await self.report([self.point(value="60")], sequence=sequence)
+            self.assertEqual(result["result"], "accepted")
+        with self.assertRaises(Invalid):
+            await self.report([], sequence="-1")
+        async with self.db.session() as session:
+            series = (await session.scalars(select(MetricSeries))).one()
+            self.assertEqual(series.latest_value, 50)
+        self.epoch = str(uuid4())
         # An unknown inbound rejects the whole batch, including the otherwise valid point.
         failed = await self.report(
             [
@@ -99,44 +89,46 @@ class IngestTests(MonitoringCase):
         async with self.db.session() as session:
             self.assertEqual(await session.scalar(select(func.sum(MetricRollup.count))), 1)
             ingest = (await session.scalars(select(MetricIngestState).where(MetricIngestState.client_id == "1"))).one()
-            self.assertEqual(ingest.last_sequence, 1)
-        accepted = await self.dispatch(
-            "report",
-            report_epoch=self.epoch,
-            sequence="2",
-            config_revision=self.revision,
-            points=[self.point(value="60", seconds=3)],
-        )
-        self.assertEqual(accepted["result"], "accepted")
+            self.assertNotEqual(ingest.report_epoch, self.epoch)
+            self.assertEqual((await session.scalars(select(MetricSeries))).one().status, "ok")
+        self.assertEqual((await self.report([self.point(value="60", seconds=3)]))["result"], "accepted")
 
-    async def test_epoch_compare_swap_config_conflict_and_backpressure(self):
-        conflict = await self.dispatch("epoch", report_epoch=str(uuid4()), expected_epoch=None)
-        self.assertEqual(conflict["result"], "epoch_conflict")
-        duplicate = await self.dispatch("epoch", report_epoch=self.epoch, expected_epoch=None)
-        self.assertEqual(duplicate["result"], "registered")
-        self.assertEqual(
-            (await self.dispatch("applied", config_revision="1", status="applied"))["result"], "config_stale"
-        )
+    async def test_epoch_change_is_atomic_with_first_valid_report_and_config_confirmation(self):
+        await self.report([self.counter()])
+        previous = self.epoch
+        self.epoch = str(uuid4())
         self.metrics.closing = True
         self.assertEqual((await self.report([]))["result"], "backpressure")
         self.metrics.closing = False
-        stale = await self.dispatch("report", report_epoch=self.epoch, sequence="1", config_revision="1", points=[])
+        stale = await self.dispatch("report", report_epoch=self.epoch, config_revision="1", points=[])
         self.assertEqual(stale["result"], "config_stale")
-        changed = str(uuid4())
-        await self.dispatch("epoch", report_epoch=changed, expected_epoch=self.epoch)
-        self.assertEqual((await self.report([]))["result"], "epoch_conflict")
+        async with self.db.session() as session:
+            ingest = await session.get(MetricIngestState, "1")
+            assert ingest
+            self.assertEqual(ingest.report_epoch, previous)
+            series = await session.scalar(select(MetricSeries).where(MetricSeries.metric_name == "network.rx.total"))
+            assert series
+            self.assertEqual((series.status, series.counter_epoch), ("ok", "boot"))
+        self.assertEqual((await self.report([]))["result"], "accepted")
+        async with self.db.session() as session:
+            ingest = await session.get(MetricIngestState, "1")
+            assert ingest
+            self.assertEqual(ingest.report_epoch, self.epoch)
+            for series in await session.scalars(select(MetricSeries)):
+                self.assertEqual((series.status, series.counter_epoch), ("pending", None))
+        config = await metric_service.config(self.metrics, "1")
+        self.assertEqual(config["applied_revision"], self.revision)
+        self.assertEqual(config["group_status"]["apply"], "applied")
+        self.assertTrue(config["committed_at"])
 
     async def test_concurrent_duplicates_commit_only_once(self):
         payload = {
             "report_epoch": self.epoch,
-            "sequence": "1",
             "config_revision": self.revision,
             "points": [self.point()],
         }
         results = await asyncio.gather(*(self.dispatch("report", **payload) for _ in range(5)))
-        self.assertEqual(
-            sorted(r["result"] for r in results), ["accepted", "duplicate", "duplicate", "duplicate", "duplicate"]
-        )
+        self.assertEqual([r["result"] for r in results], ["accepted"] * 5)
         async with self.db.session() as session:
             self.assertEqual(await session.scalar(select(func.sum(MetricRollup.count))), 1)
 
@@ -168,9 +160,7 @@ class IngestTests(MonitoringCase):
             ).one()
             self.assertIsNone(delta.latest_value)
         # Epoch changes also break the baseline even if the Agent reuses a counter epoch.
-        new_epoch = str(uuid4())
-        await self.dispatch("epoch", report_epoch=new_epoch, expected_epoch=self.epoch)
-        self.epoch, self.sequence = new_epoch, 0
+        self.epoch = str(uuid4())
         await self.report([self.counter(value="500", seconds=12, epoch="reboot")])
         async with self.db.session() as session:
             row = (
@@ -224,7 +214,7 @@ class IngestTests(MonitoringCase):
                 0,
             )
 
-    async def test_disabled_sampling_and_invalid_shapes_never_advance_cursor(self):
+    async def test_disabled_sampling_and_invalid_shapes_never_confirm_config(self):
         previous = await settings.sampling(self.db)
         previous["groups"]["system"] = False
         await settings.update_sampling(self.metrics, MonitoringSettings.model_validate(previous))
@@ -232,7 +222,8 @@ class IngestTests(MonitoringCase):
         self.assertEqual((await self.report([self.point()]))["result"], "rejected")
         async with self.db.session() as session:
             row = (await session.scalars(select(MetricIngestState).where(MetricIngestState.client_id == "1"))).one()
-            self.assertIsNone(row.last_sequence)
+            self.assertIsNone(row.report_epoch)
+            self.assertIsNone(row.committed_at)
         for point in (
             self.point(value="NaN"),
             self.point(value="101"),
@@ -241,9 +232,7 @@ class IngestTests(MonitoringCase):
             self.point(tags={"unknown": "tag"}),
         ):
             with self.subTest(point=point), self.assertRaises(Invalid):
-                await self.dispatch(
-                    "report", report_epoch=self.epoch, sequence="1", config_revision=self.revision, points=[point]
-                )
+                await self.dispatch("report", report_epoch=self.epoch, config_revision=self.revision, points=[point])
 
     async def test_cleanup_preserves_coarse_history_and_removes_disabled_retention(self):
         await self.report([self.point(), self.counter()])
@@ -275,7 +264,7 @@ class IngestTests(MonitoringCase):
             )
             self.assertGreater(await session.scalar(select(func.count()).select_from(MetricRollup)) or 0, 0)
 
-    async def test_commit_failure_rolls_back_samples_jobs_and_sequence(self):
+    async def test_commit_failure_rolls_back_samples_jobs_and_epoch(self):
         from app.services.observability import store
 
         original = store.add_sample
@@ -291,8 +280,8 @@ class IngestTests(MonitoringCase):
             for model in (MetricSeries, MetricRollup, MetricRollupJob):
                 self.assertEqual(await session.scalar(select(func.count()).select_from(model)), 0)
             row = (await session.scalars(select(MetricIngestState).where(MetricIngestState.client_id == "1"))).one()
-            self.assertIsNone(row.last_sequence)
-        self.sequence = 0
+            self.assertIsNone(row.report_epoch)
+            self.assertIsNone(row.committed_at)
         self.assertEqual((await self.report([self.point()]))["result"], "accepted")
 
     async def test_shutdown_drains_actual_inflight_commit_and_refuses_new_reports(self):
@@ -443,7 +432,6 @@ class ProjectionTests(MonitoringCase):
         self.assertEqual(len(cfg["targets"]), 3)
         self.assertEqual(cfg["targets"][0]["host"], "bj-ct-v4.ip.zstaticcdn.com")
         self.revision = cfg["config_revision"]
-        await self.dispatch("applied", config_revision=self.revision, status="applied")
         tags = {"province": "bj", "operator": "ct", "engine": "tcp_connect", "target_revision": saved["revision"]}
         await self.report(
             [
@@ -461,7 +449,6 @@ class ProjectionTests(MonitoringCase):
             self.point("probe.received", "5", tags=tags, seconds=2),
         ]
         self.assertEqual((await self.report(mismatch))["result"], "rejected")
-        self.sequence -= 1
         tags["target_revision"] = "1"
         self.assertEqual(
             (await self.report([self.point("probe.rtt", "8", seconds=3, tags=tags)]))["result"], "rejected"
@@ -615,6 +602,94 @@ class ProjectionTests(MonitoringCase):
                 chosen = choose_step(hours * 3_600_000)
                 self.assertEqual(chosen, expected_step)
                 self.assertEqual(storage_resolution(chosen), expected_storage)
+
+    async def test_client_history_adapts_resolution_to_sampling_interval(self):
+        # Default probe_interval_seconds=180 (>60) promotes 1h probe history to 5m buckets,
+        # while default system_interval_seconds=10 stays at 1m buckets.
+        probe_1h = await queries.client_history(self.db, "1", "1h", "probe")
+        system_1h = await queries.client_history(self.db, "1", "1h", "system")
+        all_1h = await queries.client_history(self.db, "1", "1h", "all")
+        MetricHistory.model_validate(probe_1h)
+        MetricHistory.model_validate(system_1h)
+        MetricHistory.model_validate(all_1h)
+        self.assertEqual(probe_1h["resolution_ms"], 300000)
+        self.assertEqual(system_1h["resolution_ms"], 60000)
+        self.assertEqual(all_1h["resolution_ms"], 60000)
+
+        # Shortening probe_interval_seconds<=60 restores 1m probe buckets;
+        # raising system_interval_seconds>60 promotes 1h system/all buckets to 5m.
+        current = await settings.sampling(self.db)
+        await settings.update_sampling(
+            self.metrics,
+            MonitoringSettings.model_validate(
+                {**current, "probe_interval_seconds": 30, "system_interval_seconds": 120}
+            ),
+        )
+        self.assertEqual((await queries.client_history(self.db, "1", "1h", "probe"))["resolution_ms"], 60000)
+        self.assertEqual((await queries.client_history(self.db, "1", "1h", "system"))["resolution_ms"], 300000)
+        self.assertEqual((await queries.client_history(self.db, "1", "1h", "all"))["resolution_ms"], 300000)
+
+        # Tiny custom window (<5m) must not promote step beyond its span.
+        tiny_custom = await queries.client_history(
+            self.db,
+            "1",
+            "1h",
+            "system",
+            start=self.at - timedelta(minutes=3),
+            end=self.at,
+        )
+        MetricHistory.model_validate(tiny_custom)
+        self.assertEqual(tiny_custom["resolution_ms"], 60000)
+
+    async def test_shortening_probe_interval_avoids_false_gap_without_hiding_real_outage(self):
+        saved = await settings.update_probes(self.metrics, ProbeSettings(province="bj"))
+        cfg = await self.dispatch("sync")
+        self.revision = cfg["config_revision"]
+        tags = {"province": "bj", "operator": "ct", "engine": "tcp_connect", "target_revision": saved["revision"]}
+
+        # Report initial probe sample under the default 180s interval.
+        first = await self.report([self.point("probe.rtt", "25", seconds=-200, tags=tags)])
+        self.assertEqual(first["result"], "accepted")
+
+        # Shorten probe_interval_seconds from 180s -> 30s (without restarting agent / epoch).
+        current = await settings.sampling(self.db)
+        await settings.update_sampling(
+            self.metrics, MonitoringSettings.model_validate({**current, "probe_interval_seconds": 30})
+        )
+        cfg = await self.dispatch("sync")
+        self.revision = cfg["config_revision"]
+
+        # Next sample arrives 180s after the previous one (exceeds 30*3=90s, but within grace).
+        after_reconfig = await self.report([self.point("probe.rtt", "28", seconds=-20, tags=tags)])
+        self.assertEqual(after_reconfig["result"], "accepted")
+        async with self.db.session() as session:
+            gap_sum = await session.scalar(
+                select(func.sum(MetricRollup.gap_count))
+                .join(MetricSeries, MetricSeries.id == MetricRollup.series_id)
+                .where(MetricSeries.metric_name == "probe.rtt", MetricRollup.resolution_ms == 60000)
+            )
+            self.assertEqual(gap_sum, 0)
+
+        # A real >15m outage still records a gap even after another interval shortening.
+        async with self.db.session(write=True) as session:
+            series = (await session.scalars(select(MetricSeries).where(MetricSeries.metric_name == "probe.rtt"))).one()
+            series.sampled_at = (self.at - timedelta(seconds=1000)).isoformat()
+        current = await settings.sampling(self.db)
+        await settings.update_sampling(
+            self.metrics, MonitoringSettings.model_validate({**current, "probe_interval_seconds": 15})
+        )
+        cfg = await self.dispatch("sync")
+        self.revision = cfg["config_revision"]
+        after_outage = await self.report([self.point("probe.rtt", "30", seconds=0, tags=tags)])
+        self.assertEqual(after_outage["result"], "accepted")
+        async with self.db.session() as session:
+            gap_sum = await session.scalar(
+                select(func.sum(MetricRollup.gap_count))
+                .join(MetricSeries, MetricSeries.id == MetricRollup.series_id)
+                .where(MetricSeries.metric_name == "probe.rtt", MetricRollup.resolution_ms == 60000)
+            )
+            self.assertIsNotNone(gap_sum)
+            self.assertGreater(gap_sum or 0, 0)
 
 
 class MonitoringDefaultsTests(TestCase):

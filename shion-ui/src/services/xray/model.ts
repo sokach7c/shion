@@ -10,15 +10,18 @@ import {
 import type {
   FieldError,
   Flow,
+  ForwardNetwork,
   InboundProtocol,
   Network,
   OutboundProtocol,
+  PortForward,
   RoutingRule,
   Security,
   TlsSettings,
   Transport,
   XrayInbound,
   XrayOutbound,
+  XraySettings,
 } from '@/services/xray/types';
 
 /**
@@ -64,6 +67,12 @@ export const SNIFF_TARGETS = ['http', 'tls', 'quic', 'fakedns'] as const;
 
 export const RULE_NETWORKS = ['tcp', 'udp'] as const;
 export const RULE_PROTOCOLS = ['http', 'tls', 'quic', 'bittorrent'] as const;
+export const FORWARD_NETWORKS: readonly ForwardNetwork[] = ['tcp,udp', 'tcp', 'udp'];
+export const forwardNetworkLabels: Record<ForwardNetwork, string> = {
+  'tcp,udp': 'TCP + UDP',
+  tcp: '仅 TCP',
+  udp: '仅 UDP',
+};
 
 export const protocolLabels: Record<InboundProtocol | OutboundProtocol, string> = {
   wireguard: 'WARP / WireGuard',
@@ -319,7 +328,7 @@ export function createInbound(
       fingerprint: 'chrome',
       spiderX: '/',
     },
-    sniffing: { enabled: sniffing, destOverride: ['http', 'tls', 'quic'], routeOnly: false },
+    sniffing: { enabled: sniffing, destOverride: ['http', 'tls', 'quic'], routeOnly: true },
   };
   if (protocol === 'vless') {
     base.security = 'reality';
@@ -372,6 +381,21 @@ export function createRule(outboundTag: string): RoutingRule {
   };
 }
 
+export function createForward(): PortForward {
+  return {
+    id: newId('fwd'),
+    remark: '',
+    enable: true,
+    listen: '',
+    port: null,
+    network: 'tcp,udp',
+    targetType: 'inbound',
+    targetInbound: null,
+    targetAddress: '',
+    targetPort: null,
+  };
+}
+
 export function uniqueTag(base: string, tags: string[]) {
   if (!tags.includes(base)) return base;
   let index = 2;
@@ -397,7 +421,11 @@ export function validatePortExpression(value: string) {
   return null;
 }
 
-export function validateInbound(inbound: XrayInbound, others: XrayInbound[]): FieldError | null {
+export function validateInbound(
+  inbound: XrayInbound,
+  others: XrayInbound[],
+  forwards: PortForward[] = [],
+): FieldError | null {
   if (!inbound.tag.trim() || !tagPattern.test(inbound.tag))
     return { field: 'tag', message: '标签只能包含字母、数字、下划线、点、@ 和 -。' };
   if (others.some((item) => item.tag === inbound.tag))
@@ -405,7 +433,7 @@ export function validateInbound(inbound: XrayInbound, others: XrayInbound[]): Fi
   if (inbound.port === null || !Number.isInteger(inbound.port) || inbound.port < 1 || inbound.port > 65_535)
     return { field: 'port', message: '端口必须是 1–65535 的整数。' };
   if (inbound.enable) {
-    const conflict = listenerConflict(inbound, others);
+    const conflict = listenerConflict(inbound, [...others, ...forwards]);
     if (conflict) return { field: 'port', message: conflict };
   }
   const filterError = inbound.ipFilter && sourceIPError(0, inbound.ipFilter);
@@ -454,6 +482,8 @@ export function validateOutbound(outbound: XrayOutbound, others: XrayOutbound[])
     return { field: 'tag', message: `标签 ${outbound.tag} 已被其他出站使用。` };
   if (outbound.target) return null;
   if (outbound.tls.allowInsecure) return { field: 'security', message: '当前内核不支持跳过证书校验。' };
+  if (outbound.protocol === 'vless' && outbound.flow && outbound.mux.enabled)
+    return { field: 'mux', message: 'VLESS Vision 与 Mux 不能同时启用。' };
   if (outbound.mux.enabled && !['vless', 'vmess'].includes(outbound.protocol))
     return { field: 'mux', message: '仅 VLESS/VMess 支持 Mux。' };
   if (outbound.protocol === 'wireguard')
@@ -502,6 +532,83 @@ export function hasRuleCondition(rule: RoutingRule) {
   ].some((values) => values.some((value) => value.trim()));
 }
 
+function validIpv4(value: string) {
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value)) return false;
+  return value.split('.').every((part) => {
+    const num = Number(part);
+    return num >= 0 && num <= 255 && String(num) === part;
+  });
+}
+
+function validBareIpv6(value: string) {
+  if (!value.includes(':') || value.includes('%') || value.includes('[') || value.includes(']') || /\s/.test(value))
+    return false;
+  try {
+    const parsed = new URL(`http://[${value}]/`);
+    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
+  } catch {
+    return false;
+  }
+}
+
+function validListenAddress(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'localhost') return true;
+  return validIpv4(trimmed) || validBareIpv6(trimmed);
+}
+
+const domainLabelPattern = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+
+function validForwardHost(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 253) return false;
+  if (validIpv4(trimmed) || validBareIpv6(trimmed)) return true;
+  if (/^[0-9.]+$/.test(trimmed)) return false;
+  const bare = trimmed.endsWith('.') ? trimmed.slice(0, -1) : trimmed;
+  if (!bare) return false;
+  return bare.split('.').every((label) => domainLabelPattern.test(label));
+}
+
+export function validateForward(
+  forward: PortForward,
+  others: PortForward[],
+  inbounds: XrayInbound[],
+  currentClientId: string,
+): FieldError | null {
+  if (!validListenAddress(forward.listen)) {
+    return { field: 'listen', message: '监听地址须留空、为 localhost 或有效 IP 地址。' };
+  }
+  if (forward.port === null || !Number.isInteger(forward.port) || forward.port < 1 || forward.port > 65_535) {
+    return { field: 'port', message: '监听端口必须是 1–65535 的整数。' };
+  }
+  if (forward.enable) {
+    const conflict = listenerConflict(forward, [...inbounds, ...others]);
+    if (conflict) return { field: 'port', message: conflict };
+  }
+  if (forward.targetType === 'inbound') {
+    const target = forward.targetInbound;
+    if (target?.kind !== 'inbound' || !target.clientId || !target.resourceId) {
+      return { field: 'targetInbound', message: '请选择目标客户端的入站。' };
+    }
+    if (target.clientId === currentClientId) {
+      return { field: 'targetInbound', message: '端口转发不能指向当前客户端自身。' };
+    }
+  } else {
+    if (!validForwardHost(forward.targetAddress)) {
+      return { field: 'targetAddress', message: '请填写纯 IP 或域名，不含协议、端口、路径或方括号。' };
+    }
+    if (
+      forward.targetPort === null ||
+      !Number.isInteger(forward.targetPort) ||
+      forward.targetPort < 1 ||
+      forward.targetPort > 65_535
+    ) {
+      return { field: 'targetPort', message: '目标端口必须是 1–65535 的整数。' };
+    }
+  }
+  return null;
+}
+
 export function validateRule(rule: RoutingRule, outboundTags: string[]): FieldError | null {
   if (!rule.outboundTarget && (!rule.outboundTag || !outboundTags.includes(rule.outboundTag)))
     return { field: 'outboundTag', message: '请选择有效的出站。' };
@@ -522,4 +629,27 @@ export function jsonError(text: string, type: 'array' | 'object') {
   } catch {
     return 'JSON 格式无效。';
   }
+}
+
+export type SettingsSectionKey = 'general' | 'connection' | 'logs' | 'dns' | 'observatory' | 'advanced';
+
+/** 校验高级设置中的数值、JSON 与探测参数，供设置页实时提示及发布前拦截共用。 */
+export function validateXraySettings(settings: XraySettings): { section: SettingsSectionKey; message: string } | null {
+  if (settings.connIdle === null || !Number.isInteger(settings.connIdle) || settings.connIdle < 0)
+    return { section: 'connection', message: '空闲时限必须是非负整数。' };
+  if (settings.bufferSize === null || !Number.isInteger(settings.bufferSize) || settings.bufferSize < 0)
+    return { section: 'connection', message: '缓冲区必须是非负整数。' };
+  const servers = jsonError(settings.dnsServers, 'array');
+  if (servers) return { section: 'dns', message: `DNS 服务器：${servers}` };
+  const hosts = jsonError(settings.dnsHosts, 'object');
+  if (hosts) return { section: 'dns', message: `Hosts：${hosts}` };
+  if (settings.observatory.enabled) {
+    if (!/^\d+(?:\.\d+)?(?:ms|s|m|h)$/.test(settings.observatory.probeInterval.trim()))
+      return { section: 'observatory', message: '探测间隔格式如 30s、1m。' };
+    if (!/^https?:\/\//.test(settings.observatory.probeUrl))
+      return { section: 'observatory', message: '探测 URL 必须是 HTTP(S) 地址。' };
+  }
+  const advanced = jsonError(settings.advancedJson, 'object');
+  if (advanced) return { section: 'advanced', message: `高级 JSON：${advanced}` };
+  return null;
 }

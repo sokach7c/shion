@@ -3,6 +3,7 @@ import {
   assignUserPlanApi,
   deletePlanApi,
   listPlansApi,
+  listRelayForwardsApi,
   type PlanData,
   renewUserPlanApi,
   resetUserPlanUsageApi,
@@ -21,6 +22,16 @@ export const plansQuery = queryOptions({
   queryKey: queryKeys.plans.all,
   queryFn: ({ signal }) => listPlansApi(signal),
 });
+
+export const relayForwardsQuery = queryOptions({
+  queryKey: queryKeys.plans.relayForwards,
+  queryFn: ({ signal }) => listRelayForwardsApi(signal),
+  staleTime: 10_000,
+});
+
+export function useRelayForwards(enabled = true) {
+  return useQuery({ ...relayForwardsQuery, enabled });
+}
 
 /** 套餐、用户、关联与授权状态。页面入口传 `poll` 轮询，子组件只订阅缓存。 */
 export function usePlans(poll?: number) {

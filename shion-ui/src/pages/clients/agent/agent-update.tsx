@@ -12,6 +12,7 @@ import {
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router';
 import { type AgentUpgradeInfo, getClientUpgradeInfoApi, startClientUpgradeApi } from '@/apis/clients';
 import { checkAgentReleasesApi, getAgentReleaseStatusApi } from '@/apis/system-settings';
@@ -37,22 +38,34 @@ export function agentUpgradeConfirmed(data: AgentUpgradeInfo | undefined) {
   );
 }
 
-export function useAgentUpgrade(id: string) {
+export function useAgentUpgrade(id: string, enabled = true) {
   const cache = useQueryClient();
   const query = useQuery({
     queryKey: queryKeys.clients.agentUpgrade(id),
     queryFn: ({ signal }) => getClientUpgradeInfoApi(id, signal),
-    refetchInterval: 5000,
+    enabled,
+    refetchInterval: (q) =>
+      q.state.data?.operation && ['pending', 'running'].includes(q.state.data.operation.status) ? 3000 : false,
+    refetchIntervalInBackground: false,
   });
   const mutation = useMutation({
     mutationFn: (version: string) => startClientUpgradeApi(id, version),
     onSuccess: () => {
       toast.success('升级任务已提交，等待目标版本确认');
+      void cache.invalidateQueries({ queryKey: queryKeys.clients.agentUpgrade(id) });
       void cache.invalidateQueries({ queryKey: queryKeys.clients.all });
     },
   });
   const data = query.data;
   const busy = Boolean(data?.operation && ['pending', 'running'].includes(data.operation.status));
+  const opStatus = data?.operation?.status;
+  const prevBusyRef = useRef(false);
+  useEffect(() => {
+    if (prevBusyRef.current && !busy && opStatus) {
+      void cache.invalidateQueries({ queryKey: queryKeys.clients.all });
+    }
+    prevBusyRef.current = busy;
+  }, [busy, opStatus, cache]);
   const confirmation = data?.operation?.result?.version_confirmation;
   const confirmed = agentUpgradeConfirmed(data);
   const failed = Boolean(data?.operation && ['failed', 'interrupted'].includes(data.operation.status) && !confirmed);
@@ -204,7 +217,7 @@ export function AgentUpdateBody({ state }: { state: ReturnType<typeof useAgentUp
           />
         )}
         {!busy && !data.latest && (
-          <ButtonLink variant="outline" size="xs" to="/system/settings">
+          <ButtonLink variant="outline" size="xs" to="/system/settings#storage">
             配置发布源
           </ButtonLink>
         )}
@@ -264,7 +277,8 @@ export function useAgentReleases() {
   return useQuery({
     queryKey: queryKeys.agentReleases,
     queryFn: ({ signal }) => getAgentReleaseStatusApi(signal),
-    refetchInterval: (q) => (q.state.data?.checking ? 2000 : 30000),
+    refetchInterval: (q) => (q.state.data?.checking ? 2000 : false),
+    refetchIntervalInBackground: false,
   });
 }
 
@@ -368,7 +382,9 @@ export function AgentReleaseTag({ upgradableCount = 0 }: { upgradableCount?: num
           <HugeiconsIcon icon={RefreshCw} aria-hidden="true" className={cn(busy && 'animate-spin')} />
           {busy ? '正在获取最新版本…' : '立即获取最新版本'}
         </MenuItem>
-        <MenuItem onClick={() => navigate('/system/settings')}>
+        <MenuItem
+          onClick={() => navigate(unconfigured ? '/system/settings#storage' : '/system/settings#agent-updates')}
+        >
           <HugeiconsIcon icon={Settings2} aria-hidden="true" />
           {unconfigured ? '前往配置 S3 发布源' : '版本检查设置'}
         </MenuItem>

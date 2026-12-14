@@ -17,7 +17,6 @@ import {
   saveMetricStorageSettingsApi,
 } from '@/apis/monitoring';
 import { Pill } from '@/components/display/pill';
-import { ConfirmPopover } from '@/components/feedback/confirm-popover';
 import { EmptyState } from '@/components/feedback/notice';
 import { ChipToggle } from '@/components/form/controls';
 import { Button } from '@/components/ui/button';
@@ -212,7 +211,7 @@ function StorageForm({ initial, metrics }: { initial: MetricStorageSettings; met
       {...section}
       onSubmit={(event) => {
         event.preventDefault();
-        if (!shortening) void save();
+        void save();
       }}
       footer={
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 bg-inset/60 px-5 py-3 shadow-[inset_0_1px_0_var(--line-subtle)]">
@@ -233,27 +232,12 @@ function StorageForm({ initial, metrics }: { initial: MetricStorageSettings; met
             <Button type="button" variant="ghost" disabled={!dirty || busy} onClick={() => setDraft(initial)}>
               还原
             </Button>
-            {shortening ? (
-              <ConfirmPopover
-                title="缩短历史保留期限？"
-                description="超出新期限的历史将被清理，无法恢复。"
-                confirmText="保存并清理"
-                variant="destructive"
-                onConfirm={save}
-                trigger={
-                  <Button type="button" variant="primary" disabled={busy || invalid || !dirty}>
-                    {busy ? '保存中…' : '保存'}
-                  </Button>
-                }
-              />
-            ) : (
-              <Button type="submit" variant="primary" disabled={busy || invalid || !dirty} aria-busy={busy}>
-                {busy ? '保存中…' : '保存'}
-                <Kbd variant="on-accent" className="ml-0.5 max-sm:hidden">
-                  ⌘↵
-                </Kbd>
-              </Button>
-            )}
+            <Button type="submit" variant="primary" disabled={busy || invalid || !dirty} aria-busy={busy}>
+              {busy ? '保存中…' : '保存'}
+              <Kbd variant="on-accent" className="ml-0.5 max-sm:hidden">
+                ⌘↵
+              </Kbd>
+            </Button>
           </div>
         </div>
       }

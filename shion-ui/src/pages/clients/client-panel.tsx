@@ -36,7 +36,7 @@ import {
   usageRatio,
   usageTint,
 } from '@/services/clients/display';
-import { type Client, connectionModeLabels } from '@/services/clients/model';
+import type { Client } from '@/services/clients/model';
 import { formatBitRate, formatDate, formatGiB } from '@/utils/format';
 
 /** 抽屉顶部统计卡：标签、主值（可带单位）与一行说明。 */
@@ -356,10 +356,6 @@ export function ClientPanel({
         <DetailFields className="px-0 pb-0 max-sm:px-0">
           <DetailField label="接入状态">
             <span className={server.enabled ? undefined : 'text-rose'}>{server.enabled ? '已启用' : '已停用'}</span>
-          </DetailField>
-          <DetailField label="连接模式">{connectionModeLabels[server.connectionMode]}</DetailField>
-          <DetailField label="管理地址">
-            <span className="truncate font-mono text-12">{server.agentAddress || '使用主动连接'}</span>
           </DetailField>
           <DetailField label="探针版本">
             <span className="flex min-w-0 items-center justify-end gap-1.5">

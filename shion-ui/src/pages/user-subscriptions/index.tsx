@@ -60,12 +60,11 @@ export default function UserSubscriptionsPage() {
   const {
     query,
     data: { plans, users, userPlans },
-  } = usePlans(5000);
+  } = usePlans();
   const cache = useQueryClient();
   const direct = useQuery({
     queryKey: queryKeys.userSubscriptions.all,
     queryFn: ({ signal }) => listDirectBindingsApi(signal),
-    refetchInterval: 5000,
   });
   const managed = useManagedNodes(30_000);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -239,7 +238,6 @@ export default function UserSubscriptionsPage() {
           searchLabel="搜索用户订阅"
           searchPlaceholder="搜索用户、UUID、套餐或入站…"
         >
-          {/* 5 秒轮询在后台进行，只有手动刷新时才转动图标，避免工具栏周期性闪烁。 */}
           <IconButton
             label="刷新用户订阅"
             title="刷新"
@@ -271,21 +269,33 @@ export default function UserSubscriptionsPage() {
               )}
             </span>
             <span className="ml-auto flex flex-wrap items-center gap-1.5">
-              {(Object.keys(bulkLabels) as BulkOperation[]).map((operation) => (
-                <ConfirmPopover
-                  key={operation}
-                  title={bulkLabels[operation].title}
-                  description="仅处理所选用户的套餐，直绑入站与已用量保留。"
-                  confirmText={bulkLabels[operation].confirm}
-                  variant={operation === 'remove' ? 'destructive' : 'default'}
-                  onConfirm={() => bulk(operation)}
-                  trigger={
-                    <Button size="xs" variant="outline" disabled={pending || selectedWithPlan === 0}>
-                      {bulkLabels[operation].button}
-                    </Button>
-                  }
-                />
-              ))}
+              {(Object.keys(bulkLabels) as BulkOperation[]).map((operation) =>
+                operation === 'remove' ? (
+                  <ConfirmPopover
+                    key={operation}
+                    title={bulkLabels[operation].title}
+                    description="仅处理所选用户的套餐，直绑入站与已用量保留。"
+                    confirmText={bulkLabels[operation].confirm}
+                    variant="destructive"
+                    onConfirm={() => bulk(operation)}
+                    trigger={
+                      <Button size="xs" variant="outline" disabled={pending || selectedWithPlan === 0}>
+                        {bulkLabels[operation].button}
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <Button
+                    key={operation}
+                    size="xs"
+                    variant="outline"
+                    disabled={pending || selectedWithPlan === 0}
+                    onClick={() => void bulk(operation)}
+                  >
+                    {bulkLabels[operation].button}
+                  </Button>
+                ),
+              )}
               <Button size="xs" variant="ghost" onClick={selection.clear}>
                 取消选择
               </Button>

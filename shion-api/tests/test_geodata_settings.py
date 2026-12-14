@@ -5,15 +5,11 @@ import hashlib
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from pydantic import ValidationError
-from sqlalchemy.orm import Session
-from support import DomainCase, MemoryCase, required_row
+from support import DomainCase, MemoryCase
 
-from app.models import (
-    Client,
-)
 from app.schemas.persistent_settings import (
     AgentReleaseSetting,
     FakeSiteRepoSetting,
@@ -31,9 +27,7 @@ from app.services.xray import service as xray
 
 class GeoTests(MemoryCase):
     async def test_geodata_rpc_is_locked_but_polling_sleep_is_unlocked(self):
-        with Session(self.engine) as session:
-            required_row(session, Client, "1").agent_address = "http://agent"
-            session.commit()
+        self.transport.peers["1"] = Mock()
         operation = clients.operation_lock(self.clients, "1")
         sleeps = 0
 

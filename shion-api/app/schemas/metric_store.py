@@ -71,7 +71,7 @@ class MetricReport(StrictModel):
     version: Literal[5]
     request_id: str = Field(min_length=1, max_length=128)
     report_epoch: UUID
-    sequence: ID
+    sequence: ID | None = None
     config_revision: ID
     points: list[MetricPoint] = Field(max_length=16384)
     group_status: dict[Literal["system", "network", "probe", "xray", "user_inbound"], MetricGroupStatus] = Field(
@@ -123,14 +123,4 @@ class ProbeSync(ProbeEnvelope):
     capabilities: list[str] = Field(default_factory=list, max_length=32)
 
 
-class ProbeEpoch(ProbeEnvelope):
-    report_epoch: UUID
-    expected_epoch: UUID | None = None
-
-
-class ProbeApplied(ProbeEnvelope):
-    config_revision: ID
-    status: Literal["applied", "error", "unsupported"]
-
-
-PROBE_SCHEMAS = {"sync": ProbeSync, "epoch": ProbeEpoch, "applied": ProbeApplied, "report": MetricReport}
+PROBE_SCHEMAS = {"sync": ProbeSync, "report": MetricReport}

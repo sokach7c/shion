@@ -115,7 +115,7 @@ function stats(rows: ChartRow[], key: string) {
   const values = rows.map((row) => valueAt(row, key)).filter((value): value is number => value !== null);
   if (!values.length) return null;
   const total = values.reduce((sum, value) => sum + value, 0);
-  return { total, avg: total / values.length, peak: Math.max(...values), last: valueAt(rows.at(-1), key) };
+  return { total, avg: total / values.length, peak: Math.max(...values), last: values.at(-1) ?? null };
 }
 
 type ChartState = { loading?: boolean; error?: string | null; onRetry?: () => void };
@@ -137,6 +137,8 @@ export function ChartPanel({
   empty,
   footnote,
   height = 220,
+  pointRadius = 0,
+  connectGap = 0,
   className,
   toolbar,
   aside,
@@ -156,6 +158,8 @@ export function ChartPanel({
   empty: ReactNode;
   footnote?: ReactNode;
   height?: number;
+  pointRadius?: number;
+  connectGap?: number;
   className?: string;
   /** Side column next to the readouts and chart on wide screens (below them otherwise), e.g. a breakdown. */
   aside?: ReactNode;
@@ -168,9 +172,16 @@ export function ChartPanel({
   // 汇总只随数据变化；悬停只改变读数，不重新遍历全部样本。
   const { hasData, latest, perSeries, summary } = useMemo(() => {
     const perSeries = series.map((item) => stats(rows, item.key));
+    let latestObserved: ChartRow | undefined;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      if (series.some((item) => valueAt(rows[i], item.key) !== null)) {
+        latestObserved = rows[i];
+        break;
+      }
+    }
     return {
       hasData: perSeries.some((s) => s !== null),
-      latest: rows.at(-1),
+      latest: latestObserved ?? rows.at(-1),
       perSeries,
       summary: series
         .map((item, index) => {
@@ -214,6 +225,8 @@ export function ChartPanel({
           series={series}
           format={format}
           height={height}
+          pointRadius={pointRadius}
+          connectGap={connectGap}
           cursor={cursor}
           onCursor={setCursor}
           summary={summary}

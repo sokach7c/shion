@@ -65,8 +65,6 @@ ACTIONS = {
     ("PATCH", "/clients/{client_id}"): "clients.patch",
     ("DELETE", "/clients/{client_id}"): "clients.delete",
     ("POST", "/clients/{client_id}/token/rotate"): "clients.token.rotate",
-    ("POST", "/clients/{client_id}/machine/unbind"): "clients.machine.unbind",
-    ("DELETE", "/clients/{client_id}/token-conflict"): "clients.token_conflict.clear",
     ("POST", "/clients/{client_id}/tools/{tool_id}/run"): "clients.tools.run",
     ("POST", "/clients/{client_id}/tools/executions/{execution_id}/cancel"): "clients.tools.cancel",
     ("POST", "/clients/{client_id}/refresh"): "clients.refresh.post",

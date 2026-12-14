@@ -42,7 +42,6 @@ LABEL org.opencontainers.image.title="Shion" \
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    SHION_CONFIG=/app/shion-api/config.yml \
     SHION_REQUIRE_UI=1 \
     TZ=Asia/Shanghai
 # PostgreSQL 18 client tools (pg_dump / pg_restore) back the online backup and restore features.
@@ -64,8 +63,7 @@ COPY shion-api/alembic.ini shion-api/run.py /app/shion-api/
 COPY --from=ui-build /build/shion-ui/dist/ /app/shion-ui/dist/
 COPY deploy/healthcheck.py /opt/shion/healthcheck.py
 COPY --chmod=755 deploy/entrypoint.sh /opt/shion/entrypoint.sh
-# Runs as root: setup.sh writes the bind-mounted config.yml as 0600 owned by the host user,
-# which a fixed non-root UID could not read without changing ownership on the host.
+# Runs as root so host-created 0700 data/logs mounts remain writable without UID remapping.
 WORKDIR /app/shion-api
 EXPOSE 29880
 STOPSIGNAL SIGTERM

@@ -1,19 +1,19 @@
-import { CloudUploadIcon as CloudUpload, RefreshCwIcon as RefreshCw } from '@hugeicons/core-free-icons';
+import {
+  CloudUploadIcon as CloudUpload,
+  RefreshCwIcon as RefreshCw,
+  RotateCcwIcon as RotateCcw,
+} from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useRef, useState } from 'react';
 import { LoadingText } from '@/components/feedback/loading';
 import { Button } from '@/components/ui/button';
-import { Dialog } from '@/components/ui/dialog';
 import { toast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
-import { PublishPreview } from '@/pages/clients/detail/xray/config/config-preview';
-import { DraftChanges } from '@/pages/clients/detail/xray/config/draft-changes';
 import { PublishDiagnosisCard } from '@/pages/clients/detail/xray/publish-diagnosis';
 import { formatAgo } from '@/services/clients/display';
 import type { Client as Server } from '@/services/clients/model';
 import { useXrayQuery, useXrayStatus } from '@/services/xray/queries';
-import { renderedFor, useXrayDraft, useXrayStore, useXraySync } from '@/services/xray/store';
-import type { XraySettings } from '@/services/xray/types';
+import { renderedFor, useXrayDraft, useXrayStore } from '@/services/xray/store';
 import { copyText } from '@/utils/clipboard';
 
 /** Xray 分区共用：同步状态与页内工具栏。 */
@@ -26,20 +26,7 @@ export const syncTone = {
 } as const;
 
 export function useSync(server: Server) {
-  const [review, setReview] = useState(false);
   const launching = useRef(false);
-  const resolveReview = useRef<((accepted: boolean) => void) | null>(null);
-  useEffect(
-    () => () => {
-      resolveReview.current?.(false);
-    },
-    [],
-  );
-  const finishReview = (accepted: boolean) => {
-    resolveReview.current?.(accepted);
-    resolveReview.current = null;
-    setReview(false);
-  };
   const status = useXrayStatus(server);
   const syncNow = useXrayStore((store) => store.syncNow);
   const { sync, pending } = status;
@@ -71,19 +58,12 @@ export function useSync(server: Server) {
   const detail =
     sync.error ||
     (sync.confirmationOverdue
-      ? '未在预期时间内确认，可刷新状态或人工重新发布；超时不代表远端已停止执行。'
+      ? '未在预期时间内确认，可刷新状态或重新发布。'
       : `编辑 #${sync.desired} · 目标 #${sync.published} · 运行 ${sync.applied ? `#${sync.applied}` : '待确认'}`);
   const run = () => {
     if (launching.current) return;
     launching.current = true;
-    void syncNow(
-      server.id,
-      () =>
-        new Promise<boolean>((resolve) => {
-          resolveReview.current = resolve;
-          setReview(true);
-        }),
-    ).finally(() => {
+    void syncNow(server.id, () => Promise.resolve(true)).finally(() => {
       launching.current = false;
     });
   };
@@ -91,30 +71,7 @@ export function useSync(server: Server) {
   const actionLabel = submitting ? '提交中…' : failed || sync.retryable ? '重试发布' : unresolved ? '待确认' : '发布';
   return {
     ...status,
-    reviewDialog: (
-      <Dialog
-        open={review}
-        onClose={() => finishReview(false)}
-        width={960}
-        title="复核并发布"
-        description="保存当前配置并发布，实际结果以客户端回执为准。"
-        bodyClassName="flex flex-col gap-5 pb-5 [&>*]:shrink-0"
-        footer={
-          <>
-            <p className="min-w-0 flex-1 truncate text-12 text-fg-3">发布后由 Agent 校验并应用，结果见同步状态。</p>
-            <Button variant="outline" onClick={() => finishReview(false)}>
-              取消
-            </Button>
-            <Button variant="primary" onClick={() => finishReview(true)}>
-              确认发布
-            </Button>
-          </>
-        }
-      >
-        <DraftChanges id={server.id} />
-        <PublishPreview id={server.id} />
-      </Dialog>
-    ),
+    reviewDialog: null as ReactNode,
     title,
     detail,
     ago,
@@ -192,40 +149,63 @@ export function SyncStatus({ server, compact }: { server: Server; compact?: bool
  * 沿用同一发布确认流程；其余时间禁用，悬停说明当前同步状态。
  */
 export function PublishButton({ server }: { server: Server }) {
-  const [showDraft, setShowDraft] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
   const draft = useXrayDraft(server.id);
   const query = useXrayQuery(server.id);
   const sync = useSync(server);
-  const enabled = Boolean(query.data) && sync.canPublish && !sync.disabled;
+  const enabled = Boolean(query.data) && sync.canPublish && !sync.disabled && !draft?.conflict;
   const title = !query.data
     ? '正在读取配置状态'
-    : sync.sync.operationBusy
-      ? 'Agent 正在执行其他操作，请等待结束'
-      : sync.canPublish
-        ? `${sync.title} · ${sync.detail}`
-        : `没有待发布的变更 · ${sync.title}`;
+    : draft?.conflict
+      ? '服务端配置已变化，请先点击重置还原为当前配置'
+      : sync.sync.operationBusy
+        ? 'Agent 正在执行其他操作，请等待结束'
+        : sync.canPublish
+          ? `${sync.title} · ${sync.detail}`
+          : `没有待发布的变更 · ${sync.title}`;
+  async function resetDraft() {
+    if (discarding || sync.submitting) return;
+    setDiscarding(true);
+    try {
+      await useXrayStore.getState().discard(server.id);
+      toast.success('已清除本地草稿，还原为当前配置');
+    } finally {
+      setDiscarding(false);
+    }
+  }
   return (
-    <div className="flex items-center gap-2.5">
+    <div className="flex items-center gap-2">
       {sync.reviewDialog}
-      {draft && (
-        <Button size="sm" variant="ghost" onClick={() => setShowDraft(true)}>
-          {draft.conflict ? '处理配置冲突' : '查看本地修改'}
-        </Button>
-      )}
-      <Dialog open={showDraft} onClose={() => setShowDraft(false)} title="本地修改" bodyClassName="pb-4">
-        <DraftChanges id={server.id} />
-      </Dialog>
       <span className="flex items-center gap-1.5 text-12 text-fg-3 max-md:hidden" aria-live="polite">
         <span
           aria-hidden
           className={cn(
             'size-1.5 shrink-0 rounded-full',
-            syncTone[sync.state],
-            sync.state === 'syncing' && 'animate-pulse motion-reduce:animate-none',
+            draft?.conflict ? 'bg-amber' : syncTone[sync.state],
+            !draft?.conflict && sync.state === 'syncing' && 'animate-pulse motion-reduce:animate-none',
           )}
         />
-        {sync.pending > 0 ? '有修改待发布' : sync.state === 'synced' ? '已同步' : sync.title}
+        {draft?.conflict
+          ? '服务端配置已变化'
+          : sync.pending > 0
+            ? '有草稿待发布'
+            : sync.state === 'synced'
+              ? '已同步'
+              : sync.title}
       </span>
+      {draft && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={discarding || sync.submitting}
+          title="清除本地草稿，还原为当前配置"
+          onClick={() => void resetDraft()}
+          className="gap-1.5"
+        >
+          <HugeiconsIcon aria-hidden="true" icon={RotateCcw} className="size-3.5" />
+          重置
+        </Button>
+      )}
       <Button
         variant={enabled ? 'primary' : 'outline'}
         size="sm"
@@ -287,29 +267,4 @@ export function copySavedEntry(id: string, section: 'inbounds' | 'outbounds', ta
     return;
   }
   void copyText(JSON.stringify(entry, null, 2), '已保存配置');
-}
-
-type Edit = { draft: XraySettings; baseline: XraySettings; base: number };
-const pending = (edit: Edit | null): edit is Edit =>
-  !!edit && JSON.stringify(edit.draft) !== JSON.stringify(edit.baseline);
-
-/**
- * 表单草稿：未修改时直接跟随最新 `settings` 与编辑修订；开始修改时捕获基线，
- * 保存或撤销后回到跟随状态。
- */
-export function useSettingsDraft(serverId: string, settings: XraySettings) {
-  const desired = useXraySync(serverId).desired;
-  const [edit, setEdit] = useState<Edit | null>(null);
-  const active = pending(edit) ? edit : null;
-  return {
-    draft: active?.draft ?? settings,
-    baseline: active?.baseline ?? settings,
-    base: active?.base ?? desired,
-    update: (change: (current: XraySettings) => XraySettings) =>
-      setEdit((current) => {
-        const from = pending(current) ? current : { draft: settings, baseline: settings, base: desired };
-        return { ...from, draft: change(from.draft) };
-      }),
-    clear: () => setEdit(null),
-  };
 }

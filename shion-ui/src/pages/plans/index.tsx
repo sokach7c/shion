@@ -27,11 +27,19 @@ export default function PlansPage() {
   const {
     query: plansQuery,
     data: { plans, userPlans, authorizations },
-  } = usePlans(5000);
+  } = usePlans();
   const managed = useManagedNodes(30_000);
+  const warnings = new Map<string, string>();
   const options = managed.options.map((option) => {
     const authorization = authorizations[option.serverId];
     const fresh = !!authorization?.reported_at && Date.now() - Date.parse(authorization.reported_at) <= 30000;
+    if (fresh && authorization) {
+      const issues = [
+        authorization.client_traffic_sample_error && '网卡采样失败，流量统计可能不完整',
+        authorization.source_geoip_pending && '正在等待 GeoIP 数据或分类',
+      ].filter(Boolean);
+      if (issues.length) warnings.set(option.serverId, `${option.serverName}：${issues.join('，')}`);
+    }
     const acknowledged =
       fresh && authorization?.applied_revision === authorization?.revision && authorization?.keys?.includes(option.key);
     return {
@@ -121,6 +129,11 @@ export default function PlansPage() {
           </Button>
         )}
       >
+        {Array.from(warnings, ([id, message]) => (
+          <Notice key={id} tone="warn">
+            {message}
+          </Notice>
+        ))}
         {(plansQuery.isPending || managed.loading) && <LoadingText>正在加载套餐…</LoadingText>}
         {(plansQuery.error || managed.error) && (
           <Notice

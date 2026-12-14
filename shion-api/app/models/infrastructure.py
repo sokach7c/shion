@@ -2,7 +2,7 @@ from sqlalchemy import Boolean, CheckConstraint, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base, EntityMixin, SnowflakeID
-from .enums import LogStatus, NotificationChannel, NotificationLevel, TaskSource, TaskStatus, check_in
+from .enums import DeliveryStatus, LogStatus, NotificationChannel, NotificationLevel, TaskSource, TaskStatus, check_in
 from .storage_types import EncryptedJSON, PlainJSON, UTCText
 
 
@@ -92,7 +92,7 @@ class Notification(EntityMixin, Base):
         CheckConstraint(check_in("level", NotificationLevel), name="ck_notifications_level"),
         Index("ix_notifications_channel_created_at", "channel", "created_at"),
         Index("ix_notifications_event_key", "event_key"),
-        Index("ix_notifications_task_id", "task_id"),
+        CheckConstraint(check_in("delivery_status", DeliveryStatus), name="ck_notifications_delivery_status"),
         {"comment": "通知"},
     )
     event_key: Mapped[str] = mapped_column(String(128), comment="事件标识")
@@ -103,6 +103,7 @@ class Notification(EntityMixin, Base):
     body: Mapped[str] = mapped_column(Text, comment="内容")
     resource: Mapped[str | None] = mapped_column(String(32), comment="对象类型")
     target_id: Mapped[str | None] = mapped_column(SnowflakeID(), comment="对象标识")
-    task_id: Mapped[str | None] = mapped_column(SnowflakeID(), comment="投递任务")
+    delivery_status: Mapped[str] = mapped_column(String(16), default="pending", comment="投递状态")
+    delivery_error: Mapped[str | None] = mapped_column(Text, comment="投递失败说明")
     sent_at: Mapped[str | None] = mapped_column(UTCText(), comment="发送时间")
     suppressed_reason: Mapped[str | None] = mapped_column(Text, comment="跳过投递的原因码")

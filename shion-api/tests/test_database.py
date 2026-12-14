@@ -1,6 +1,7 @@
 """Real temporary SQLite databases; PostgreSQL configuration/locking without a server."""
 
 import asyncio
+import json
 import os
 import sqlite3
 import stat
@@ -14,7 +15,6 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
-import yaml
 from alembic import command
 from psycopg.errors import InvalidPassword, LockNotAvailable
 from pydantic import ValidationError
@@ -29,18 +29,20 @@ from app.core.database import Database, advisory_key
 from app.core.database_errors import SchemaMismatchError, startup_error_reason
 from app.models import Client, ClientRuntime, Schedule, Setting, User
 from app.schemas.config import AppConfig, DatabaseConfig
-from app.services.fleet import transport
 from app.services.identity import auth as auth_service
 
 
 class ConfigurationTests(TestCase):
-    def load(self, database_config=None, env=None):
+    def load(self, dotenv_values=None, env=None):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
-            path = Path(directory) / "config.yml"
-            value = {"auth": {"secret_key": "database-test-secret-" * 4}, "server": {"data_dir": "state"}}
-            if database_config is not None:
-                value["database"] = database_config
-            path.write_text(yaml.safe_dump(value))
+            path = Path(directory) / ".env"
+            lines = [
+                f"SHION_SECRET_KEY={'database-test-secret-' * 4}",
+                "SHION_DATA_DIR=state",
+            ]
+            for key, value in (dotenv_values or {}).items():
+                lines.append(f"{key}={value}")
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             with patch.dict(os.environ, env or {}, clear=True), patch("app.core.config.configure_timezone"):
                 config = load_config(path)
             self.assertEqual(config.server.data_dir, str(path.parent / "state"))
@@ -58,17 +60,71 @@ class ConfigurationTests(TestCase):
             ({}, {"POSTGRES_PASSWORD": "private"}, "postgresql"),
             ({}, {"POSTGRES_UNRELATED_TOOL_OPTION": "1"}, "sqlite"),
             ({}, {"POSTGRES_HOST": "db", "POSTGRES_PORT": "5433"}, "postgresql"),
-            ({"type": "sqlite"}, {"POSTGRES_DB": "legacy"}, "sqlite"),
-            ({"type": "postgresql"}, {}, "postgresql"),
-            ({"type": "postgresql"}, {"SHION_DATABASE_TYPE": "sqlite", "POSTGRES_HOST": "db"}, "sqlite"),
-            ({"type": "sqlite"}, {"SHION_DATABASE_TYPE": "postgresql"}, "postgresql"),
+            ({"SHION_DATABASE_TYPE": "sqlite"}, {"POSTGRES_DB": "legacy"}, "sqlite"),
+            ({"SHION_DATABASE_TYPE": "postgresql"}, {}, "postgresql"),
+            ({"SHION_DATABASE_TYPE": "postgresql"}, {"SHION_DATABASE_TYPE": "sqlite", "POSTGRES_HOST": "db"}, "sqlite"),
+            ({"SHION_DATABASE_TYPE": "sqlite"}, {"SHION_DATABASE_TYPE": "postgresql"}, "postgresql"),
+            ({"POSTGRES_PASSWORD": ""}, {}, "sqlite"),
         )
-        for config, env, expected in cases:
-            with self.subTest(config=config, env_keys=list(env)):
-                self.assertEqual(self.load(config, env).type, expected)
+        for dotenv_values, env, expected in cases:
+            with self.subTest(dotenv_values=dotenv_values, env_keys=list(env)):
+                self.assertEqual(self.load(dotenv_values, env).type, expected)
         config = self.load(env={"POSTGRES_HOST": "db", "POSTGRES_PORT": "5433", "POSTGRES_SSLMODE": "require"})
         self.assertEqual((config.host, config.port, config.sslmode), ("db", 5433, "require"))
         self.assertEqual(self.load(env={"SHION_SQLITE_PATH": "nested/custom.db"}).path, "nested/custom.db")
+
+    def test_dotenv_parsing_pure_env_and_trusted_proxies(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / ".env"
+            path.write_text(
+                "\n".join(
+                    [
+                        "COMPOSE_FILE=compose.yaml",
+                        "SHION_PORT=18080",
+                        f"SHION_SECRET_KEY={'env-test-secret-' * 4}",
+                        "SHION_SERVER_LISTEN=0.0.0.0",
+                        "SHION_SERVER_PORT=29880",
+                        "SHION_ROUTE_PREFIX=custom_panel_01",
+                        "SHION_TRUSTED_PROXIES=127.0.0.1, 10.0.0.0/8",
+                        "SHION_LOG_ACCESS_LOG=false",
+                        "SHION_LOG_FILE=",
+                        "SHION_WORKER_ID=7",
+                        "POSTGRES_PORT=",
+                        "POSTGRES_SSLMODE=",
+                        "POSTGRES_SSLROOTCERT=",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True), patch("app.core.config.configure_timezone"):
+                loaded = load_config(path)
+            self.assertEqual(loaded.server.listen, "0.0.0.0")
+            self.assertEqual(loaded.server.port, 29880)
+            self.assertEqual(loaded.server.route_prefix, "custom_panel_01")
+            self.assertEqual(loaded.server.trusted_proxies, ["127.0.0.1/32", "10.0.0.0/8"])
+            self.assertFalse(loaded.logging.access_log)
+            self.assertEqual(loaded.logging.file, str(path.parent / "logs/shion.log"))
+            self.assertEqual(loaded.ids.worker_id, 7)
+            self.assertEqual(loaded.database.type, "sqlite")
+            self.assertIsNone(loaded.database.sslrootcert)
+
+        # Pure environment variables mode (no .env file on disk).
+        with TemporaryDirectory() as empty_dir:
+            pure_env = {
+                "SHION_SECRET_KEY": "pure-env-secret-" * 4,
+                "SHION_TRUSTED_PROXIES": '["192.168.1.0/24"]',
+                "SHION_DATA_DIR": "runtime-data",
+            }
+            with (
+                patch.dict(os.environ, pure_env, clear=True),
+                patch("app.core.config.default_env_file", return_value=None),
+                patch("app.core.config.configure_timezone"),
+                patch("pathlib.Path.cwd", return_value=Path(empty_dir)),
+            ):
+                loaded = load_config()
+            self.assertEqual(loaded.server.trusted_proxies, ["192.168.1.0/24"])
+            self.assertEqual(loaded.server.data_dir, str((Path(empty_dir) / "runtime-data").resolve()))
 
     def test_rejects_invalid_paths_and_validates_pg_required_fields(self):
         for path in ("", "  ", "db\nfile", "db\0file", "db\x7ffile"):
@@ -81,6 +137,243 @@ class ConfigurationTests(TestCase):
 
 
 class SQLiteMigrationTests(SQLiteCase):
+    async def test_relay_forward_migration_roundtrip(self):
+        def roundtrip(connection):
+            config = database.migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0001_initial_schema")
+            for table, owner, extra in (
+                ("plan_inbounds", "plan_id", ""),
+                ("user_inbounds", "user_id", ",enabled,starts_at,expires_at,is_reset,reset_day"),
+            ):
+                period = ",1,'2025','2026',0,1" if extra else ""
+                connection.exec_driver_sql(f"""INSERT INTO {table}
+                    (id,{owner},inbound_id,traffic_mode,traffic_limit_bytes,speed_limit_mbps,connection_limit,
+                    ip_limit,ip_filter,multiplier,traffic_direction,created_at,updated_at{extra})
+                    VALUES (1,2,3,'oneway',123,0,0,0,'{{}}',1,'total','created','updated'{period})""")
+            connection.commit()
+            for step in range(2):
+                if step:
+                    command.downgrade(config, "0006_simplify_notifications")
+                    for table in ("plan_inbounds", "user_inbounds"):
+                        self.assertNotIn("relay_forwards", {c["name"] for c in inspect(connection).get_columns(table)})
+                    connection.commit()
+                command.upgrade(config, "head")
+                database.verify_schema(connection)
+                for table in ("plan_inbounds", "user_inbounds"):
+                    self.assertEqual(
+                        connection.exec_driver_sql(f"SELECT traffic_limit_bytes,relay_forwards FROM {table}").one(),
+                        (123, "[]"),
+                    )
+                    column = next(c for c in inspect(connection).get_columns(table) if c["name"] == "relay_forwards")
+                    self.assertFalse(column["nullable"])
+                    self.assertEqual(column["default"], "'[]'")
+                connection.commit()
+
+        async with self.db.engine.connect() as connection:
+            await connection.run_sync(roundtrip)
+
+    async def test_notification_delivery_migration_roundtrip(self):
+        def roundtrip(connection):
+            config = database.migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0001_initial_schema")
+            connection.exec_driver_sql(
+                """INSERT INTO notifications
+                    (id,event_key,dedupe_key,channel,level,title,body,task_id,sent_at,suppressed_reason,created_at,updated_at)
+                    VALUES (?, 'event', ?, 'bark', 'warning', 'title', 'body', 42, ?, ?, 'created', 'updated')""",
+                [(1, "one", "sent", None), (2, "two", None, "channel_disabled"), (3, "three", None, None)],
+            )
+            connection.commit()
+            for step in range(2):
+                if step:
+                    command.downgrade(config, "0005_simplify_probe_ingest")
+                    schema = inspect(connection)
+                    columns = {c["name"] for c in schema.get_columns("notifications")}
+                    self.assertIn("task_id", columns)
+                    self.assertTrue(columns.isdisjoint({"delivery_status", "delivery_error"}))
+                    self.assertIn("ix_notifications_task_id", {i["name"] for i in schema.get_indexes("notifications")})
+                    self.assertNotIn(
+                        "ck_notifications_delivery_status",
+                        {c["name"] for c in schema.get_check_constraints("notifications")},
+                    )
+                    connection.commit()
+                command.upgrade(config, "head")
+                database.verify_schema(connection)
+                self.assertEqual(
+                    connection.exec_driver_sql(
+                        "SELECT id,delivery_status,delivery_error FROM notifications ORDER BY id"
+                    ).all(),
+                    [(1, "sent", None), (2, "suppressed", None), (3, "failed", None)],
+                )
+                schema = inspect(connection)
+                self.assertEqual(schema.get_pk_constraint("notifications")["constrained_columns"], ["id"])
+                self.assertEqual(schema.get_unique_constraints("notifications")[0]["column_names"], ["dedupe_key"])
+                self.assertEqual(
+                    {i["name"] for i in schema.get_indexes("notifications")},
+                    {"ix_notifications_channel_created_at", "ix_notifications_event_key"},
+                )
+                self.assertEqual(
+                    {c["name"] for c in schema.get_check_constraints("notifications")},
+                    {"ck_notifications_channel", "ck_notifications_level", "ck_notifications_delivery_status"},
+                )
+                connection.commit()
+
+        async with self.db.engine.connect() as connection:
+            await connection.run_sync(roundtrip)
+
+    async def test_probe_ingest_migration_preserves_config_and_status(self):
+        def roundtrip(connection):
+            config = database.migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0001_initial_schema")
+            connection.exec_driver_sql(
+                """INSERT INTO metric_ingest_states
+                (client_id,config_revision,applied_revision,report_epoch,last_sequence,payload_hash,
+                 committed_at,group_status,label_window,created_at,updated_at)
+                VALUES (1,42,41,'epoch',9,?,'now','{"apply":"applied"}','{"key":1}','start','now')""",
+                ("a" * 64,),
+            )
+            for step in range(2):
+                if step:
+                    command.downgrade(config, "0004_simplify_transport")
+                    self.assertEqual(
+                        connection.exec_driver_sql("SELECT last_sequence,payload_hash FROM metric_ingest_states").one(),
+                        (None, None),
+                    )
+                    self.assertIn(
+                        "ck_metric_ingest_sequence",
+                        {c["name"] for c in inspect(connection).get_check_constraints("metric_ingest_states")},
+                    )
+                command.upgrade(config, "head")
+                database.verify_schema(connection)
+                table = inspect(connection)
+                self.assertFalse(
+                    {"last_sequence", "payload_hash"} & {c["name"] for c in table.get_columns("metric_ingest_states")}
+                )
+                self.assertFalse(table.get_check_constraints("metric_ingest_states"))
+                self.assertEqual(
+                    connection.exec_driver_sql(
+                        "SELECT client_id,config_revision,applied_revision,report_epoch,committed_at,group_status,label_window FROM metric_ingest_states"
+                    ).one(),
+                    (1, 42, 41, "epoch", "now", '{"apply":"applied"}', '{"key":1}'),
+                )
+
+        async with self.db.engine.connect() as connection:
+            await connection.run_sync(roundtrip)
+
+    async def test_transport_migration_preserves_credentials_and_runtime(self):
+        def roundtrip(connection):
+            config = database.migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0001_initial_schema")
+            connection.exec_driver_sql(
+                """INSERT INTO clients
+                (id,name,is_favorite,color,group_name,notes,tags,provider,route_info,sort_order,price_amount,
+                 price_currency,billing_cycle,auto_renew,traffic_block_percent,traffic_reset_day,traffic_count_mode,
+                 enabled,maintenance,show_ipv6,token_hash,token_ciphertext,connection_mode,agent_address,created_at,updated_at)
+                VALUES (1,'Node',0,'sky','','','[]','','',1,0,'USD','month',0,90,1,'two_way',
+                        1,0,1,?,'ciphertext','pull','https://old.test','now','now')""",
+                ("a" * 64,),
+            )
+            connection.exec_driver_sql(
+                """INSERT INTO client_runtime
+                (id,hostname,bound_machine_id,authorization_receipt,created_at,updated_at)
+                VALUES (1,'test-host',?,'{}','now','now')""",
+                ("b" * 64,),
+            )
+            for step in range(2):
+                if step:
+                    command.downgrade(config, "0003_simplify_authorization")
+                    self.assertEqual(
+                        connection.exec_driver_sql(
+                            "SELECT connection_mode,agent_address,bound_machine_id FROM clients JOIN client_runtime USING(id)"
+                        ).one(),
+                        ("websocket", None, None),
+                    )
+                command.upgrade(config, "head")
+                database.verify_schema(connection)
+                schema = inspect(connection)
+                self.assertFalse(
+                    {"connection_mode", "agent_address"} & {c["name"] for c in schema.get_columns("clients")}
+                )
+                self.assertNotIn("bound_machine_id", {c["name"] for c in schema.get_columns("client_runtime")})
+                self.assertEqual(
+                    connection.exec_driver_sql(
+                        "SELECT name,token_hash,token_ciphertext,hostname FROM clients JOIN client_runtime USING(id)"
+                    ).one(),
+                    ("Node", "a" * 64, "ciphertext", "test-host"),
+                )
+
+        async with self.db.engine.connect() as connection:
+            await connection.run_sync(roundtrip)
+
+    async def test_runtime_receipt_roundtrip_preserves_authority_and_coordinates(self):
+        def migrate(connection):
+            config = database.migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0002_simplify_ledger")
+            connection.exec_driver_sql("""INSERT INTO client_runtime
+                (id,hostname,latitude,longitude,authorization_receipt,created_at,updated_at)
+                VALUES (1,'node',12.34,-56.78,'{}','now','now'),(2,'other',NULL,NULL,'{}','now','now')""")
+            connection.exec_driver_sql(
+                """INSERT INTO client_authorizations
+                (client_id,revision,digest,payload,report,created_at,updated_at)
+                VALUES (1,42,?,'encrypted','{"keys":["1:in"]}','now','now')""",
+                ("a" * 64,),
+            )
+            command.upgrade(config, "head")
+            database.verify_schema(connection)
+            command.downgrade(config, "0002_simplify_ledger")
+            rows = connection.exec_driver_sql("SELECT authorization_receipt FROM client_runtime ORDER BY id")
+            self.assertEqual(
+                [json.loads(row[0]) for row in rows],
+                [{"revision": "42", "digest": "a" * 64, "report": {"keys": ["1:in"]}}, {}],
+            )
+            command.upgrade(config, "head")
+            database.verify_schema(connection)
+            schema = inspect(connection)
+            self.assertNotIn("authorization_receipt", {c["name"] for c in schema.get_columns("client_runtime")})
+            self.assertEqual(len(schema.get_check_constraints("client_runtime")), 3)
+            self.assertEqual(
+                connection.exec_driver_sql(
+                    "SELECT hostname,latitude,longitude,payload FROM client_runtime JOIN client_authorizations ON id=client_id"
+                ).one(),
+                ("node", 12.34, -56.78, "encrypted"),
+            )
+
+        async with self.db.engine.connect() as connection:
+            await connection.run_sync(migrate)
+
+    async def test_ledger_migration_preserves_usage_and_finishes_pending_reset(self):
+        def migrate(connection):
+            config = database.migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0001_initial_schema")
+            connection.execute(
+                text("""INSERT INTO plan_usage
+                (id,user_id,inbound_id,reset_sequence,applied_reset_sequence,remainder,report_sequence,
+                 uplink,downlink,billed_bytes,state,connections,created_at,updated_at)
+                VALUES (1,1,1,7,7,500,11,3,4,7,'active',2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
+                       (2,1,2,9,7,500,11,3,4,7,'exhausted',2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')""")
+            )
+            command.upgrade(config, "head")
+            database.verify_schema(connection)
+            schema = inspect(connection)
+            self.assertNotIn("retired_ledgers", schema.get_table_names())
+            self.assertFalse(
+                {"remainder", "report_sequence", "applied_reset_sequence"}
+                & {c["name"] for c in schema.get_columns("plan_usage")}
+            )
+            self.assertIn("ix_plan_usage_inbound_id", {i["name"] for i in schema.get_indexes("plan_usage")})
+            rows = connection.execute(
+                text("SELECT reset_sequence,uplink,downlink,billed_bytes,connections,state FROM plan_usage ORDER BY id")
+            )
+            self.assertEqual(rows.all(), [(7, 3, 4, 7, 2, "active"), (9, 0, 0, 0, 0, "active")])
+
+        async with self.db.engine.connect() as connection:
+            await connection.run_sync(migrate)
+
     async def test_client_unique_index_survives_downgrade_and_upgrade(self):
         def roundtrip(connection):
             config = database.migration_config()
@@ -108,7 +401,7 @@ class SQLiteMigrationTests(SQLiteCase):
             self.assertEqual(set(tables), application_table_names() | {"alembic_version"})
             self.assertEqual(
                 await connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0001_initial_schema",
+                "0007_add_relay_forwards",
             )
         async with self.db.session() as session:
             self.assertEqual((await session.scalars(select(Setting))).one().value, {"count": 0})
@@ -206,7 +499,6 @@ class SQLiteMigrationTests(SQLiteCase):
                             runtime=ClientRuntime(
                                 latitude=12.345,
                                 longitude=-179.995,
-                                authorization_receipt={"generation": "secret-generation"},
                             ),
                         )
                     )
@@ -217,7 +509,6 @@ class SQLiteMigrationTests(SQLiteCase):
                 for row in rows:
                     self.assertEqual(row.token_ciphertext, "secret-token")
                     self.assertEqual((row.runtime.latitude, row.runtime.longitude), (12.35, -180.0))
-                    self.assertEqual(row.runtime.authorization_receipt, {"generation": "secret-generation"})
                 self.assertEqual(
                     (await session.scalars(select(Setting))).one().value, {"nested": {"secret": "secret-value"}}
                 )
@@ -225,11 +516,7 @@ class SQLiteMigrationTests(SQLiteCase):
                 self.assertTrue(raw.startswith("shion:v1:clients.token:"))
                 self.assertNotIn("secret-token", raw)
                 # Non-credential JSON is stored in the clear.
-                for statement in (
-                    "SELECT authorization_receipt FROM client_runtime LIMIT 1",
-                    "SELECT value FROM settings",
-                ):
-                    self.assertFalse((await session.scalar(text(statement))).startswith("shion:v1:"))
+                self.assertFalse((await session.scalar(text("SELECT value FROM settings"))).startswith("shion:v1:"))
 
 
 class SQLiteConcurrencyTests(SQLiteCase):
@@ -344,7 +631,7 @@ class ResourceStartupTests(SQLiteCase):
 
         with (
             patch.object(auth_service, "logger"),
-            patch.object(transport.httpx, "AsyncClient", side_effect=offline_client),
+            patch.object(httpx, "AsyncClient", side_effect=offline_client),
         ):
             for expected in (False, True):
                 state = lifecycle.build_resources(config, self.db)

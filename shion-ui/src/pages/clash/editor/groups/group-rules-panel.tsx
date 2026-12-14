@@ -32,31 +32,6 @@ import {
 import { moduleDisplayName } from '@/pages/clash/editor/state/sources';
 import { useEditorStore } from '@/pages/clash/editor/state/store';
 import { useClashMeta } from '@/pages/clash/editor/state/use-editor-actions';
-import { confirmDialog } from '@/stores/confirmation';
-
-/** 修改预设规则前提示一次，确认后记入配置 */
-export async function ensurePresetEditWarning() {
-  if (useEditorStore.getState().config.moduleRuleEditWarningAccepted) return true;
-  const ok = await confirmDialog({
-    title: '修改预设规则？',
-    description: (
-      <span className="block pt-2">
-        <span className="block rounded-card bg-amber/10 px-3 py-2 leading-6 text-amber/90 shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--data-amber)_20%,transparent)]">
-          <span className="font-medium text-amber">警告：</span>
-          预设规则集经过整理，删除或移动后可能导致部分服务分流异常。
-        </span>
-        <span className="mt-3 block leading-6 text-fg-3">之后可以在对应分组中恢复被移除或移动的规则集。</span>
-      </span>
-    ),
-    confirmText: '继续修改',
-    variant: 'warning',
-  });
-  if (ok)
-    useEditorStore
-      .getState()
-      .update(({ config }) => ({ config: { ...config, moduleRuleEditWarningAccepted: true } }), { history: false });
-  return ok;
-}
 
 export function useMoveTargets(): MoveTarget[] {
   const meta = useClashMeta().data;
@@ -159,17 +134,15 @@ export function GroupRulesPanel({ target, module }: { target: TargetRef; module?
                   title={`移动 ${rule.name} 规则集`}
                   targets={targets}
                   current={target}
-                  onMove={async (next) => {
+                  onMove={(next) => {
                     if (!preset) return moveRuleSet(rule.id, { kind: next.kind, id: next.id });
-                    if (!(await ensurePresetEditWarning())) return;
                     moveModuleRule(rule.sourceModuleId, rule.id, { kind: next.kind, id: next.id });
                   }}
                 />
                 <DeleteButton
                   label={`删除 ${rule.name} 规则集`}
-                  onClick={async () => {
+                  onClick={() => {
                     if (!preset) return removeRuleSet(rule.id);
-                    if (!(await ensurePresetEditWarning())) return;
                     disableModuleRule(rule.sourceModuleId, rule.id);
                   }}
                 />

@@ -25,6 +25,7 @@ from app.common.errors import Conflict, Invalid, NotFound, ServiceError
 from app.core.vault import derive_key
 from app.models import Client, ExternalInbound, XrayPublication
 from app.schemas.xray_dto import editor_dto
+from app.services.subscription.settings import client_host
 from app.services.xray import queries
 from app.services.xray.addresses import validate_vless_security
 from app.services.xray.config import (
@@ -46,6 +47,9 @@ def fingerprint(value):
 
 
 def requested(editor):
+    for item in editor.get("forwards", []):
+        if item.get("enable") and item.get("targetType") == "inbound" and item.get("targetInbound"):
+            yield "forward", item["targetInbound"]
     for item in editor.get("outbounds", []):
         if item["enabled"] and item.get("target"):
             yield "proxy", item["target"]
@@ -289,7 +293,8 @@ async def choices(state: ResourceState, cid, configurations):
     return await directory(state, cid, sources=sources)
 
 
-async def target(state: ResourceState, session: AsyncSession, cid, ref, proxy, source=None):
+async def target(state: ResourceState, session: AsyncSession, cid, ref, mode, source=None):
+    proxy = mode == "proxy"
     if ref["kind"] == "external":
         row = await session.get(ExternalInbound, ref["resourceId"])
         if not row:
@@ -304,24 +309,35 @@ async def target(state: ResourceState, session: AsyncSession, cid, ref, proxy, s
         return result
     if ref["clientId"] == cid and proxy:
         raise Invalid("请选择其他客户端的入站，避免本机路由循环")
+    if ref["clientId"] == cid and mode == "forward":
+        raise Invalid("端口转发不能指向当前客户端自身")
     if source is None:
         client = await session.get(Client, ref["clientId"])
         publication = await queries.latest(session, XrayPublication, ref["clientId"])
-        if not client or not client.enabled or not publication or publication.status != "applied":
+        if (
+            not client
+            or not client.enabled
+            or not publication
+            or ((proxy or mode == "forward") and publication.status != "applied")
+        ):
             raise Conflict("目标客户端停用或配置尚未确认生效")
         version = await queries.version(session, client.id, publication.version)
     else:
         client, version = source
     item = next((i for i in version.editor["inbounds"] if i["id"] == ref["resourceId"] and i["enable"]), None)
-    address = client.domain or client.runtime.ipv4 or (client.runtime.ipv6 if client.show_ipv6 else "")
+    address = client_host(client)
+    if mode == "forward" and not address:
+        raise Conflict("目标客户端缺少连接域名或可用 IP")
     if not item or not address and ref["clientId"] != cid:
         raise Invalid("目标入站不存在、停用或缺少可用地址")
     try:
-        loopback = ipaddress.ip_address(item["listen"]).is_loopback
+        loopback = ipaddress.ip_address(item.get("listen", "")).is_loopback
     except ValueError:
-        loopback = item["listen"].lower() == "localhost"
+        loopback = item.get("listen", "").lower() == "localhost"
     if loopback and ref["clientId"] != cid:
         raise Invalid("目标入站仅监听回环地址，不能跨客户端访问")
+    if mode == "forward":
+        return {"address": address, "port": item["port"], "label": f"{client.name}[{item['tag']}]"}
     if ref["clientId"] == cid:
         address = item["listen"] if item["listen"] not in {"", "::", "0.0.0.0"} else "127.0.0.1"
     networks = sorted(listening_networks(item))
@@ -357,7 +373,7 @@ async def resolve(state: ResourceState, session, cid, editor, sources=None):
                 session,
                 cid,
                 ref,
-                mode == "proxy",
+                mode,
                 source=sources.get(ref.get("clientId")),
             )
             if mode == "proxy":
@@ -406,7 +422,7 @@ async def directory(state: ResourceState, cid, sources=None):
                     continue
                 ref = {"kind": "inbound", "clientId": client.id, "resourceId": item["id"]}
                 try:
-                    endpoint = await target(state, s, cid, ref, False, source=(client, version))
+                    endpoint = await target(state, s, cid, ref, "directory", source=(client, version))
                 except ServiceError:
                     continue
                 if item["protocol"] in USER_PROTOCOLS:

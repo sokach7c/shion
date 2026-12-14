@@ -29,7 +29,6 @@ CLIENT_FIELDS = {
     "is_favorite": "是否收藏",
     "enabled": "是否启用",
     "maintenance": "是否维护",
-    "connection_mode": "接入方式",
     "show_ipv6": "是否展示 IPv6",
     "expires_at": "到期时间",
     "created_at": "创建时间",
@@ -69,12 +68,14 @@ INBOUND_FIELDS = {
     "flow": "VLESS 流控",
 }
 ENTRY_FIELDS = {"host": "实际订阅连接地址", "port": "实际订阅连接端口"}
+RELAY_FIELDS = ("id", "name", "domain", "provider", "country", "city")
 VARIABLES = {
     **{
         f"client.{key}": label for key, label in {**CLIENT_FIELDS, **RUNTIME_FIELDS, "tags": "标签（逗号分隔）"}.items()
     },
     **{f"inbound.{key}": label for key, label in INBOUND_FIELDS.items()},
     **{f"entry.{key}": label for key, label in ENTRY_FIELDS.items()},
+    **{f"relay.{key}": "中转" + (CLIENT_FIELDS | RUNTIME_FIELDS)[key] for key in RELAY_FIELDS},
     "protocol": "实际导出协议，例如 socks5、http、vless、hysteria2",
 }
 PATHS = {
@@ -162,7 +163,7 @@ def compile_template(source: str):
                 ):
                     raise Invalid("replace 需要两个不超过 64 字符的文本参数，查找文本不能为空")
             pending.extend((child, depth + 1) for child in node.iter_child_nodes())
-        return ENV.from_string(ast)
+        return ENV.from_string(ast), any(node.name == "relay" for node in ast.find_all(nodes.Name))
     except TemplateSyntaxError as exc:
         raise Invalid(f"节点名称模板第 {exc.lineno} 行语法错误") from None
     except (TemplateError, RecursionError):
@@ -172,7 +173,8 @@ def compile_template(source: str):
 def render_name(source: str, context: dict) -> str:
     try:
         parts, size = [], 0
-        for part in compile_template(source).generate(context):
+        template, uses_relay = compile_template(source)
+        for part in template.generate(context):
             size += len(part)
             if size > 1024:
                 raise Invalid("节点名称渲染结果过长")
@@ -180,6 +182,10 @@ def render_name(source: str, context: dict) -> str:
         result = "".join(parts).strip()
         if not result or len(result) > 200:
             raise Invalid("节点名称渲染结果须为 1–200 字符，请精简模板")
+        relay = context.get("relay")
+        if relay and relay["id"] and not uses_relay:
+            suffix = f"·{compact(relay['name'])}中转"
+            result = result[: 200 - len(suffix)] + suffix
         if any(ord(char) < 32 or ord(char) == 127 for char in result):
             raise Invalid("节点名称不能包含换行或控制字符，请使用 Jinja 空白控制语法")
         return result
@@ -197,9 +203,11 @@ def client_context(client):
     return {key: "" if value is None else value for key, value in result.items()}
 
 
-def context_for(client, inbound, host, protocol):
+def context_for(client, inbound, host, protocol, *, port=None, relay=None):
+    runtime = getattr(relay, "runtime", None)
     return {
         "client": client_context(client),
+        "relay": {key: getattr(runtime if key in RUNTIME_FIELDS else relay, key, "") or "" for key in RELAY_FIELDS},
         "inbound": {
             **{
                 key: inbound.get(key, "")
@@ -209,7 +217,7 @@ def context_for(client, inbound, host, protocol):
             "udp": bool(inbound.get("udp")),
             "transport": inbound.get("transport", {}).get("network", "tcp"),
         },
-        "entry": {"host": host, "port": inbound["port"]},
+        "entry": {"host": host, "port": inbound["port"] if port is None else port},
         "protocol": protocol,
     }
 

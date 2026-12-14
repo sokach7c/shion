@@ -49,23 +49,16 @@ export function SourceBindings({
     data.ip_limit === limit &&
     data.ip_filter?.mode === filter.mode &&
     JSON.stringify(data.ip_filter.entries) === JSON.stringify(filter.entries);
-  const needsAgentUpgrade = !data?.source_geoip && filter.entries.some((item) => item.startsWith('geoip:'));
-  const problem = data?.missing_geoip
-    ? `节点无法加载 ${data.missing_geoip}，请检查 GeoIP 数据文件和分类`
-    : needsAgentUpgrade
-      ? '需升级 Agent 以应用 GeoIP 名单'
-      : null;
+  const problem = data?.missing_geoip ? `节点无法加载 ${data.missing_geoip}，请检查 GeoIP 数据文件和分类` : null;
   const loading = query.isFetching && (query.isPending || query.isError);
   const ready = open && !loading && !query.isError && data;
   const status: { label: string; dot: string; text: string } | null = !ready
     ? null
     : data.missing_geoip
       ? { label: '规则异常', dot: 'bg-rose', text: 'text-rose' }
-      : needsAgentUpgrade
-        ? { label: '需升级', dot: 'bg-amber', text: 'text-amber' }
-        : applied
-          ? { label: '已生效', dot: 'bg-teal', text: 'text-fg-2' }
-          : { label: '等待应用', dot: 'bg-amber', text: 'text-amber' };
+      : applied
+        ? { label: '已生效', dot: 'bg-teal', text: 'text-fg-2' }
+        : { label: '等待应用', dot: 'bg-amber', text: 'text-amber' };
   const ratio = ready && limit > 0 ? Math.min(1, data.count / limit) : 0;
   const meterTint: Tint = ratio >= 1 ? 'rose' : ratio >= 0.8 ? 'amber' : 'teal';
 
@@ -181,7 +174,7 @@ export function SourceBindings({
                   )}
                 </div>
 
-                {problem && <Notice tone={data.missing_geoip ? 'error' : 'warn'}>{problem}</Notice>}
+                {problem && <Notice tone="error">{problem}</Notice>}
 
                 {data.items.length ? (
                   <ul

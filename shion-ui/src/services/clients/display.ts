@@ -173,7 +173,7 @@ export function formatCoordinates(client: { longitude: number | null; latitude: 
   return `${longitude.toFixed(4)}°, ${latitude.toFixed(4)}°`;
 }
 
-export { connectionModeLabels, groupsOf, isReporting } from '@/services/clients/model';
+export { groupsOf, isReporting } from '@/services/clients/model';
 
 export const ispLabels = { ct: '电信', cu: '联通', cm: '移动' };
 export const cycleLabels = { month: '月', quarter: '季', year: '年' };

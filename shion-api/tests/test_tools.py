@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
 import time
+import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -16,7 +24,7 @@ from app.api.v1 import tools as tools_api
 from app.common.errors import AgentResponseError, Conflict, Invalid, NotFound
 from app.models import Client, ClientRuntime, ClientToolExecution
 from app.models.base import utc_now
-from app.schemas.tools import ToolRunRequest
+from app.schemas.tools import ToolRunRequest, ToolStructuredResult
 from app.services.fleet import tools as tools_service
 from app.services.fleet.clients import ClientState
 from app.services.fleet.tool_registry import ToolRegistry
@@ -251,3 +259,252 @@ class ToolRegistryAndServiceTests(SQLiteCase):
                 )
             self.assertEqual(run_resp.status_code, 200)
             self.assertEqual(intent.call_args.kwargs["action"], "clients.tools.run")
+
+
+class TimeSyncScriptTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = ToolRegistry()
+        self.tool = self.registry.get("time_sync")
+        assert self.tool.inspect_script is not None
+        self.inspect_script = self.tool.inspect_script.content
+        self.apply_script = self.tool.action_scripts["sync"].content
+
+    def _make_sandbox(self, mocks: dict[str, str]) -> tuple[tempfile.TemporaryDirectory[str], Path, Path]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        for tool in ("sed", "tr", "date", "awk", "grep", "cat", "head", "ln", "chmod"):
+            src = shutil.which(tool)
+            assert src is not None, f"missing host utility {tool}"
+            os.symlink(src, bin_dir / tool)
+        defaults = {
+            "id": "#!/bin/sh\necho 0\n",
+            "sleep": "#!/bin/sh\nexit 0\n",
+        }
+        for name, body in {**defaults, **mocks}.items():
+            path = bin_dir / name
+            path.write_text(body, encoding="utf-8")
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        result_file = root / "result.json"
+        return tmp, bin_dir, result_file
+
+    def _run_script(
+        self, script: str, mocks: dict[str, str], env_extra: dict[str, str] | None = None
+    ) -> tuple[subprocess.CompletedProcess[str], dict | None]:
+        _, bin_dir, result_file = self._make_sandbox(mocks)
+        env = {
+            "PATH": str(bin_dir),
+            "SHION_RESULT_FILE": str(result_file),
+            "LANG": "C",
+            "LC_ALL": "C",
+            **(env_extra or {}),
+        }
+        proc = subprocess.run(
+            ["/bin/sh", "-s"],
+            input=script,
+            text=True,
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        parsed = None
+        if result_file.exists() and result_file.read_text(encoding="utf-8").strip():
+            raw = json.loads(result_file.read_text(encoding="utf-8"))
+            parsed = ToolStructuredResult.model_validate(raw).model_dump()
+        return proc, parsed
+
+    def test_time_sync_manifest_params_and_timeout(self):
+        self.assertGreaterEqual(self.tool.manifest.timeout_seconds, 90)
+        action, _ = self.registry.get_action(self.tool, "sync")
+        norm, env = self.registry.validate_params(action, {})
+        self.assertEqual(norm, {"timezone": "keep", "auto_install": True})
+        self.assertEqual(env["SHION_PARAM_AUTO_INSTALL"], "true")
+
+        norm_no, env_no = self.registry.validate_params(action, {"auto_install": False})
+        self.assertEqual(norm_no["auto_install"], False)
+        self.assertEqual(env_no["SHION_PARAM_AUTO_INSTALL"], "false")
+
+        with self.assertRaises(Invalid):
+            self.registry.validate_params(action, {"auto_install": "yes"})
+
+    def test_inspect_distinguishes_missing_ntp_and_unsynced_chrony(self):
+        proc, result = self._run_script(
+            self.inspect_script,
+            {
+                "timedatectl": (
+                    "#!/bin/sh\n"
+                    'case "$*" in\n'
+                    "  *Timezone*) echo Asia/Shanghai ;;\n"
+                    "  *CanNTP*) echo no ;;\n"
+                    "  *NTPSynchronized*) echo no ;;\n"
+                    "  *-p\\ NTP*) echo no ;;\n"
+                    "esac\n"
+                )
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        assert result is not None
+        self.assertEqual(result["tone"], "warn")
+        self.assertEqual(result["summary"], "未安装 NTP 服务")
+        self.assertTrue(any("n/a" in note for note in result["notes"]))
+
+        proc_unsynced, res_unsynced = self._run_script(
+            self.inspect_script,
+            {
+                "chronyc": (
+                    "#!/bin/sh\n"
+                    "cat <<'EOF'\n"
+                    "Reference ID    : 00000000 ()\n"
+                    "System time     : 0.000000000 seconds fast of NTP time\n"
+                    "Leap status     : Not synchronised\n"
+                    "EOF\n"
+                )
+            },
+        )
+        self.assertEqual(proc_unsynced.returncode, 0, proc_unsynced.stderr)
+        assert res_unsynced is not None
+        self.assertEqual(res_unsynced["tone"], "warn")
+        self.assertEqual(res_unsynced["summary"], "chrony 未同步")
+
+        proc_synced, res_synced = self._run_script(
+            self.inspect_script,
+            {
+                "chronyc": (
+                    "#!/bin/sh\n"
+                    "cat <<'EOF'\n"
+                    "Reference ID    : A29FC801 (time.cloudflare.com)\n"
+                    "System time     : 0.000123 seconds slow of NTP time\n"
+                    "Leap status     : Normal\n"
+                    "EOF\n"
+                )
+            },
+        )
+        self.assertEqual(proc_synced.returncode, 0, proc_synced.stderr)
+        assert res_synced is not None
+        self.assertEqual(res_synced["tone"], "ok")
+        self.assertEqual(res_synced["summary"], "chrony 已同步")
+
+    def test_apply_fails_honestly_when_ntp_not_supported_and_auto_install_disabled(self):
+        proc, result = self._run_script(
+            self.apply_script,
+            {
+                "timedatectl": (
+                    "#!/bin/sh\n"
+                    'case "$*" in\n'
+                    "  *CanNTP*) echo no ;;\n"
+                    "  *set-ntp*) echo 'Failed to set ntp: NTP not supported' >&2; exit 1 ;;\n"
+                    "  *status*) echo 'System clock synchronized: no'; echo 'NTP service: n/a' ;;\n"
+                    "esac\n"
+                )
+            },
+            env_extra={"SHION_PARAM_AUTO_INSTALL": "false"},
+        )
+        self.assertEqual(proc.returncode, 1)
+        assert result is not None
+        self.assertEqual(result["tone"], "error")
+        self.assertEqual(result["summary"], "未安装 NTP 服务")
+        self.assertNotIn("校准完成", proc.stdout)
+
+    def test_apply_auto_installs_chrony_when_ntp_not_supported(self):
+        _, bin_dir, result_file = self._make_sandbox(
+            {
+                "timedatectl": (
+                    "#!/bin/sh\n"
+                    'case "$*" in\n'
+                    "  *CanNTP*) echo no ;;\n"
+                    "  *set-ntp*) echo 'Failed to set ntp: NTP not supported' >&2; exit 1 ;;\n"
+                    "  *status*) echo 'System clock synchronized: yes'; echo 'NTP service: active' ;;\n"
+                    "esac\n"
+                ),
+                "systemctl": "#!/bin/sh\nexit 0\n",
+            }
+        )
+        apt_log = bin_dir.parent / "apt.log"
+        apt_script = bin_dir / "apt-get"
+        apt_script.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{apt_log}"\n'
+            'case "$*" in\n'
+            "  *install*chrony*)\n"
+            f"    cat > '{bin_dir}/chronyc' <<'CH'\n"
+            "#!/bin/sh\n"
+            'if [ "$1" = "tracking" ]; then\n'
+            "  echo 'Reference ID    : A29FC801 (time.cloudflare.com)'\n"
+            "  echo 'System time     : 0.000010 seconds fast of NTP time'\n"
+            "  echo 'Leap status     : Normal'\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo '200 OK'\n"
+            "CH\n"
+            f"    chmod +x '{bin_dir}/chronyc'\n"
+            "    ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        apt_script.chmod(apt_script.stat().st_mode | stat.S_IXUSR)
+
+        proc = subprocess.run(
+            ["/bin/sh", "-s"],
+            input=self.apply_script,
+            text=True,
+            capture_output=True,
+            env={
+                "PATH": str(bin_dir),
+                "SHION_RESULT_FILE": str(result_file),
+                "SHION_PARAM_AUTO_INSTALL": "true",
+                "LANG": "C",
+                "LC_ALL": "C",
+            },
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        parsed = ToolStructuredResult.model_validate(json.loads(result_file.read_text(encoding="utf-8"))).model_dump()
+        self.assertEqual(parsed["tone"], "ok")
+        self.assertEqual(parsed["summary"], "时钟校准完成")
+        apt_calls = apt_log.read_text(encoding="utf-8")
+        self.assertIn("Acquire::Check-Valid-Until=false", apt_calls)
+        self.assertIn("Acquire::Check-Date=false", apt_calls)
+        self.assertIn("install -y --no-install-recommends chrony", apt_calls)
+
+    def test_apply_reports_timeout_when_chrony_never_syncs(self):
+        proc, result = self._run_script(
+            self.apply_script,
+            {
+                "chronyc": (
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "tracking" ]; then\n'
+                    "  echo 'Reference ID    : 00000000 ()'\n"
+                    "  echo 'Leap status     : Not synchronised'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 0\n"
+                )
+            },
+        )
+        self.assertEqual(proc.returncode, 1)
+        assert result is not None
+        self.assertEqual(result["tone"], "error")
+        self.assertEqual(result["summary"], "NTP 同步超时")
+
+    def test_apply_succeeds_with_timedatectl_when_can_ntp_and_synced(self):
+        proc, result = self._run_script(
+            self.apply_script,
+            {
+                "timedatectl": (
+                    "#!/bin/sh\n"
+                    'case "$*" in\n'
+                    "  *CanNTP*) echo yes ;;\n"
+                    "  *set-ntp*) exit 0 ;;\n"
+                    "  *NTPSynchronized*) echo yes ;;\n"
+                    "  *status*) echo 'System clock synchronized: yes'; echo 'NTP service: active' ;;\n"
+                    "esac\n"
+                ),
+                "systemctl": "#!/bin/sh\nexit 0\n",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        assert result is not None
+        self.assertEqual(result["tone"], "ok")
+        self.assertEqual(result["summary"], "时钟校准完成")

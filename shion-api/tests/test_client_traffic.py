@@ -10,10 +10,17 @@ from app.services.plans.ledger import cycle_usage, verified_days
 
 
 class DayFormatTests(TestCase):
-    def test_accepts_interface_and_legacy_days(self):
-        days = {"20000": {"rx": "10", "tx": "30"}, "20001": {"bytes": "5"}}
+    def test_accepts_only_directional_interface_days(self):
+        days = {"20000": {"rx": "10", "tx": "30"}}
         self.assertIs(verified_days(days), days)
-        for row in ({"rx": "1"}, {"rx": "1", "tx": "1", "bytes": "1"}, {"rx": "-1", "tx": "0"}, {"rx": 1, "tx": "0"}):
+        for row in (
+            {"bytes": "1"},
+            {"rx": "1", "tx": "2", "legacy": "3"},
+            {"rx": "1"},
+            {"rx": "1", "tx": "1", "bytes": "1"},
+            {"rx": "-1", "tx": "0"},
+            {"rx": 1, "tx": "0"},
+        ):
             with self.subTest(row=row), self.assertRaises(Invalid):
                 verified_days({"20000": row})
 
@@ -22,10 +29,9 @@ class DayFormatTests(TestCase):
             "19999": {"rx": "1000", "tx": "1000"},  # before the cycle
             "20000": {"rx": "10", "tx": "30"},
             "20001": {"rx": "50", "tx": "0"},
-            "20002": {"bytes": "5"},  # legacy Xray bytes count as-is
         }
-        self.assertEqual(cycle_usage(days, 20000, 20002, "two_way"), 95)
-        self.assertEqual(cycle_usage(days, 20000, 20002, "one_way"), 65)
+        self.assertEqual(cycle_usage(days, 20000, 20002, "two_way"), 90)
+        self.assertEqual(cycle_usage(days, 20000, 20002, "one_way"), 60)
 
 
 class ClientTrafficConfigTests(TestCase):

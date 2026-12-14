@@ -38,7 +38,12 @@ export const clientActions: ClientActions = {
   },
   report: async (id) => {
     await refreshClientApi(id);
-    await invalidate();
+    await Promise.all([
+      invalidate(),
+      queryClient.invalidateQueries({ queryKey: queryKeys.clients.xray(id) }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.clients.fakeSite(id) }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.clients.agentUpgrade(id) }),
+    ]);
   },
 };
 

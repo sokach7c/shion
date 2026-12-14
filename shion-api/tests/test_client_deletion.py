@@ -9,13 +9,15 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
-from support import MemoryCase, SQLiteCase, required_row
+from support import MemoryCase, SQLiteCase
 
 from app.common.errors import Conflict, Forbidden, NotFound, ServiceError
 from app.lifecycle import build_resources, close_resources
 from app.main import create_app
 from app.models import (
     AuthSession,
+    CertificateExecution,
+    CertificateTarget,
     Client,
     ClientRuntime,
     InboundIdentity,
@@ -23,6 +25,9 @@ from app.models import (
     Setting,
     Task,
     User,
+    WarpAccount,
+    WarpOperation,
+    WarpProfile,
     XrayPublication,
     XrayVersion,
 )
@@ -43,8 +48,6 @@ from app.schemas.config import AppConfig, AuthConfig, ServerConfig
 from app.schemas.persistent_settings import AccessSetting
 from app.services.clash.builder.validation import ClashError
 from app.services.fleet import clients
-from app.services.fleet.channel import Channel
-from app.services.fleet.transport import PushChannelState
 from app.services.identity import auth, users
 from app.services.identity.security import PUBLIC_HEADERS
 from app.services.plans.usage import new_usage
@@ -75,48 +78,36 @@ class DeletionTests(MemoryCase):
         maps = [
             self.clients.seen,
             self.clients.persisted,
-            self.transport.refresh_at,
             self.state.observed,
             self.state.persisted_reports,
-            self.state.geodata_sent,
             self.state.sync_success,
-            self.state.fallback_sync_at,
-            self.migration.reports,
         ]
         for mapping in maps:
             mapping.update({"1": object(), "2": object()})
         retained = asyncio.Lock()
         for mapping in (
             self.clients.operation_locks,
-            self.transport.http_locks,
-            self.transport.push_channel_locks,
             self.transport.connect_locks,
         ):
             mapping.update({"1": asyncio.Lock(), "2": retained})
             maps.append(mapping)
-        self.transport.push_channels.update({cid: PushChannelState(Mock(spec=Channel)) for cid in ("1", "2")})
-        self.transport.pull_channels.update({cid: (Mock(spec=Channel), 0, "") for cid in ("1", "2")})
-        maps.extend((self.transport.push_channels, self.transport.pull_channels))
         self.state.manual_syncs.update({"1", "2"})
-        self.state.failures.entries.update({("1", "sync"): {}, ("1", "rpc"): {}, ("2", "rpc"): {}})
+        self.state.failures.entries.update({("1", "agent_sync"): {}, ("2", "agent_sync"): {}})
         pending = asyncio.get_running_loop().create_future()
-        self.state.commands["1"] = {"future": pending}
-        peer = SimpleNamespace(pending={}, socket=SimpleNamespace(close=AsyncMock()))
+        peer = Mock(workers=[], pending={"r": pending}, socket=SimpleNamespace(close=AsyncMock()))
         self.transport.peers["1"] = peer
         await clients.remove(self.clients, "1")
-        with self.assertRaises(Conflict):
-            await pending
+        self.assertIsNone(await pending)
         peer.socket.close.assert_awaited_once()
         for mapping in maps:
             self.assertNotIn("1", mapping)
             self.assertIn("2", mapping)
         for collection in (
-            self.state.commands,
             self.state.manual_syncs,
             self.transport.peers,
         ):
             self.assertNotIn("1", collection)
-        self.assertEqual(self.state.failures.entries, {("2", "rpc"): {}})
+        self.assertEqual(self.state.failures.entries, {("2", "agent_sync"): {}})
         with Session(self.engine) as session:
             for model in (Client, ClientRuntime):
                 self.assertIsNone(session.get(model, "1"))
@@ -124,9 +115,6 @@ class DeletionTests(MemoryCase):
             for model in (XrayVersion, XrayPublication, InboundIdentity):
                 self.assertEqual(list(session.scalars(select(model.client_id))), ["2"])
             self.assertEqual(list(session.scalars(select(Setting.key))), [])
-            self.assertEqual(
-                required_row(session, ClientRuntime, "2").authorization_receipt, {"report": {"test_client": "2"}}
-            )
         self.assertEqual(self.sessions, [(True, ("resources", "plans", "monitoring", "alerts", "client:1"))])
 
     async def test_delete_commit_failure_preserves_rows_and_does_not_call_hooks(self):
@@ -177,28 +165,6 @@ class DeletionTests(MemoryCase):
         await waiting
         del operation
         self.assertNotIn("1", self.clients.operation_locks)
-
-    async def test_delete_drains_pull_rpc_before_final_channel_cleanup(self):
-        operation = asyncio.Lock()
-        self.transport.http_locks["1"] = operation
-        await operation.acquire()
-        committed = asyncio.Event()
-
-        async def on_disconnect(cid):
-            committed.set()
-
-        self.clients.disconnect_listeners.insert(0, on_disconnect)
-        removing = asyncio.create_task(clients.remove(self.clients, "1"))
-        await asyncio.wait_for(committed.wait(), 1)
-        await asyncio.sleep(0)
-        self.assertFalse(removing.done())
-        # Disconnect now waits for the same HTTP lock before clearing a late handshake.
-        self.transport.pull_channels["1"] = (Mock(spec=Channel), time.monotonic(), "http://agent")
-        operation.release()
-        await asyncio.wait_for(removing, 1)
-        self.assertNotIn("1", self.transport.pull_channels)
-        del operation
-        self.assertNotIn("1", self.transport.http_locks)
 
 
 class CleanupTests(SQLiteCase):
@@ -375,10 +341,8 @@ class CleanupTests(SQLiteCase):
         ):
             self.assertEqual(await self.count(model), expected, model.__name__)
 
-    async def test_active_fake_site_blocks_client_removal(self):
+    async def test_active_fake_site_operation_blocks_client_removal(self):
         for values in (
-            {"site_id": "99", "status": "confirmed"},
-            {"site_id": None, "status": "confirmed"},
             {"status": "pending"},
             {"status": "running"},
         ):
@@ -389,6 +353,44 @@ class CleanupTests(SQLiteCase):
                 with self.assertRaisesRegex(Conflict, "伪装站"):
                     await clients.remove(self.resources.clients, "10")
                 self.assertEqual(await self.count(Client), 2)
+
+    async def test_offline_client_removal_cleans_managed_targets_and_registered_warp(self):
+        async with self.db.session(write=True) as session:
+            session.add_all(
+                [
+                    ClientFakeSite(id="70", client_id="10", status="confirmed", site_id="blog"),
+                    CertificateTarget(
+                        id="71",
+                        certificate_id="72",
+                        client_id="10",
+                        managed_site_id="70",
+                        cert_path="/cert.pem",
+                        private_key_path="/key.pem",
+                    ),
+                    CertificateExecution(
+                        id="73", client_id="10", target_id="71", version_id="74", snapshot={}, status="running"
+                    ),
+                    WarpAccount(client_id="10", status="registered", device_id="test", current_profile_id="75"),
+                    WarpProfile(id="75", client_id="10", device_id="test", digest="a" * 64, material=[]),
+                    WarpOperation(id="76", client_id="10", action="register", payload={}, status="running"),
+                ]
+            )
+        with self.assertRaises(Conflict):
+            await clients.remove(self.resources.clients, "10")
+        async with self.db.session(write=True) as session:
+            execution = await session.get(CertificateExecution, "73")
+            assert execution
+            execution.status = "unknown"
+        with self.assertRaisesRegex(Conflict, "WARP"):
+            await clients.remove(self.resources.clients, "10")
+        async with self.db.session(write=True) as session:
+            op = await session.get(WarpOperation, "76")
+            assert op
+            op.status = "unknown"
+        await clients.remove(self.resources.clients, "10")
+        for model in (ClientFakeSite, CertificateTarget, WarpAccount, WarpProfile, WarpOperation):
+            self.assertEqual(await self.count(model), 0)
+        self.assertEqual(await self.count(CertificateExecution), 1)
 
     async def test_draft_removal_reports_plan_and_disabled_direct_binding_references(self):
         async with self.db.session(write=True) as session:

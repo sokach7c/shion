@@ -254,7 +254,11 @@ async def write_report(db: AsyncSession, state, report, settings, probes, now):
                 row.alert_samples = samples[-128:]
             start = ms(row.sampled_at) if row.sampled_at else at
             period = interval_seconds(settings, point.name) * 1000
-            gap = bool(row.sampled_at and at - start > period * 3)
+            gap_limit = period * 3
+            if spec.kind == "gauge" and row.status == "pending":
+                # First sample after a sampling-interval change or new epoch: avoid false gap when shortening interval.
+                gap_limit = max(gap_limit, 900000)
+            gap = bool(row.sampled_at and at - start > gap_limit)
             reset = spec.kind == "counter" and (
                 row.counter_epoch != point.counter_epoch
                 or value is not None

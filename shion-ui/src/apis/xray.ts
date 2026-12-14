@@ -116,6 +116,10 @@ const editorFields = {
   routeOnly: 'route_only',
   clientId: 'client_id',
   resourceId: 'resource_id',
+  targetType: 'target_type',
+  targetInbound: 'target_inbound',
+  targetAddress: 'target_address',
+  targetPort: 'target_port',
   domainStrategy: 'domain_strategy',
   sendThrough: 'send_through',
   outboundTag: 'outbound_tag',
@@ -220,7 +224,8 @@ export function editorToDto<T extends XrayConfig | XrayOutbound>(editor: T): Dee
 }
 
 export function editorFromDto(editor: EditorDto): XrayConfig {
-  return renameEditor(editor, editorFromWireFields) as XrayConfig;
+  const parsed = renameEditor(editor, editorFromWireFields) as XrayConfig;
+  return { ...parsed, forwards: parsed.forwards ?? [] };
 }
 
 function versionStateFromDto(data: VersionStateDto): XrayVersionState {

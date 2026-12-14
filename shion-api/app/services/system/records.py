@@ -50,7 +50,7 @@ def task_conditions(*, status: str | None = None, kind: str | None = None) -> li
 
 
 async def page(db: Database, model, page: int, size: int, conditions: list[Any]) -> dict[str, Any]:
-    """按创建时间倒序分页；通知记录附带投递任务状态。"""
+    """按创建时间倒序分页；通知记录附带投递状态。"""
     async with db.session() as session:
         total = await session.scalar(select(func.count()).select_from(model).where(*conditions))
         rows = await session.scalars(
@@ -63,17 +63,9 @@ async def page(db: Database, model, page: int, size: int, conditions: list[Any])
         rows = list(rows)
         items = [record(row) for row in rows]
         if model is Notification:
-            task_ids = [item["task_id"] for item in items if item["task_id"]]
-            states = (
-                {row.id: row for row in await session.scalars(select(Task).where(Task.id.in_(task_ids)))}
-                if task_ids
-                else {}
-            )
             for item, notice in zip(items, rows, strict=True):
-                info = delivery_info(notice, states.get(item["task_id"]))
-                item.update(user_id=None, read_at=None)
-                item["delivery_status"] = info["status"]
-                item["delivery_reason"] = info["reason"]
+                item.pop("delivery_error")
+                item.update(user_id=None, read_at=None, delivery_reason=delivery_info(notice)["reason"])
         return {"items": items, "total": total, "page": page, "size": size}
 
 

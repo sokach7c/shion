@@ -28,10 +28,15 @@ from app.schemas.plans import (
 )
 from app.schemas.response import ApiResponse
 from app.schemas.subscription import SubscriptionLinks
-from app.services.plans import direct
+from app.services.plans import direct, relays
 from app.services.subscription import personal
 
 router = APIRouter(route_class=AuditedRoute, prefix="/plans", tags=["plans"], dependencies=[Depends(require_admin)])
+
+
+@router.get("/relay-forwards", response_model=ApiResponse[dto.RelayForwardCatalog])
+async def relay_forwards(plans: PlansResourcesDep):
+    return ok(await relays.catalog(plans))
 
 
 @router.get("/users/{user_id}/source-ips", response_model=ApiResponse[dto.SourceBindings])

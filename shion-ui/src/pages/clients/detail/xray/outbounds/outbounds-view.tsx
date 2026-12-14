@@ -185,7 +185,10 @@ export function OutboundEditor({
             <SelectMenu
               value={draft.domainStrategy}
               onChange={(value) => set({ domainStrategy: value as DomainStrategy })}
-              options={(['AsIs', 'UseIP', 'UseIPv4', 'UseIPv6'] as const).map((value) => ({ value, label: value }))}
+              options={(['AsIs', 'UseIP', 'UseIPv4', 'UseIPv6', 'UseIPv4v6', 'UseIPv6v4'] as const).map((value) => ({
+                value,
+                label: value,
+              }))}
               ariaLabel="解析策略"
               className="h-8 w-full"
             />

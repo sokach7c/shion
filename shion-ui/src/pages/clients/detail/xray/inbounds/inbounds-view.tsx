@@ -48,6 +48,7 @@ export function InboundsView({ server }: { server: Server }) {
   const narrowed = visible.length !== config.inbounds.length;
   const portUse = new Map<number | null, number>();
   for (const item of config.inbounds) if (item.enable) portUse.set(item.port, (portUse.get(item.port) ?? 0) + 1);
+  for (const item of config.forwards ?? []) if (item.enable) portUse.set(item.port, (portUse.get(item.port) ?? 0) + 1);
 
   async function remove(inbound: XrayInbound) {
     const ok = await confirmDialog({
@@ -175,6 +176,7 @@ export function InboundsView({ server }: { server: Server }) {
           key={editing === 'new' ? 'new' : editing.id}
           initial={editing === 'new' ? null : editing}
           others={config.inbounds.filter((item) => editing === 'new' || item.id !== editing.id)}
+          forwards={config.forwards}
           sniffDefault={config.settings.sniffingDefault}
           onClose={() => setEditing(null)}
           onSave={async (inbound, created, base) => {

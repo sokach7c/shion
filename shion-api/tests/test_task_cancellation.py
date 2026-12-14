@@ -184,13 +184,13 @@ class WaitCancellationTests(MemoryCase):
         for code in TERMINAL_SYNC_ERRORS:
             self.state.failures.entries.clear()
 
-            async def sync(*args, **kwargs):
-                self.state.failures.failed(("1", "sync"), "authorization", Conflict("具体同步错误", code=code))
+            async def wake(cid):
+                self.state.failures.failed((cid, "agent_sync"), "authorization", Conflict("具体同步错误", code=code))
                 # A later transient failure must not hide terminal evidence.
-                self.state.failures.failed(("1", "other"), "pull", ConnectionError())
+                self.state.failures.failed(("1", "other"), "observe", ConnectionError())
 
             with (
-                patch.object(xray, "sync", sync),
+                patch.object(self.transport, "xray_wake", wake),
                 patch("app.services.xray._commands.asyncio.sleep", new_callable=AsyncMock) as sleep,
             ):
                 start = time.monotonic()
@@ -200,39 +200,35 @@ class WaitCancellationTests(MemoryCase):
                 self.assertEqual(result["error_code"], code)
                 sleep.assert_not_awaited()
                 self.assertNotIn("1", self.state.manual_syncs)
-                if code in {"ledger_generation_retired", "ledger_generation_changed"}:
-                    self.assertIn("强制同步无法绕过", result["message"])
-                    self.assertIn("state.json", result["message"])
-                    self.assertIn("usage.db*", result["message"])
 
     async def test_transient_sync_still_waits_and_then_confirms(self):
         self.clients.seen["1"] = time.monotonic()
         self.transport.peers["1"] = Mock()
         attempts = 0
 
-        async def sync(*args, **kwargs):
+        async def wake(cid):
             nonlocal attempts
             attempts += 1
             if attempts == 1:
                 self.state.failures.failed(
-                    ("1", "sync"), "authorization", Conflict("恢复等待确认", code="ledger_recovery_pending")
+                    (cid, "agent_sync"), "authorization", Conflict("授权等待确认", code="sync_unconfirmed")
                 )
             else:
-                self.state.failures.recovered(("1", "sync"))
+                self.state.failures.recovered((cid, "agent_sync"))
                 self.state.observed["1"] = time.monotonic(), dict(stopped=True, running=False, offline_protection=False)
                 self.state.sync_success["1"] = time.monotonic()
 
         receipt = AsyncMock(side_effect=lambda *args: SimpleNamespace(report={"reported_at": utc_now()}, revision="1"))
         self.state.authorization.provider = Mock(receipt=receipt)
         with (
-            patch.object(xray, "sync", sync),
+            patch.object(self.transport, "xray_wake", wake),
             patch("app.services.xray._commands.asyncio.sleep", new_callable=AsyncMock) as sleep,
         ):
             result = await asyncio.wait_for(force_authorization_sync(self.state, "1"), 1.5)
         self.assertTrue(result["confirmed"])
         sleep.assert_awaited_once_with(2)
 
-    async def test_maintenance_keeps_root_cause_and_ledger_has_no_force_button(self):
+    async def test_maintenance_keeps_root_cause_and_offers_sync_afterwards(self):
         self.add_task(status="running")
         async with self.db.session() as db:
             task = await blocking_task_info(db, "1")
@@ -243,8 +239,8 @@ class WaitCancellationTests(MemoryCase):
             publication=None,
             failures=[
                 dict(
-                    code="ledger_generation_retired",
-                    detail="旧账本代次已退役",
+                    code="invalid_ledger_time",
+                    detail="账本时间异常超前",
                     stage="authorization",
                     last_seen=time.monotonic(),
                 )
@@ -255,13 +251,11 @@ class WaitCancellationTests(MemoryCase):
         )
         diagnosis = XrayDiagnosis.model_validate(diagnose(**args))
         self.assertEqual((diagnosis.task_id, diagnosis.cancelable, diagnosis.action), ("700", True, "open_tasks"))
-        for text in ("强制同步授权", "执行中", "耗时", "旧账本代次已退役", "ledger_generation_retired"):
+        for text in ("强制同步授权", "执行中", "耗时", "账本时间异常超前", "invalid_ledger_time"):
             self.assertIn(text, diagnosis.detail)
         args["maintenance"] = None
         diagnosis = XrayDiagnosis.model_validate(diagnose(**args))
-        self.assertEqual((diagnosis.category, diagnosis.action), ("authorization", "none"))
-        for text in ("Token", "停止 Agent", "备份", "state.json", "usage.db*", "用量基线"):
-            self.assertIn(text, diagnosis.hint)
+        self.assertEqual((diagnosis.category, diagnosis.action), ("authorization", "force_sync"))
 
 
 class CancellationDatabaseTests(SQLiteCase):

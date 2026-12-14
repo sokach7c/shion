@@ -7,7 +7,7 @@ import { ConfirmPopover } from '@/components/feedback/confirm-popover';
 import { Button } from '@/components/ui/button';
 import { Kbd } from '@/components/ui/kbd';
 import { toast } from '@/components/ui/toast';
-import { agentUpgradeConfirmed } from '@/pages/clients/agent/agent-update';
+import { agentUpgradable, agentUpgradeConfirmed } from '@/pages/clients/agent/agent-update';
 import type { Client } from '@/services/clients/model';
 import { queryKeys } from '@/services/query-keys';
 import { getAuthContext } from '@/utils/auth';
@@ -45,18 +45,15 @@ async function concurrent<T, R>(items: T[], work: (item: T) => Promise<R>): Prom
   return results;
 }
 
-/** 以主控返回的升级信息判断能否提交；本地列表数据只用于展示。 */
+/** 依据客户端实时列表状态与目标版本判断能否勾选升级，提交后再按需轮询已提交客户端的升级回执。 */
 function unavailable(client: Client, check: Check | undefined, version: string | null) {
   if (!client.enabled) return '接入已停用';
-  if (check?.error) return `状态读取失败：${check.error}`;
-  const info = check?.info;
-  if (!info) return '正在检查';
-  if (info.operation && ['pending', 'running'].includes(info.operation.status)) return '已有升级任务';
-  if (!info.online) return '离线';
+  if (!client.online) return '离线';
   if (!version) return '未取得目标版本';
-  if (info.latest !== version) return '目标版本已变化';
-  if (!info.current) return '版本未知';
-  if (!info.available) return '已是最新';
+  if (!client.agentVersion) return '版本未知';
+  if (!agentUpgradable(client.agentVersion, version)) return '已是最新';
+  const info = check?.info;
+  if (info?.operation && ['pending', 'running'].includes(info.operation.status)) return '已有升级任务';
   return null;
 }
 
@@ -115,11 +112,14 @@ export function useBatchUpgrade(clients: Client[], version: string | null) {
     };
   }, []);
 
-  const ids = clients.map((client) => client.id);
+  const trackedIds = Object.entries(submissions)
+    .filter(([, sub]) => sub.phase === 'accepted')
+    .map(([id]) => id);
+  const trackedClients = clients.filter((client) => trackedIds.includes(client.id));
   const checks = useQuery({
-    queryKey: queryKeys.clients.agentUpgradeBatch(ids),
+    queryKey: queryKeys.clients.agentUpgradeBatch(trackedIds),
     queryFn: async ({ signal }) => {
-      const result = await concurrent(clients, async (client): Promise<Check> => {
+      const result = await concurrent(trackedClients, async (client): Promise<Check> => {
         signal.throwIfAborted();
         try {
           const info = await cache.fetchQuery({
@@ -136,8 +136,20 @@ export function useBatchUpgrade(clients: Client[], version: string | null) {
       });
       return Object.fromEntries(result.map((item) => [item.id, item]));
     },
-    enabled: active && clients.length > 0,
-    refetchInterval: active ? 5000 : false,
+    enabled: active && trackedClients.length > 0,
+    refetchInterval: (query) => {
+      if (!active || trackedClients.length === 0) return false;
+      const map = query.state.data;
+      if (!map) return 3000;
+      const stillActive = trackedIds.some((id) => {
+        const info = map[id]?.info;
+        const op = info?.operation;
+        if (!op) return true;
+        return ['pending', 'running'].includes(op.status);
+      });
+      return stillActive ? 3000 : false;
+    },
+    refetchIntervalInBackground: false,
     retry: false,
   });
   const reasonOf = (client: Client) =>
@@ -235,7 +247,7 @@ export function useBatchUpgrade(clients: Client[], version: string | null) {
   return {
     active,
     running: mutation.isPending,
-    checking: checks.isPending && active && clients.length > 0,
+    checking: checks.isPending && active && trackedClients.length > 0,
     checkError: checks.isError ? checks.error.message : null,
     refetch: () => void checks.refetch(),
     submitted: Object.keys(submissions).length,

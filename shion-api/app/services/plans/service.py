@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,7 +11,7 @@ from app.common.errors import Conflict
 from app.core.database import Database
 from app.core.vault import derive_key
 from app.models import InboundIdentity
-from app.models.plans import ClientAuthorization, PlanInbound, PlanUsage, RetiredLedger, UserInbound, UserPlanOverride
+from app.models.plans import ClientAuthorization, PlanInbound, PlanUsage, UserInbound, UserPlanOverride
 from app.services.xray.policies import client_credential
 
 from .grants import assign as assign
@@ -37,13 +39,26 @@ from .usage import usage_fields as usage_fields
 
 
 class PlanResources:
-    def __init__(self, db: Database, clients=None):
+    def __init__(self, db: Database, clients=None, *, wake=None):
         self.db = db
         self.clients = clients
         self.credential_key = derive_key("plan-credentials:")
+        self.compiled_auth: dict[str, dict] = {}
+        self.wake = wake
         if clients is not None:
             clients.removal_guards.append(protect_client_removal)
-            clients.delete_in_session.append(delete_client_records)
+            clients.delete_in_session.append(self.delete_client_records)
+
+    async def wake_clients(self, client_ids: set[str]):
+        if self.wake is not None:
+            await asyncio.gather(*(self.wake(cid) for cid in client_ids))
+
+    async def delete_client_records(self, session: AsyncSession, cid):
+        self.compiled_auth.pop(cid, None)
+        identities = select(InboundIdentity.id).where(InboundIdentity.client_id == cid)
+        await session.execute(delete(ClientAuthorization).where(ClientAuthorization.client_id == cid))
+        for model in (PlanUsage, UserPlanOverride):
+            await session.execute(delete(model).where(model.inbound_id.in_(identities)))
 
 
 def open_grant(runtime_state, row) -> dict:
@@ -55,14 +70,6 @@ async def protect_client_removal(session: AsyncSession, cid):
     for model in (PlanInbound, UserInbound):
         if await session.scalar(select(model.id).where(model.inbound_id.in_(identities)).limit(1)):
             raise Conflict("客户端入站仍被套餐或用户直绑引用，请先解除引用")
-
-
-async def delete_client_records(session: AsyncSession, cid):
-    identities = select(InboundIdentity.id).where(InboundIdentity.client_id == cid)
-    await session.execute(delete(ClientAuthorization).where(ClientAuthorization.client_id == cid))
-    await session.execute(delete(RetiredLedger).where(RetiredLedger.client_id == cid))
-    for model in (PlanUsage, UserPlanOverride):
-        await session.execute(delete(model).where(model.inbound_id.in_(identities)))
 
 
 def get_client(credential_key, grant, identity, inbound):

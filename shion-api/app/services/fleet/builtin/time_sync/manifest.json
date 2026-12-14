@@ -3,11 +3,11 @@
   "name": "NTP 时钟同步",
   "category": "system",
   "category_label": "系统维护",
-  "description": "检测节点系统时间、时区与 NTP 同步状态（chrony / systemd-timesyncd），支持一键校准时钟偏差以避免 TLS 握手与协议鉴权异常。",
+  "description": "检测节点系统时间、时区与 NTP 同步状态（chrony / systemd-timesyncd / ntpd），支持在未安装 NTP 服务时自动安装 chrony 并立即校准时钟偏差，避免 TLS 握手与协议鉴权异常。",
   "mode": "stateful",
   "risk": "normal",
   "exclusive": true,
-  "timeout_seconds": 30,
+  "timeout_seconds": 120,
   "os": ["linux"],
   "order": 50,
   "inspect": {
@@ -35,6 +35,12 @@
             { "value": "America/Los_Angeles", "label": "America/Los_Angeles" },
             { "value": "Europe/London", "label": "Europe/London" }
           ]
+        },
+        {
+          "key": "auto_install",
+          "label": "未检测到 NTP 服务时自动安装 chrony",
+          "type": "bool",
+          "default": true
         }
       ]
     }

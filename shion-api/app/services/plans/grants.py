@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.errors import Conflict, Invalid
 from app.models import Client, InboundIdentity, User, XrayVersion
-from app.models.base import new_id
+from app.models.base import new_id, utc_now
 from app.models.plans import (
     ClientAuthorization,
     Plan,
@@ -20,6 +20,7 @@ from app.models.plans import (
     UserPlanOverride,
 )
 from app.models.storage_types import utc_timestamp
+from app.services.plans import relays
 from app.services.plans.access import validate_capacity
 from app.services.subscription import short_links
 
@@ -106,7 +107,15 @@ async def list_items(runtime_state: PlanResources):
                 **{
                     k: v
                     for k, v in a.report.items()
-                    if k in {"generation", "sequence", "applied_revision", "reported_at", "keys", "error"}
+                    if k
+                    in {
+                        "applied_revision",
+                        "reported_at",
+                        "keys",
+                        "error",
+                        "client_traffic_sample_error",
+                        "source_geoip_pending",
+                    }
                 },
             }
             for a in await session.scalars(select(ClientAuthorization))
@@ -126,6 +135,7 @@ async def write_plan(session: AsyncSession, row, values):
     await session.flush()
     if "inbounds" not in values:
         return row.id
+    await relays.validate(session, values["inbounds"])
     await session.execute(delete(PlanInbound).where(PlanInbound.plan_id == row.id))
     retained = []
     for rule in values["inbounds"]:
@@ -159,6 +169,16 @@ async def write_plan(session: AsyncSession, row, values):
     return row.id
 
 
+async def plan_clients(session: AsyncSession, plan_id: str) -> set[str]:
+    return set(
+        await session.scalars(
+            select(InboundIdentity.client_id)
+            .join(PlanInbound, PlanInbound.inbound_id == InboundIdentity.id)
+            .where(PlanInbound.plan_id == plan_id)
+        )
+    )
+
+
 async def save_plan(runtime_state: PlanResources, payload, plan_id=None, *, partial=False):
     """新建、完整更新或部分更新（partial 只写提交字段）；更新须核对 expected_updated_at。"""
     values = payload.model_dump(exclude_unset=partial)
@@ -170,9 +190,15 @@ async def save_plan(runtime_state: PlanResources, payload, plan_id=None, *, part
             row = await require(session, Plan, plan_id) if plan_id else Plan()
             if plan_id and expected != row.updated_at:
                 raise Conflict("套餐已被修改，请刷新后重新编辑")
-            return await write_plan(session, row, values)
+            targets = set()
+            if plan_id and ("inbounds" in values or "traffic_mode" in values):
+                targets = await plan_clients(session, plan_id)
+                targets.update(rule["key"].split(":", 1)[0] for rule in values.get("inbounds", []))
+            saved = await write_plan(session, row, values)
     except IntegrityError:
         raise Conflict("套餐名称或规则冲突") from None
+    await runtime_state.wake_clients(targets)
+    return saved
 
 
 async def delete_plan(runtime_state: PlanResources, pid):
@@ -194,6 +220,7 @@ async def assign(runtime_state: PlanResources, uid, payload, expected_id=None):
         # 新建要求尚无关联；编辑核对表单读取时的版本，避免旧表单覆盖。
         if (a.updated_at if a else None) != payload.expected_updated_at:
             raise Conflict("用户套餐已被修改，请刷新后重新编辑")
+        targets = await plan_clients(session, a.plan_id) if a and a.plan_id != payload.plan_id else set()
         if a is None:
             a = UserPlan(user_id=uid, enabled=True)
             session.add(a)
@@ -211,6 +238,7 @@ async def assign(runtime_state: PlanResources, uid, payload, expected_id=None):
             f"{identities[r.inbound_id].client_id}:{identities[r.inbound_id].editor_id}": r.inbound_id
             for r in await session.scalars(select(PlanInbound).where(PlanInbound.plan_id == a.plan_id))
         }
+        targets.update(identities[iid].client_id for iid in allowed.values())
         for key, value in payload.limit_overrides.items():
             if key not in allowed:
                 raise Invalid("覆盖项不属于套餐")
@@ -219,17 +247,20 @@ async def assign(runtime_state: PlanResources, uid, payload, expected_id=None):
             )
         await session.flush()
         await validate_capacity(session)
-        return a.id
+    await runtime_state.wake_clients(targets)
+    return a.id
 
 
 async def remove_assignment(runtime_state: PlanResources, aid):
     """解除用户套餐并撤销其订阅外链；账本保留。"""
     async with runtime_state.db.session(write=True, lock_key="plans") as session:
         a = await require(session, UserPlan, aid)
+        targets = await plan_clients(session, a.plan_id)
         await session.execute(delete(UserPlanOverride).where(UserPlanOverride.assignment_id == aid))
 
         await short_links.revoke_by_target(session, "personal", a.user_id)
         await session.delete(a)
+    await runtime_state.wake_clients(targets)
 
 
 async def set_assignment_enabled(runtime_state: PlanResources, aid, enabled):
@@ -238,6 +269,8 @@ async def set_assignment_enabled(runtime_state: PlanResources, aid, enabled):
         a.enabled = enabled
         await session.flush()
         await validate_capacity(session)
+        targets = await plan_clients(session, a.plan_id)
+    await runtime_state.wake_clients(targets)
 
 
 async def renew_assignment(runtime_state: PlanResources, aid, days):
@@ -252,6 +285,8 @@ async def renew_assignment(runtime_state: PlanResources, aid, days):
         if expires <= datetime.fromisoformat(a.starts_at):
             raise Invalid("到期时间无效")
         a.expires_at = utc_timestamp(expires)
+        targets = await plan_clients(session, a.plan_id)
+    await runtime_state.wake_clients(targets)
 
 
 async def reset_usage(runtime_state: PlanResources, aid, key):
@@ -266,8 +301,12 @@ async def reset_usage(runtime_state: PlanResources, aid, key):
         ):
             raise Invalid("入站不属于套餐")
         usage = await get_usage(session, a.user_id, identity.id)
-        if usage.reset_sequence == usage.applied_reset_sequence:
-            usage.reset_sequence = new_id()
+        usage.reset_sequence = new_id()
+        usage.uplink = usage.downlink = usage.billed_bytes = usage.connections = 0
+        usage.period_start = utc_now()
+        usage.next_reset = None
+        usage.state = "active"
+    await runtime_state.wake_clients({cid})
 
 
 async def inbound_plan_usages(session: AsyncSession, cid, editor_ids):

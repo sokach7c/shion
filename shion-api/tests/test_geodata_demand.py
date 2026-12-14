@@ -1,13 +1,13 @@
 """GEO configuration delivery is demand-driven; manual operations remain explicit."""
 
 import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from sqlalchemy.orm import Session
 from support import MemoryCase, required_row
 
 from app.common.errors import Invalid
-from app.models import Client, Task, XrayVersion
+from app.models import Task
 from app.services.xray import geodata
 from app.services.xray import service as xray
 
@@ -92,41 +92,8 @@ class GeodataDemandTests(MemoryCase):
         self.assertIsNone(result["geodata"])
         config.assert_not_awaited()
 
-    async def test_fallback_skips_geodata_without_required_assets(self):
-        config, _, _ = self.exchange_mocks()
-        self.transport.call = AsyncMock(return_value=self.status())
-        await xray.sync(self.state, "1")
-        config.assert_not_awaited()
-        self.assertNotIn("/api/v1/operations/geodata", [call.args[2] for call in self.transport.call.await_args_list])
-        self.assertIn("/api/v1/xray/authorization", [call.args[2] for call in self.transport.call.await_args_list])
-
-    async def test_fallback_checks_publication_and_authorization_observations(self):
-        config, _, _ = self.exchange_mocks()
-        config.return_value = CONFIG
-        for source in ("publication", "observation"):
-            with self.subTest(source=source):
-                self.transport.call = AsyncMock(return_value=self.status())
-                self.state.geodata_sent.clear()
-                with Session(self.engine) as session:
-                    required_row(session, XrayVersion, "101").config = (
-                        '{"routing":{"rules":[{"ip":["geoip:cn"]}]}}' if source == "publication" else "{}"
-                    )
-                    session.commit()
-                self.state.observed["1"] = (
-                    time.monotonic(),
-                    {"geodata_needed": ["geoip"] if source == "observation" else []},
-                )
-                await xray.sync(self.state, "1")
-                calls = [
-                    call for call in self.transport.call.await_args_list if call.args[2] == "/api/v1/operations/geodata"
-                ]
-                self.assertEqual(len(calls), 1)
-                self.assertEqual(calls[0].args[3], {"action": "configure", "config": CONFIG})
-
     async def test_download_rpc_is_explicitly_forced(self):
-        with Session(self.engine) as session:
-            required_row(session, Client, "1").agent_address = "https://agent.example"
-            session.commit()
+        self.transport.peers["1"] = Mock()
         report = self.status(
             geodata={"files": {kind: {"refresh_id": "100", "state": "ready"} for kind in ("geoip", "geosite")}}
         )

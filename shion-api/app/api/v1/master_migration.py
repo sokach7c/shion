@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import base64
-
 from fastapi import APIRouter, Depends, Request
 
 import app.services.fleet.master_migration as _agent_master_migration
@@ -12,6 +10,7 @@ from app.schemas.clients import MasterMigrationStatus, MasterProbe
 from app.schemas.ids import ID
 from app.schemas.records import TaskCreated
 from app.schemas.response import ApiResponse
+from app.services.fleet.transport import bearer_token
 
 router = APIRouter(tags=["master-migration"], route_class=AuditedRoute, dependencies=[Depends(require_admin)])
 remote_router = APIRouter()
@@ -19,14 +18,9 @@ remote_router = APIRouter()
 
 @remote_router.post("/remote/master-probe")
 async def probe(master_migration: MasterMigrationStateDep, payload: MasterProbe, request: Request):
-    authorization = request.headers.get("authorization", "")
-    signature = await _agent_master_migration.sign_probe(
-        master_migration,
-        authorization,
-        payload.challenge,
-        payload.target_digest,
-    )
-    return {"signature": base64.b64encode(signature).decode()}
+    token = bearer_token(request.headers.get("authorization", ""))
+    await _agent_master_migration.verify_probe(master_migration, token, payload.target_digest)
+    return {"ok": True}
 
 
 @router.get(

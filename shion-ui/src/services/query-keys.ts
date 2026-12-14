@@ -87,6 +87,7 @@ export const queryKeys = {
   plans: {
     sourceIPs: (user: string, key: string, after: string) => ['plans', 'source-ips', user, key, after] as const,
     all: ['plans'] as const,
+    relayForwards: ['plans', 'relay-forwards'] as const,
     subscription: (assignmentId: string) => ['plans', 'subscription', assignmentId] as const,
     subscriptionLinks: (assignmentId: string) => ['plans', 'subscription-links', assignmentId] as const,
   },

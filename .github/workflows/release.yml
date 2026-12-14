@@ -1,13 +1,16 @@
 name: Release
 
-# 只在推送版本 tag（如 v1.1.1）时运行，不做单独的 CI 检查：发布前请在本地执行 ./scripts/check.sh。
-# tag 去掉前缀 v 后作为版本号：推送多架构镜像 DOCKER_REPO:<版本> 与 :latest，并创建附带部署包的 GitHub Release。
+# 手动触发发布主控部署包 shion.zip 与 shion.zip.sha256（不携带版本号，默认镜像为 DOCKER_REPO:latest）。
+# 仅打包部署模板（compose.yaml / compose.postgres.yaml / .env.example / setup.sh），与 Docker 镜像发布解耦。
 on:
-  push:
-    tags: ['v*.*.*']
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-bundle
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -16,37 +19,46 @@ jobs:
     permissions:
       contents: write
     env:
-      TAG: ${{ github.ref_name }}
-      IMAGE: ${{ vars.DOCKER_REPO }}
+      RELEASE_TAG: latest
+      IMAGE: ${{ vars.DOCKER_REPO || 'sokacho/shion' }}
     steps:
-      - name: Resolve version
-        run: |
-          if [[ ! $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "tag 必须形如 v1.2.3：$TAG" >&2
-            exit 1
-          fi
-          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
       - uses: actions/checkout@v6
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_TOKEN }}
-      - uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ env.VERSION }}
-            ${{ env.IMAGE }}:latest
-          build-args: |
-            VERSION=${{ env.VERSION }}
-            REVISION=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - run: scripts/build-release.sh "$VERSION" --output "$RUNNER_TEMP/dist" --image-repo "$IMAGE"
-      - run: gh release create "$TAG" "$RUNNER_TEMP"/dist/* --title "Shion $VERSION" --generate-notes
+      - name: Build deployment bundle
+        run: |
+          scripts/build-release.sh --output "$RUNNER_TEMP/dist" --image-repo "$IMAGE"
+          (cd "$RUNNER_TEMP/dist" && sha256sum -c shion.zip.sha256)
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(cut -d' ' -f1 "$RUNNER_TEMP/dist/shion.zip.sha256")
+          short_sha=$(git rev-parse --short HEAD)
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Shion 主控部署包（不含版本号，默认镜像 \`${IMAGE}:latest\`）。
+
+          - 构建提交：\`${short_sha}\`
+          - \`shion.zip\` SHA256：\`${sha}\`
+          - 包含文件：\`compose.yaml\`、\`compose.postgres.yaml\`、\`.env.example\`、\`setup.sh\`
+
+          ### 快速部署
+
+          \`\`\`sh
+          sha256sum -c shion.zip.sha256
+          unzip shion.zip && cd shion
+          ./setup.sh
+          docker compose pull && docker compose up -d
+          \`\`\`
+
+          升级直接执行 \`docker compose pull && docker compose up -d\`；如需固定版本可修改 \`.env\` 中的 \`SHION_IMAGE\`。
+          EOF
+
+          git tag -f "$RELEASE_TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$RELEASE_TAG" --force
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/dist/shion.zip" "$RUNNER_TEMP/dist/shion.zip.sha256" --clobber
+            gh release edit "$RELEASE_TAG" --draft=false --latest --title "Shion" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$RELEASE_TAG" "$RUNNER_TEMP/dist/shion.zip" "$RUNNER_TEMP/dist/shion.zip.sha256" \
+              --title "Shion" --latest --notes-file "$RUNNER_TEMP/notes.md"
+          fi

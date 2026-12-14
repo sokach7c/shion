@@ -181,6 +181,7 @@ def test_kernel_log_and_observatory_keys():
     data = editor()
     data["settings"]["observatory"].update(enabled=True, selector=["direct"], probeUrl="https://example.org")
     _, compiled = config.generate(data)
+    assert compiled["policy"]["levels"]["0"]["handshake"] == 8
     assert compiled["log"]["logLevel"] == "warning"
     assert "loglevel" not in compiled["log"]
     assert compiled["observatory"]["probeURL"] == "https://example.org"
@@ -208,6 +209,31 @@ def test_mux_resolved_protocol_and_immutable_resources(protocol):
         config.generate(data, resolved)
 
 
+@pytest.mark.parametrize("flow", ["xtls-rprx-vision", "xtls-rprx-vision-udp443"])
+def test_vision_rejects_mux_on_direct_and_resolved_outbounds(flow):
+    data = editor()
+    item = data["outbounds"][0]
+    item.update(
+        protocol="vless",
+        address="example.org",
+        security="tls",
+        secret="00000000-0000-4000-8000-000000000001",
+        flow=flow,
+    )
+    _, compiled = config.generate(data)
+    proxy = compiled["outbounds"][0]
+    assert proxy["settings"]["flow"] == flow
+    item["mux"]["enabled"] = True
+    with pytest.raises(Invalid, match="Vision 与 Mux"):
+        config.generate(data)
+
+    ref = {"kind": "inbound", "clientId": "2", "resourceId": "42"}
+    item.update(target=ref, flow="")
+    resolved = {"hashes": {}, "targets": {"proxy:" + config.target_key(ref): {"proxy": proxy}}}
+    with pytest.raises(Invalid, match="Vision 与 Mux"):
+        config.generate(data, resolved)
+
+
 def test_external_limits_short_circuit_expansion_and_utf8_envelope():
     with pytest.raises(ValidationError):
         Proxy.model_validate(
@@ -225,7 +251,7 @@ def test_external_limits_short_circuit_expansion_and_utf8_envelope():
     text = json.dumps({"name": "长" * 690000}, ensure_ascii=False)
     assert "长".encode() in pack({"config": text})
     check_payload(text, "a" * 64)
-    with pytest.raises(Invalid, match="加密通道"):
+    with pytest.raises(Invalid, match="WebSocket 帧限制"):
         check_payload("\\" * config.CONFIG_LIMIT, "a" * 64)
 
 

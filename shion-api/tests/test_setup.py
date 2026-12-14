@@ -21,7 +21,6 @@ from app.core.vault import VAULT_KEY_FILENAME, StorageCipher, configure, persist
 from app.models import Client, User
 from app.schemas.config import AppConfig, AuthConfig, DatabaseConfig, ServerConfig
 from app.schemas.persistent_settings import AccessSetting
-from app.services.fleet import transport
 from app.services.system import access, backups, setup
 from app.services.system.settings import write_setting
 
@@ -57,7 +56,7 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
         db = Database(config.database, config.server.data_dir)
         await db.initialize()
         resources = lifecycle.build_resources(config, db, configured_secret_key=secret_key)
-        with patch.object(transport.httpx, "AsyncClient", side_effect=_offline_client):
+        with patch.object(httpx, "AsyncClient", side_effect=_offline_client):
             initialized = await lifecycle.start_resources(resources)
         with patch.object(main, "setup_logger"), patch.object(main, "mount_frontend"):
             app = main.create_app(config)
@@ -228,8 +227,6 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 acme_file.parent.mkdir(parents=True, exist_ok=True)
                 acme_file.write_bytes(b"acme-vault-payload")
 
-                source_pub_key = res_a.transport.public_key
-
                 refused = await client_a.post(
                     "/api/v1/backups", json={"passphrase": "a" * 20}, headers={"X-CSRF-Token": csrf_a}
                 )
@@ -279,7 +276,7 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 upload.write_bytes(archive_bytes)
                 for step in ("_snapshot", "persist_secret_key"):
                     with (
-                        patch.object(transport.httpx, "AsyncClient", side_effect=_offline_client),
+                        patch.object(httpx, "AsyncClient", side_effect=_offline_client),
                         patch.object(setup, step, side_effect=OSError("disk failure")),
                         self.assertRaises(OSError),
                     ):
@@ -290,7 +287,7 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                     self.assertFalse(db_b.maintenance)
                     for name in ("fake-sites", "acme"):
                         self.assertTrue((db_b.data_dir / name / "sentinel").exists())
-                with patch.object(transport.httpx, "AsyncClient", side_effect=_offline_client):
+                with patch.object(httpx, "AsyncClient", side_effect=_offline_client):
                     restored = await client_b.post(
                         "/api/v1/setup/restore",
                         params={"public_url": "http://new-panel.example.com:29880"},
@@ -309,7 +306,6 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                 # Restored vault root secret is persisted in data_dir/vault.key and active in memory
                 self.assertTrue((db_b.data_dir / VAULT_KEY_FILENAME).is_file())
                 self.assertEqual(resolve_secret_key(db_b.data_dir, secret_b), secret_a)
-                self.assertEqual(res_b.transport.public_key, source_pub_key)
                 self.assertEqual(res_b.listener.public_url, "http://new-panel.example.com:29880")
                 self.assertEqual(res_b.listener.tls_map, {})
 
@@ -395,11 +391,16 @@ class SetupAndOnlineRestoreTests(SQLiteCase):
                         "config.yml",
                         yaml.safe_dump({"auth": {"secret_key": "a" * 36}}).encode(),
                     )
+                    backups.add_bytes(tar, "data/0.json", b"legacy reservation")
                     backups.add_bytes(tar, "postgresql.dump", b"PGDMPdummy")
                 encrypted = io.BytesIO()
                 writer = backups.EncryptedWriter(encrypted, PASSPHRASE)
                 writer.write(pg_buf.getvalue())
                 writer.finish()
+                legacy = self.root / "legacy.shionbak"
+                legacy.write_bytes(encrypted.getvalue())
+                restored = backups.restore(legacy, self.root / "legacy", 0, PASSPHRASE)
+                self.assertFalse((restored / "data/0.json").exists())
                 mismatch = await client.post("/api/v1/setup/restore", content=encrypted.getvalue())
                 self.assertEqual(mismatch.status_code, 422)
                 self.assertEqual(mismatch.json()["error_code"], "backup_engine_mismatch")

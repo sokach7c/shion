@@ -199,11 +199,10 @@ function TrafficSplit({ sample }: { sample: UsageSnapshot | undefined }) {
   );
 }
 
-/** 卡片与列表共用的节点状态：授权周期 → 节点启停与在线 → 重置 → 用量，以及计费读数与进度条色调。 */
+/** 卡片与列表共用的节点状态：授权周期 → 节点启停与在线 → 用量，以及计费读数与进度条色调。 */
 function nodeState(row: NodeRow) {
   const { node, usage, sample, period } = row;
   const active = periodStatus(period).active;
-  const resetPending = Boolean(sample && BigInt(sample.reset_sequence) < BigInt(sample.requested_reset_sequence));
   const hasSample = Boolean(sample?.reported_at);
   const label = !active
     ? periodStatus(period).label
@@ -211,15 +210,13 @@ function nodeState(row: NodeRow) {
       ? '节点暂停'
       : node.connected === false
         ? '节点离线'
-        : resetPending
-          ? '等待额度重置'
-          : !hasSample
-            ? '等待用量上报'
-            : usageStateMeta[usage.state].label;
+        : !hasSample
+          ? '等待用量上报'
+          : usageStateMeta[usage.state].label;
   const tint: Tint | null =
     !active || node.enabled === false
       ? null
-      : node.connected === false || resetPending
+      : node.connected === false
         ? 'amber'
         : !hasSample
           ? null
@@ -228,7 +225,7 @@ function nodeState(row: NodeRow) {
   const ratio = billed !== null && usage.limit > 0 ? billed / usage.limit : null;
   const barTone: keyof typeof toneVar | null =
     !active || node.enabled === false ? null : ratio === null || ratio < 0.75 ? 'teal' : ratio < 0.9 ? 'amber' : 'rose';
-  return { active, resetPending, hasSample, label, tint, billed, ratio, barTone, stale: hasSample && !usage.available };
+  return { active, hasSample, label, tint, billed, ratio, barTone, stale: hasSample && !usage.available };
 }
 
 function StatusLabel({ label, tint }: { label: string; tint: Tint | null }) {
@@ -253,7 +250,7 @@ export function NodeUsageCard({ row, index }: { row: NodeRow; index: number }) {
   const reduce = useReducedMotion();
   const { node, usage, sample, period, source } = row;
   const meta = sourceMeta[source];
-  const { resetPending, label, tint, billed, ratio, barTone, stale } = nodeState(row);
+  const { label, tint, billed, ratio, barTone, stale } = nodeState(row);
   const delay = Math.min(index, 8) * 0.05;
 
   return (
@@ -287,7 +284,6 @@ export function NodeUsageCard({ row, index }: { row: NodeRow; index: number }) {
       <div className="flex flex-col gap-3.5 px-5 pt-4 pb-4">
         <UsageMeter billed={billed} limit={usage.limit} ratio={ratio} tone={barTone} stale={stale} delay={delay} />
         <TrafficSplit sample={sample} />
-        {resetPending && <p className="text-12 text-amber">重置处理中，当前仍显示重置前的上报数据。</p>}
       </div>
       <dl className="mt-auto flex flex-col gap-1.5 border-t border-line-subtle px-5 py-3 text-12 tnum">
         <div className="flex items-center justify-between gap-3">
@@ -316,7 +312,7 @@ export function NodeUsageRow({ row, index }: { row: NodeRow; index: number }) {
   const reduce = useReducedMotion();
   const { node, usage, sample, period, source } = row;
   const meta = sourceMeta[source];
-  const { resetPending, label, tint, billed, ratio, barTone, stale } = nodeState(row);
+  const { label, tint, billed, ratio, barTone, stale } = nodeState(row);
   const unlimited = usage.limit === 0;
   const color = barTone ? `var(${toneVar[barTone]})` : 'var(--fg-4)';
   const width = unlimited ? 100 : ratio === null ? 0 : Math.max(ratio > 0 ? 2 : 0, Math.min(1, ratio) * 100);
@@ -405,7 +401,6 @@ export function NodeUsageRow({ row, index }: { row: NodeRow; index: number }) {
               .join(' · ')}
           </span>
         </div>
-        {resetPending && <p className="text-12 text-amber">重置处理中，当前仍显示重置前的上报数据。</p>}
       </div>
 
       <div className="hidden flex-col items-end gap-1 text-right md:flex">

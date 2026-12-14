@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
+import base64
+import gzip
 import time
 from typing import TYPE_CHECKING
 
 from loguru import logger
-from sqlalchemy import select
 
 import app.services.fleet.clients as _clients_service
 import app.services.system.geodata as _geodata_service
@@ -19,158 +18,14 @@ from app.models import XrayPublication
 from app.schemas.ids import canonical_id
 from app.services.fleet.transport import LIMIT, pack
 from app.services.xray import queries
-from app.services.xray.geodata import manual_download_pending, needed_kinds, requirements
+from app.services.xray.geodata import manual_download_pending, needed_kinds
 
 if TYPE_CHECKING:
     from app.services.xray.service import XrayState
 
 
-GEODATA_RESEND_SECONDS = 300
-
-
-FALLBACK_SYNC_SECONDS = 60
-
-
-def _geodata_due(state: XrayState, cid, geo_config, kinds=("geoip", "geosite")):
-    """需要下发 GEO 配置时返回下发记录，否则返回 None。
-
-    配置变化、WS 连接更换、最近观测未就绪或距上次下发超过间隔时重新下发；下发幂等。
-    """
-    digest = hashlib.sha256(json.dumps(geo_config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    peer = state.transport.peers.get(cid)
-    connection = id(peer) if peer else None
-    record = (digest, time.monotonic(), connection)
-    previous = state.geodata_sent.get(cid)
-    _, snapshot = state.observed.get(cid, (0, None))
-    if (
-        previous is None
-        or previous[0] != digest
-        or previous[2] != connection
-        or time.monotonic() - previous[1] >= GEODATA_RESEND_SECONDS
-        or snapshot is None
-        or not _geodata_service.agent_ready(snapshot, geo_config, kinds)
-    ):
-        return record
-    return None
-
-
 async def current_authorization(state: XrayState, cid):
-    _, snapshot = state.observed.get(cid, (0, {}))
-    revisions = {snapshot[key] for key in ("cached_revision", "applied_revision") if snapshot.get(key)}
-    return await authorization_service.authorization(state.authorization, cid, revisions=revisions)
-
-
-def fallback_due(state: XrayState, cid):
-    observed_at = state.observed.get(cid, (float("-inf"), None))[0]
-    attempted_at = state.fallback_sync_at.get(cid, float("-inf"))
-    return time.monotonic() - max(observed_at, attempted_at) >= FALLBACK_SYNC_SECONDS
-
-
-async def sync(state: XrayState, cid, *, manual=False, fallback=False):
-    from app.services.xray import service as operations
-
-    operation = operations.lock(state, cid)
-    if fallback and (operation.locked() or not fallback_due(state, cid)):
-        return
-    async with operation:
-        try:
-            client = await _clients_service.get(state.clients, cid)
-        except NotFound:
-            return
-        if not client.enabled:
-            return
-        if fallback:
-            if not fallback_due(state, cid):
-                return
-            state.fallback_sync_at[cid] = time.monotonic()
-        async with state.db.session() as session:
-            if await operations.busy(session, cid, allow_sync_task=manual):
-                return
-            p = await queries.latest(session, XrayPublication, cid)
-            force = await manual_download_pending(session, cid)
-            _, snapshot = state.observed.get(cid, (0, {}))
-            kinds = set(snapshot.get("geodata_needed", []))
-            revisions = {snapshot[key] for key in ("cached_revision", "applied_revision") if snapshot.get(key)}
-            publications = (
-                list(
-                    await session.scalars(
-                        select(XrayPublication).where(
-                            XrayPublication.client_id == cid, XrayPublication.id.in_(revisions)
-                        )
-                    )
-                )
-                if revisions
-                else []
-            )
-            if p:
-                publications.append(p)
-            for publication in publications:
-                version = await queries.version(session, cid, publication.version)
-                kinds.update(requirements(version.config, version.editor))
-        try:
-            grant = None
-            stage = "configure_geodata"
-            if kinds or force:
-                geo_config = await _geodata_service.agent_configuration(state.db, cid)
-                checked_kinds = [kind for kind in ("geoip", "geosite") if geo_config[kind + "_url"]] if force else kinds
-                geo_sent = _geodata_due(state, cid, geo_config, checked_kinds)
-                if geo_sent is not None:
-                    await state.transport.call(
-                        cid,
-                        "POST",
-                        "/api/v1/operations/geodata",
-                        {"action": "configure", "config": geo_config, **({"force": True} if force else {})},
-                        timeout=15,
-                    )
-                    state.geodata_sent[cid] = geo_sent
-            stage = "read_state"
-            status = await state.transport.call(cid, "GET", "/api/v1/xray", timeout=15)
-            await operations.observe(state, cid, status)
-            stage = "read_usage"
-            try:
-                usage = await state.transport.call(cid, "GET", "/api/v1/xray/authorization", timeout=15)
-                stage = "ingest_usage"
-                recovery = await authorization_service.ingest(state.authorization, cid, usage)
-                if recovery is not None:
-                    stage = "restore_ledger"
-                    await state.transport.call(cid, "POST", "/api/v1/xray/ledger-recovery", recovery, timeout=30)
-                    # Only the next durable usage report confirms recovery.
-                    return
-                stage = "compile_authorization"
-                grant = await operations.current_authorization(state, cid)
-                if usage.get("ledger_ack_supported") is True:
-                    grant = {**grant, "ledger_ack": usage["sequence"]}
-                stage = "apply_authorization"
-                await state.transport.call(cid, "POST", "/api/v1/xray/authorization", grant, timeout=30)
-            except ServiceError as exc:
-                operations.authorization_failed(state, cid, "rpc", stage, exc)
-                grant = None
-            except (ValueError, TypeError, KeyError) as exc:
-                operations.authorization_failed(state, cid, "rpc", stage, exc)
-                raise
-            else:
-                operations.authorization_recovered(state, cid, "rpc")
-            stage = "read_state"
-            status = await state.transport.call(cid, "GET", "/api/v1/xray", timeout=15)
-            stage = "observe_state"
-            await operations.observe(state, cid, status)
-
-            if grant:
-                # Re-read after observation so notifications reflect the current publication.
-                async with state.db.session() as session:
-                    notification = await operations.notification_in_session(session, cid, status)
-                if notification:
-                    stage = "notify_publication"
-                    await state.transport.call(cid, "POST", "/api/v1/xray/notify", notification, timeout=15)
-        except Exception as exc:
-            operations.sync_failed(state, cid, p.id if p else "", stage, exc)
-            # Mutation may have committed before a disconnect. Reconcile by reading first next time.
-            state.observed.pop(cid, None)
-            state.geodata_sent.pop(cid, None)
-        else:
-            state.failures.recovered((cid, "sync"))
-            if grant is not None:
-                state.sync_success[cid] = time.monotonic()
+    return await authorization_service.authorization(state.authorization, cid)
 
 
 async def notification_in_session(db, cid, snapshot):
@@ -196,17 +51,17 @@ async def notify_publication(state: XrayState, cid):
         return
     try:
         client = await _clients_service.get(state.clients, cid)
-        if not client.enabled or not (client.agent_address or cid in state.transport.peers):
-            return  # Outbound-only Agents receive notifications in their accounting response.
+        if cid not in state.transport.peers or not _clients_service.is_online(state.clients, client):
+            return
         seen, snapshot = state.observed.get(cid, (0, None))
         if time.monotonic() - seen > 35:
             snapshot = None
         async with state.db.session() as session:
             if await operations.busy(session, cid):
                 return
-            notification = await operations.notification_in_session(session, cid, snapshot)
-        if notification:
-            await state.transport.call(cid, "POST", "/api/v1/xray/notify", notification, timeout=10)
+            if not await operations.notification_in_session(session, cid, snapshot):
+                return
+        await state.transport.xray_wake(cid)
     except Exception as exc:
         # A lost notice has no execution semantics and must not mark a publication failed/unknown.
         logger.debug("发布通知等待重试 client_id={} error_type={}", cid, type(exc).__name__)
@@ -220,7 +75,6 @@ async def sync_route_targets(state: XrayState, cid):
     immediately while removed targets keep their existing grant until the caller
     applies and their next periodic sync revokes it.
     """
-    from app.services.xray import service as operations
     from app.services.xray.resources import requested
 
     if state.tasks.closing:
@@ -246,21 +100,20 @@ async def sync_route_targets(state: XrayState, cid):
                 target = await _clients_service.get(state.clients, target_id)
             except NotFound:
                 continue
-            if (
-                target.enabled
-                and _clients_service.is_online(state.clients, target)
-                and (
-                    target_id in state.transport.peers
-                    or (target.agent_address and target.connection_mode != "websocket")
-                )
-            ):
+            if target_id in state.transport.peers and _clients_service.is_online(state.clients, target):
                 reachable.append(target_id)
+
+        async def sync_target(target_id):
+            if await state.transport.xray_wake(target_id):
+                # Let the relay fetch its credentials before the caller pulls.
+                await asyncio.sleep(0.25)
+
         for index in range(0, len(reachable), 4):
             batch = reachable[index : index + 4]
             try:
                 async with asyncio.timeout(10):
                     await asyncio.gather(
-                        *(operations.sync(state, target_id) for target_id in batch),
+                        *(sync_target(target_id) for target_id in batch),
                         return_exceptions=True,
                     )
             except TimeoutError:
@@ -282,7 +135,7 @@ async def notify_pending(state: XrayState):
         return
     async with state.scan_lock:
         rows = await _clients_service.list_items(state.clients)
-        ids = [r["id"] for r in rows if r["online"] and (r["agent_address"] or r["id"] in state.transport.peers)]
+        ids = [r["id"] for r in rows if r["online"] and r["id"] in state.transport.peers]
         for index in range(0, len(ids), 4):
             await asyncio.gather(*(notify_publication(state, cid) for cid in ids[index : index + 4]))
 
@@ -291,8 +144,14 @@ async def pull_publication(state: XrayState, cid, payload):
     from app.services.xray import service as operations
 
     requested = payload.get("revision")
-    if set(payload) != {"revision"} or not isinstance(requested, str) or canonical_id(requested) != requested:
+    if (
+        set(payload) - {"revision", "encoding"}
+        or not isinstance(requested, str)
+        or canonical_id(requested) != requested
+    ):
         raise Invalid("发布编号无效")
+    if "encoding" in payload and payload["encoding"] != "gzip":
+        raise Invalid("发布编码无效")
     result: dict[str, object] = {"publication": None}
     if operations.lock(state, cid).locked():
         return result
@@ -305,14 +164,14 @@ async def pull_publication(state: XrayState, cid, payload):
                 return result
             version = await queries.version(session, cid, publication.version)
         # Fetches are read-only/retryable. Authorization travels independently.
-        body = {
-            "revision": publication.id,
-            "config_hash": version.digest,
-            "config": operations.wire_config(version.config),
-        }
-        # securechan-v1 adds a version byte, sequence and GCM tag (25 bytes).
-        if len(pack({"publication": body})) + 25 > LIMIT:
-            raise Invalid("发布载荷超过加密通道限制，请精简配置或授权")
+        body = {"revision": publication.id, "config_hash": version.digest}
+        config = operations.wire_config(version.config)
+        if payload.get("encoding") == "gzip" and len(raw := config.encode()) > 4096:
+            body["config_gzip"] = base64.b64encode(gzip.compress(raw, compresslevel=1)).decode("ascii")
+        else:
+            body["config"] = config
+        if len(pack({"publication": body})) > LIMIT:
+            raise Invalid("发布载荷超过 WebSocket 帧限制，请精简配置或授权")
         result["publication"] = body
     return result
 
@@ -341,11 +200,7 @@ async def exchange(state: XrayState, cid, payload):
     runtime = {**payload["state"], "geodata_needed": kinds}
     operation = operations.lock(state, cid)
     if operation.locked():
-        # _await_command waits WITH this lock held. Deliver/acknowledge its command
-        # without acquiring it, but never write the ledger or issue a competing grant.
-        return operations.command_response(
-            state.commands.get(cid), payload.get("receipt"), {"geodata": geo_config}, runtime
-        )
+        return {"geodata": geo_config}
     async with operation:
         # A request authenticated before deletion must not recreate its authorization row.
         client = await _clients_service.get(state.clients, cid)
@@ -353,41 +208,37 @@ async def exchange(state: XrayState, cid, payload):
             raise Conflict("客户端已停用", code="client_disabled")
         await operations.observe(state, cid, runtime)
         grant = None
-        recovery = None
-        authorization_error = ""
         authorization_code = ""
         stage = "ingest_usage"
         try:
-            recovery = await authorization_service.ingest(state.authorization, cid, payload.get("usage"))
+            if "usage" in payload:
+                try:
+                    await authorization_service.ingest(state.authorization, cid, payload["usage"])
+                except Conflict as exc:
+                    # Return a full grant so the Agent can realign with committed usage.
+                    operations.authorization_failed(state, cid, "agent_sync", stage, exc)
+                    authorization_code = exc.code
             stage = "compile_authorization"
-            if recovery is None:
-                grant = await operations.current_authorization(state, cid)
-                if payload.get("usage", {}).get("ledger_ack_supported") is True:
-                    grant = {**grant, "ledger_ack": payload["usage"]["sequence"]}
+            compiled = await operations.current_authorization(state, cid)
+            grant = compiled if authorization_code else authorization_service.negotiated_grant(compiled, payload)
         except (ServiceError, ValueError, TypeError, KeyError) as exc:
             operations.authorization_failed(state, cid, "agent_sync", stage, exc)
-            authorization_error = "授权或账本需要核对，管理通道仍可用"
             authorization_code = exc.code if isinstance(exc, ServiceError) else "invalid_authorization_report"
-        else:
-            if recovery is None:
-                operations.authorization_recovered(state, cid, "agent_sync")
+        if not authorization_code:
+            operations.authorization_recovered(state, cid, "agent_sync")
         result = {
             "authorization": grant,
-            "authorization_error": authorization_error,
+            "authorization_error": "授权或账本需要核对，管理通道仍可用" if authorization_code else "",
             "authorization_error_code": authorization_code,
             "geodata": geo_config,
         }
-        if recovery is not None:
-            result["ledger_recovery"] = recovery
-        command = state.commands.get(cid)
-        operations.command_response(command, payload.get("receipt"), result, runtime)
-        if grant and not command:
+        if grant:
             async with state.db.session() as session:
                 if not await operations.busy(session, cid, allow_sync_task=cid in state.manual_syncs):
                     notification = await operations.notification_in_session(session, cid, payload["state"])
                     if notification:
                         result["notification"] = notification
         # Nothing that can await/fail or discard the grant follows this point.
-        if grant is not None and recovery is None:
+        if grant is not None and not authorization_code:
             state.sync_success[cid] = time.monotonic()
         return result

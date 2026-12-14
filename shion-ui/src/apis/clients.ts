@@ -27,19 +27,6 @@ export type ClientLogFile = { name: string; size: number; active: boolean };
 export function mapClient(c: ClientRecord): ClientAsset {
   return {
     id: c.id,
-    tokenConflict: c.token_conflict
-      ? {
-          reason: c.token_conflict.reason,
-          detectedAt: c.token_conflict.detected_at,
-          incomingIp: c.token_conflict.incoming_ip,
-          existingIp: c.token_conflict.existing_ip,
-          incomingMachineId: c.token_conflict.incoming_machine_id ?? '',
-          incomingHostname: c.token_conflict.incoming_hostname ?? '',
-          incomingOs: c.token_conflict.incoming_os ?? '',
-          count: c.token_conflict.count,
-        }
-      : null,
-    boundMachineId: c.bound_machine_id ?? null,
     isFavorite: c.is_favorite,
     name: c.name,
     domain: c.domain ?? '',
@@ -64,8 +51,6 @@ export function mapClient(c: ClientRecord): ClientAsset {
     trafficCountMode: c.traffic_count_mode,
     enabled: c.enabled,
     maintenance: c.maintenance,
-    connectionMode: c.connection_mode,
-    agentAddress: c.agent_address ?? '',
     showIpv6: c.show_ipv6,
     hostname: c.hostname ?? '',
     os: c.os_name ?? '',
@@ -115,8 +100,6 @@ function payload(c: ClientConfig) {
     traffic_count_mode: c.trafficCountMode,
     enabled: c.enabled,
     maintenance: c.maintenance,
-    connection_mode: c.connectionMode,
-    agent_address: c.agentAddress || null,
     show_ipv6: c.showIpv6,
   };
 }
@@ -186,17 +169,4 @@ export function deleteClientLogFileApi(id: string, name: string) {
 
 export async function rotateClientTokenApi(id: string) {
   return mapClient(await requestClient.post<ClientRecord>(`/clients/${id}/token/rotate`));
-}
-
-export async function unbindClientMachineApi(id: string, machineId?: string) {
-  return mapClient(
-    await requestClient.post<ClientRecord>(
-      `/clients/${id}/machine/unbind`,
-      machineId ? { machine_id: machineId } : undefined,
-    ),
-  );
-}
-
-export async function clearClientTokenConflictApi(id: string) {
-  return mapClient(await requestClient.del<ClientRecord>(`/clients/${id}/token-conflict`));
 }

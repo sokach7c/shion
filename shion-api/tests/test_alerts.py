@@ -1,5 +1,6 @@
 """Rule revisions, state transitions, safe templates and durable notification integration."""
 
+import asyncio
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -88,7 +89,6 @@ class AlertTests(MonitoringCase):
 
         saved = await monitoring_settings.update_probes(self.metrics, ProbeSettings(province="bj"))
         self.revision = (await self.dispatch("sync"))["config_revision"]
-        await self.dispatch("applied", config_revision=self.revision, status="applied")
         await self.rule(metric="probe.rtt")
         tags = {"province": "bj", "operator": "ct", "engine": "tcp_connect", "target_revision": saved["revision"]}
         await self.report([self.point("probe.rtt", "95", tags=tags)])
@@ -209,32 +209,33 @@ class AlertTests(MonitoringCase):
         await self.evaluate(0)  # No new sample; cannot double-fire.
         await service.notifications(self.alerts)
         await service.notifications(self.alerts)
+        await asyncio.gather(*self.resources.notifications.pending_tasks)
         async with self.db.session() as session:
             event = (await session.scalars(select(AlertEvent))).one()
             event_id = event.id
             self.assertEqual(event.status, "firing")
             notice = (await session.scalars(select(Notification))).one()
             self.assertEqual(notice.title, "High: monitor")
-            self.assertTrue(notice.task_id)
-            self.assertEqual(await session.scalar(select(func.count()).select_from(Task)), 1)
-        self.launch.assert_called_once()
-        # Mark the trigger externally confirmed; a real Bark call is deliberately absent.
-        async with self.db.session(write=True) as session:
-            notice = (await session.scalars(select(Notification))).one()
-            notice.sent_at = self.at.isoformat()
+            self.assertEqual(notice.delivery_status, "sent")
+            self.assertIsNotNone(notice.sent_at)
+            self.assertIsNone(await session.scalar(select(Task)))
+        self.post.assert_awaited_once()
         await self.sample("30", 3)
         await self.evaluate(3)
         await service.notifications(self.alerts)
         await service.notifications(self.alerts)
+        await asyncio.gather(*self.resources.notifications.pending_tasks)
         detail = await service.event_detail(self.alerts, event_id)
         EventRecord.model_validate(detail)
         self.assertEqual(detail["status"], "recovered")
         self.assertEqual(detail["recovery_value"], "30")
         self.assertEqual(detail["trigger_delivery"]["status"], "sent")
-        self.assertEqual(detail["recovery_delivery"]["status"], "pending")
+        self.assertEqual(detail["recovery_delivery"]["status"], "sent")
+        self.assertNotIn("task_id", detail["trigger_delivery"])
+        self.assertEqual(self.post.await_count, 2)
         async with self.db.session() as session:
             self.assertEqual(await session.scalar(select(func.count()).select_from(Notification)), 2)
-            self.assertEqual(await session.scalar(select(func.count()).select_from(Task)), 2)
+            self.assertEqual(await session.scalar(select(func.count()).select_from(Task)), 0)
             stored = await session.get(AlertRule, rule["id"])
             assert stored is not None
             self.assertEqual(stored.threshold, Decimal(80))
@@ -309,7 +310,15 @@ class AlertTests(MonitoringCase):
             self.assertEqual(await session.scalar(select(func.count()).select_from(AlertState)), 0)
             self.assertEqual((await session.scalars(select(AlertEvent))).one().status, "closed")
 
-    async def test_recovery_waits_for_trigger_task_and_suppression_is_durable(self):
+    async def test_recovery_waits_for_trigger_and_suppression_is_durable(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delay(*args):
+            started.set()
+            await release.wait()
+            return {"code": 200}
+
+        self.post.side_effect = delay
         await self.rule()
         await notifications.save_settings(
             self.resources.notifications, {"bark_enabled": True, "bark_key": "offline-key"}
@@ -317,15 +326,11 @@ class AlertTests(MonitoringCase):
         await self.sample("90", 0)
         await self.evaluate(0)
         await service.notifications(self.alerts)
+        await asyncio.wait_for(started.wait(), 1)
         await self.sample("20", 3)
         await self.evaluate(3)
-        for task_status in ("pending", "running"):
-            async with self.db.session(write=True) as session:
-                task = (await session.scalars(select(Task))).one()
-                task.status = task_status
-            with patch.object(service, "logger") as log:
-                await service.notifications(self.alerts)
-                self.assertEqual(log.debug.call_args.args[-1], task_status)
+        await service.notifications(self.alerts)
+        self.post.assert_awaited_once()
         async with self.db.session() as session:
             self.assertEqual(await session.scalar(select(func.count()).select_from(Notification)), 1)
             self.assertFalse((await session.scalars(select(AlertEvent))).one().recovery_processed)
@@ -333,6 +338,9 @@ class AlertTests(MonitoringCase):
         with patch.object(service, "logger") as log:
             await service.notifications(self.alerts)
             self.assertEqual(log.info.call_args.args[-1], "channel_disabled")
+        release.set()
+        await asyncio.gather(*self.resources.notifications.pending_tasks)
+        self.post.assert_awaited_once()
         async with self.db.session() as session:
             self.assertEqual(await session.scalar(select(func.count()).select_from(Notification)), 2)
             self.assertTrue((await session.scalars(select(AlertEvent))).one().recovery_processed)
@@ -357,7 +365,7 @@ class AlertTests(MonitoringCase):
             ).one()
             self.assertTrue(event.recovery_processed)
             self.assertEqual(notice.suppressed_reason, "trigger_suppressed")
-            self.assertIsNone(notice.task_id)
+            self.assertEqual(notice.delivery_status, "suppressed")
 
 
 class TemplateTests(TestCase):

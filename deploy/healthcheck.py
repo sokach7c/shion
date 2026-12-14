@@ -1,7 +1,6 @@
 """Probe the single local listener health endpoint over HTTP or TLS."""
 
 import asyncio
-import os
 import sys
 from urllib.parse import urlsplit
 
@@ -14,7 +13,7 @@ async def _check():
     from app.schemas.persistent_settings import AccessSetting
     from app.services.system.settings import read_setting
 
-    config = load_config(os.environ.get("SHION_CONFIG", "/app/shion-api/config.yml"))
+    config = load_config()
     host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(config.server.listen, config.server.listen)
     try:
         await probe(host, config.server.port)

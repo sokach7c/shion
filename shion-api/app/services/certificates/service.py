@@ -70,7 +70,6 @@ class CertificateState:
     def __init__(self, db, clients: ClientState, tasks: TaskState, xray: XrayState, listener: ListenerState):
         self.db, self.clients, self.tasks, self.xray = db, clients, tasks, xray
         self.locks = WeakValueDictionary()
-        self.receipt_cursor = "1"
         self.listener = listener
         self.fake_sites: FakeSiteState | None = None
         clients.removal_guards.append(protect_client_removal)
@@ -106,7 +105,7 @@ class CertificateState:
 async def enqueue_issue(state: CertificateState, cid, actor=None, log=None):
     async with state.db.session() as session:
         c = await get(session, cid)
-        await idle(session, cid, deploying=False)
+        await idle(session, cid)
         if c.source not in ("acme", "self_signed"):
             raise Conflict("仅 ACME 和本地自签名证书支持签发")
     return await queue(state, "certificates.issue", cid, {"certificate_id": cid}, actor, log)
@@ -317,35 +316,10 @@ async def protect_client_removal(db: AsyncSession, cid):
         raise Conflict("请先解除客户端证书部署目标")
     if await db.scalar(
         select(CertificateExecution.id).where(
-            CertificateExecution.client_id == cid, CertificateExecution.status.in_(["pending", "running", "unknown"])
+            CertificateExecution.client_id == cid, CertificateExecution.status.in_(ACTIVE)
         )
     ):
-        raise Conflict("请先核对客户端证书部署回执")
-
-
-async def reconcile_pending(state: CertificateState):
-
-    async with state.db.session() as session:
-        rows = list(
-            (
-                await session.execute(
-                    select(CertificateExecution.id, CertificateExecution.client_id, CertificateVersion.certificate_id)
-                    .join(CertificateVersion, CertificateVersion.id == CertificateExecution.version_id)
-                    .where(CertificateExecution.status == "unknown")
-                    .order_by(CertificateExecution.id <= state.receipt_cursor, CertificateExecution.id)
-                    .limit(4)
-                )
-            ).all()
-        )
-    for eid, client_id, cert_id in rows:
-        state.receipt_cursor = eid
-        if state.clients.operation_locks.get(client_id) and state.clients.operation_locks[client_id].locked():
-            continue
-        try:
-            async with asyncio.timeout(15):
-                await reconcile(state, cert_id, eid)
-        except Exception:
-            logger.debug("证书回执尚未确认：执行={}", eid)
+        raise Conflict("客户端证书部署尚未完成")
 
 
 async def renew_master_listener(state: CertificateState, cid):

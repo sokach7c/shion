@@ -57,10 +57,9 @@ class DeliveryRecord(Record):
     body: str
     resource: str | None
     target_id: str | None
-    task_id: str | None
     read_at: str | None = None
     sent_at: str | None
-    delivery_status: str
+    delivery_status: Literal["pending", "sent", "failed", "suppressed"]
     delivery_reason: str | None
     suppressed_reason: str | None
 
@@ -83,6 +82,10 @@ class NotificationInbox(BaseModel):
     task_errors: list[TaskRecord]
     active_tasks: list[TaskRecord]
     issues: list[SystemIssue]
+
+
+class NotificationTestResult(BaseModel):
+    message: str
 
 
 class NotificationSettings(BaseModel):

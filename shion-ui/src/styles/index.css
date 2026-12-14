@@ -210,7 +210,6 @@ html[data-theme='light'] {
   --text-28--letter-spacing: -0.02em;
 
   --ease-out: var(--ease-out);
-  --ease-in-out: var(--ease-in-out);
 }
 
 @layer base {
@@ -242,6 +241,11 @@ html[data-theme='light'] {
   ::after {
     border-color: var(--line-subtle);
   }
+  /* 抑制浏览器默认焦点框（例如 Esc / Enter 后 html[data-focus-quiet] 下 Chrome 的蓝色 outline）；
+   * 置于 @layer base 中，不覆盖下方键盘导航焦点框及 Tailwind focus-visible:outline-* 工具类。 */
+  :focus-visible {
+    outline: none;
+  }
   :root:not([data-focus-quiet])
     :focus-visible:not(
       input,
@@ -261,8 +265,6 @@ html[data-theme='light'] {
 }
 
 @layer components {
-  /* Column sizing for the People grid. The last column soaks up the remaining
-   * container width so the table always fills the viewport without gaps. */
   /* Generic management grid: the scroll port is a size container so the
    * table can fill it (see `gridTableStyle`). */
   .data-grid {
@@ -270,33 +272,6 @@ html[data-theme='light'] {
   }
   .data-grid-table {
     table-layout: fixed;
-  }
-  .people-grid {
-    container: people-grid / inline-size;
-  }
-  .people-grid-table {
-    --w-person: 188px;
-    --w-company: 172px;
-    --w-role: 124px;
-    --w-warmth: 92px;
-    --w-known: 96px;
-    --w-touch: 136px;
-    --w-core: calc(
-      var(--w-person) + var(--w-company) + var(--w-role) + var(--w-warmth) + var(--w-known) + var(--w-touch)
-    );
-    --w-next: max(200px, calc(100cqw - var(--w-core)));
-    width: calc(var(--w-core) + var(--w-next));
-    table-layout: fixed;
-  }
-  @container people-grid (min-width: 1120px) {
-    .people-grid-table {
-      --w-person: 208px;
-      --w-company: 184px;
-      --w-role: 124px;
-      --w-warmth: 96px;
-      --w-known: 100px;
-      --w-touch: 148px;
-    }
   }
   .sheet-in {
     animation: sheet-in 0.24s cubic-bezier(0.32, 0.72, 0, 1);
@@ -355,10 +330,6 @@ html[data-theme='light'] {
   color: var(--fg-3);
 }
 
-@utility scroll-fade-b {
-  mask-image: linear-gradient(#000 calc(100% - 32px), transparent);
-}
-
 /* Hue-driven monogram chip: set --mono-h on the element. */
 @utility monogram {
   background: light-dark(oklch(0.93 0.04 var(--mono-h)), oklch(0.31 0.055 var(--mono-h)));
@@ -378,19 +349,6 @@ html[data-theme='light'] {
 @utility live-dot {
   background: var(--accent);
   animation: live-pulse var(--dur-pulse) cubic-bezier(0.4, 0, 0.2, 1) infinite;
-}
-
-@utility sheen {
-  position: relative;
-  overflow: hidden;
-  &::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    width: 40%;
-    background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.35), transparent);
-    animation: sheen-slide 2.4s var(--ease-in-out) infinite;
-  }
 }
 
 @utility popover-in {
@@ -543,11 +501,6 @@ html[data-theme='light'] {
   animation: line-draw 0.7s var(--ease-out) forwards;
 }
 
-/* Text that swaps in place (e.g. autonomy descriptions) un-blurs as it fades in. */
-@utility blur-fade-in {
-  animation: blur-fade-in 0.28s var(--ease-out) both;
-}
-
 /* Centered modal: owns its transform so the entrance can scale around the midpoint. */
 @utility dialog-in {
   transform: translate(-50%, -50%);
@@ -574,30 +527,6 @@ html[data-theme='light'] {
   }
 }
 
-/* Slow rotation for decorative orbits; set --spin-dur (default 120s). */
-@utility orbit-spin {
-  transform-box: view-box;
-  transform-origin: center;
-  animation: orbit-spin var(--spin-dur, 120s) linear infinite;
-}
-/* Gentle vertical drift for floating cover cards; set --float-delay to stagger. */
-@utility float-y {
-  animation: float-y 7s var(--ease-in-out) var(--float-delay, 0s) infinite alternate;
-}
-
-@keyframes orbit-spin {
-  to {
-    rotate: 360deg;
-  }
-}
-@keyframes float-y {
-  from {
-    translate: 0 -4px;
-  }
-  to {
-    translate: 0 4px;
-  }
-}
 @keyframes live-pulse {
   0% {
     box-shadow: 0 0 0 0 color-mix(in oklab, var(--accent) 55%, transparent);
@@ -605,14 +534,6 @@ html[data-theme='light'] {
   70%,
   100% {
     box-shadow: 0 0 0 5px color-mix(in oklab, var(--accent) 0%, transparent);
-  }
-}
-@keyframes sheen-slide {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(300%);
   }
 }
 @keyframes pop-in {
@@ -698,16 +619,6 @@ html[data-theme='light'] {
     opacity: 0;
   }
 }
-@keyframes blur-fade-in {
-  0% {
-    opacity: 0;
-    filter: blur(4px);
-  }
-  100% {
-    opacity: 1;
-    filter: blur(0);
-  }
-}
 @keyframes dialog-in {
   0% {
     opacity: 0;
@@ -749,10 +660,7 @@ html[data-theme='light'] {
 
 @media (prefers-reduced-motion: reduce) {
   .live-dot,
-  .sheen::after,
   .roll-strip,
-  .orbit-spin,
-  .float-y,
   .map-ping,
   .star-pop,
   .star-drop {

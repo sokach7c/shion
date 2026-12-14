@@ -86,9 +86,8 @@ class RuleRecord(RuleInput):
 
 
 class AlertDelivery(BaseModel):
-    status: Literal["pending", "running", "sent", "failed", "interrupted", "suppressed", "unknown", "not_applicable"]
+    status: Literal["pending", "sent", "failed", "suppressed", "unknown", "not_applicable"]
     reason: str | None
-    task_id: ID | None
     sent_at: str | None
 
 

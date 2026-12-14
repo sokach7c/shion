@@ -137,16 +137,7 @@ async def retire(state: HistoryState, policy: HistorySettings):
                     | ((AlertEvent.status == "recovered") & AlertEvent.recovery_processed.is_(False)),
                 )
                 .exists(),
-                (
-                    Notification.sent_at.is_not(None)
-                    | Notification.suppressed_reason.is_not(None)
-                    | select(Task.id).where(Task.id == Notification.task_id, cancelled).exists()
-                ),
-                ~select(Task.id)
-                .where(
-                    Task.id == Notification.task_id, Task.status.in_(["pending", "running", "interrupted"]), ~cancelled
-                )
-                .exists(),
+                Notification.delivery_status != "pending",
             ],
         )
         child_tasks = Task.__table__.alias("child_tasks")
@@ -157,7 +148,6 @@ async def retire(state: HistoryState, policy: HistorySettings):
             [
                 Task.finished_at < events,
                 (Task.status.in_(["succeeded", "failed"]) & (Task.kind != "agent.master-url")) | cancelled,
-                ~select(Notification.id).where(Notification.task_id == Task.id).exists(),
                 ~select(child_tasks.c.id).where(child_tasks.c.parent_id == Task.id).exists(),
                 ~select(XrayPublication.id).where(XrayPublication.log_id == Task.log_id).exists(),
             ],

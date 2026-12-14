@@ -11,6 +11,7 @@ import type { XrayConfig, XrayInbound, XrayOutbound } from '@/services/xray/type
 /** Both editors represent the same saved client configurations and publications. */
 export async function invalidateXrayViews(cache: QueryClient, ids?: string[]) {
   await Promise.all([
+    cache.invalidateQueries({ queryKey: queryKeys.plans.relayForwards }),
     ...(ids?.length
       ? ids.map((id) => cache.invalidateQueries({ queryKey: queryKeys.clients.detail(id) }))
       : [cache.invalidateQueries({ queryKey: queryKeys.clients.all })]),
@@ -24,9 +25,19 @@ export function xrayQueryOptions(id: string) {
   });
 }
 
-/** Polls the client's version state; the React Query cache is the only copy of it. */
+/** Polls the client's version state while busy or publishing; otherwise stays idle until invalidated. */
 export function useXrayQuery(serverId: string) {
-  return useQuery({ ...xrayQueryOptions(serverId), refetchInterval: 3000 });
+  return useQuery({
+    ...xrayQueryOptions(serverId),
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      const active = Boolean(
+        data?.busy || (data?.publication && ['pending', 'applying'].includes(data.publication.status)),
+      );
+      return active ? 3000 : false;
+    },
+    refetchIntervalInBackground: false,
+  });
 }
 
 export function useXrayConfig(serverId: string) {

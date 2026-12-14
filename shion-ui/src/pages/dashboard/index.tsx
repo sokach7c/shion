@@ -72,7 +72,7 @@ function Legend() {
 export default function DashboardPage() {
   const live = useLiveClientsState();
   const servers = live.clients;
-  const { plans, users, userPlans: assignments } = usePlans(5000).data;
+  const { plans, users, userPlans: assignments } = usePlans().data;
   const { origin } = useClientLocation();
   const [view, setView] = useState<NetworkView>('bandwidth');
   // 24 小时网卡流量：5 分钟增量（与客户端详情共用缓存）；同时用于今日时间轴与城市今日流量

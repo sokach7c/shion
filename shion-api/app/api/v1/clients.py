@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import binascii
 import shlex
 from typing import Literal
 
-from cryptography.exceptions import InvalidTag
 from fastapi import APIRouter, Depends, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, Response
 
@@ -34,12 +32,12 @@ from app.schemas.clients import (
     ClientFlags,
     ClientUpdate,
     LogAction,
-    MachineBindingRequest,
 )
 from app.schemas.ids import ID
 from app.schemas.records import TaskCreated
 from app.schemas.response import ApiResponse
 from app.services.fleet import installation as agent_installation
+from app.services.fleet.transport import bearer_token
 
 router = APIRouter(tags=["clients"], route_class=AuditedRoute, dependencies=[Depends(require_admin)])
 remote_router = APIRouter(prefix="/remote")
@@ -108,21 +106,16 @@ async def script(public_origin: OriginDep):
 async def bootstrap(
     bootstrap_slots: BootstrapSlotsDep,
     clients: ClientsStateDep,
-    transport: TransportDep,
     storage: StorageStateDep,
     request: Request,
     public_origin: OriginDep,
     arch: Literal["amd64", "arm64"] = Query(...),
     format: Literal["json", "shell"] = Query("json"),
 ):
-    authorization = request.headers.get("authorization", "")
-    if not authorization.startswith("Bearer "):
-        raise ServiceError("缺少接入凭据", status_code=401, code="agent_credentials_required")
+    token = bearer_token(request.headers.get("authorization", ""))
     async with bootstrap_slots:
         async with asyncio.timeout(30):
-            result = await agent_installation.bootstrap(
-                clients, storage, transport.public_key, authorization[7:], public_origin, arch
-            )
+            result = await agent_installation.bootstrap(clients, storage, token, public_origin, arch)
     if format == "shell":
         return Response(agent_installation.shell_bootstrap(result), media_type="text/plain")
     return JSONResponse(result)
@@ -131,26 +124,6 @@ async def bootstrap(
 @remote_router.websocket("/ws")
 async def websocket(transport: TransportDep, socket: WebSocket):
     await transport.websocket(socket)
-
-
-async def _handle_remote_report(transport: TransportDep, request: Request, kind: str) -> Response:
-    try:
-        data, headers = await transport.report(request, kind)
-    except (ValueError, KeyError, InvalidTag, binascii.Error):
-        raise ServiceError("上报格式或加密校验失败", status_code=400, code="invalid_agent_report") from None
-    except TimeoutError:
-        raise ServiceError("上报超时", status_code=408, code="agent_report_timeout") from None
-    return Response(data, headers=headers, media_type="application/octet-stream")
-
-
-@remote_router.post("/heartbeat")
-async def report(transport: TransportDep, request: Request):
-    return await _handle_remote_report(transport, request, "heartbeat")
-
-
-@remote_router.post("/disconnect")
-async def disconnect_push(transport: TransportDep, request: Request):
-    return await _handle_remote_report(transport, request, "disconnect")
 
 
 @router.get("/clients/{client_id}/agent-upgrade", response_model=ApiResponse[dto.AgentUpgradeInfo])
@@ -201,14 +174,3 @@ async def clear_logs(xray: XrayStateDep, client_id: ID, payload: LogAction):
 @router.post("/clients/{client_id}/token/rotate", response_model=ApiResponse[dto.ClientRecord])
 async def rotate_token(clients: ClientsStateDep, client_id: ID):
     return ok(await _clients_service.rotate_token(clients, client_id))
-
-
-@router.post("/clients/{client_id}/machine/unbind", response_model=ApiResponse[dto.ClientRecord])
-async def unbind_machine(clients: ClientsStateDep, client_id: ID, payload: MachineBindingRequest | None = None):
-    target = payload.machine_id if payload is not None else None
-    return ok(await _clients_service.unbind_machine(clients, client_id, machine_id=target))
-
-
-@router.delete("/clients/{client_id}/token-conflict", response_model=ApiResponse[dto.ClientRecord])
-async def clear_token_conflict(clients: ClientsStateDep, client_id: ID):
-    return ok(await _clients_service.dismiss_token_conflict(clients, client_id))

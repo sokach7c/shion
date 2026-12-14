@@ -31,7 +31,7 @@ export type XhttpMode = 'auto' | 'packet-up' | 'stream-up' | 'stream-one';
 
 export type SniffTarget = (typeof SNIFF_TARGETS)[number];
 
-export type DomainStrategy = 'AsIs' | 'UseIP' | 'UseIPv4' | 'UseIPv6';
+export type DomainStrategy = 'AsIs' | 'UseIP' | 'UseIPv4' | 'UseIPv6' | 'UseIPv4v6' | 'UseIPv6v4';
 
 export type Transport = { network: Network; path: string; host: string; serviceName: string; mode: XhttpMode };
 
@@ -122,6 +122,23 @@ export type ResourceTarget = {
   resourceId: string;
 };
 
+export type ForwardNetwork = 'tcp' | 'udp' | 'tcp,udp';
+
+export type ForwardTargetType = 'inbound' | 'custom';
+
+export type PortForward = {
+  id: string;
+  remark: string;
+  enable: boolean;
+  listen: string;
+  port: number | null;
+  network: ForwardNetwork;
+  targetType: ForwardTargetType;
+  targetInbound: ResourceTarget | null;
+  targetAddress: string;
+  targetPort: number | null;
+};
+
 export type RoutingRule = {
   userIds?: string[];
   outboundTarget?: ResourceTarget | null;
@@ -140,7 +157,19 @@ export type RoutingRule = {
 
 export type XraySettings = {
   routingStrategy: 'AsIs' | 'IPIfNonMatch' | 'IPOnDemand';
-  freedomStrategy: '' | 'AsIs' | 'UseIP' | 'UseIPv4' | 'UseIPv6' | 'ForceIP' | 'ForceIPv4' | 'ForceIPv6';
+  freedomStrategy:
+    | ''
+    | 'AsIs'
+    | 'UseIP'
+    | 'UseIPv4'
+    | 'UseIPv6'
+    | 'UseIPv4v6'
+    | 'UseIPv6v4'
+    | 'ForceIP'
+    | 'ForceIPv4'
+    | 'ForceIPv6'
+    | 'ForceIPv4v6'
+    | 'ForceIPv6v4';
   logLevel: 'debug' | 'info' | 'warning' | 'error' | 'none';
   accessLog: boolean;
   maskAddress: '' | 'quarter' | 'half' | 'full';
@@ -171,6 +200,7 @@ export type XraySettings = {
 
 export type XrayConfig = {
   inbounds: XrayInbound[];
+  forwards: PortForward[];
   outbounds: XrayOutbound[];
   rules: RoutingRule[];
   settings: XraySettings;
@@ -180,14 +210,14 @@ export type FieldError = { field: string; message: string };
 
 /** 新建及手动重置的 Xray 配置默认值：编辑器保存前的初始值。 */
 export const defaultSettings: XraySettings = {
-  routingStrategy: 'AsIs',
+  routingStrategy: 'IPIfNonMatch',
   freedomStrategy: '',
   logLevel: 'warning',
   accessLog: false,
   maskAddress: '',
   dnsLog: false,
   dnsStrategy: 'UseIP',
-  dnsServers: '[\n  "https+local://1.1.1.1/dns-query",\n  "localhost"\n]',
+  dnsServers: '[\n  "localhost",\n  "https+local://1.1.1.1/dns-query"\n]',
   dnsHosts: '{}',
   dnsDisableCache: false,
   dnsDisableFallback: false,
@@ -246,13 +276,20 @@ export function outboundDefaults(
 
 /** 内置 direct / block 出站。 */
 export const baseOutbounds = (): XrayOutbound[] => [
-  outboundDefaults({ id: 'out-direct', tag: 'direct', protocol: 'freedom', domainStrategy: 'UseIP', remark: '直连' }),
+  outboundDefaults({
+    id: 'out-direct',
+    tag: 'direct',
+    protocol: 'freedom',
+    domainStrategy: 'UseIPv4v6',
+    remark: '直连',
+  }),
   outboundDefaults({ id: 'out-block', tag: 'block', protocol: 'blackhole', remark: '阻断' }),
 ];
 
 /** 新登记的服务器：仅 direct / block 出站与内置阻断规则，入站为空。 */
 export const defaultXrayConfig = (): XrayConfig => ({
   inbounds: [],
+  forwards: [],
   outbounds: baseOutbounds(),
   rules: [],
   settings: defaultSettings,

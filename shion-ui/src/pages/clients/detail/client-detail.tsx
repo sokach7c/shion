@@ -25,6 +25,9 @@ const InboundsView = lazy(() =>
 const OutboundsView = lazy(() =>
   import('@/pages/clients/detail/xray/outbounds/outbounds-view').then((module) => ({ default: module.OutboundsView })),
 );
+const ForwardsView = lazy(() =>
+  import('@/pages/clients/detail/xray/forwards-view').then((module) => ({ default: module.ForwardsView })),
+);
 const RoutingView = lazy(() =>
   import('@/pages/clients/detail/xray/routing-view').then((module) => ({ default: module.RoutingView })),
 );
@@ -50,6 +53,7 @@ type Neighbor = Nav['prev'];
 const xrayViews = {
   inbounds: InboundsView,
   outbounds: OutboundsView,
+  forwards: ForwardsView,
   routing: RoutingView,
   settings: SettingsView,
   config: ConfigView,

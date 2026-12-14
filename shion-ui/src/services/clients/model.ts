@@ -1,8 +1,6 @@
 import type { PresetColor, Tint } from '@/constants/tint';
 import type { presentClient } from '@/services/clients/display';
 
-export type ConnectionMode = 'auto' | 'websocket' | 'http' | 'pull';
-
 export type Currency = 'USD' | 'CNY' | 'EUR';
 
 export type BillingCycle = 'month' | 'quarter' | 'year';
@@ -23,8 +21,6 @@ export type ClientConfig = {
   purchaseDate: string | null;
   expiresAt: string;
   autoRenew: boolean;
-  connectionMode: ConnectionMode;
-  agentAddress: string;
   showIpv6: boolean;
   enabled: boolean;
   trafficLimitBytes: string | null;
@@ -36,20 +32,7 @@ export type ClientConfig = {
   sortOrder: number;
 };
 
-export type TokenConflictInfo = {
-  reason: 'machine_mismatch' | 'live_session';
-  detectedAt: string;
-  incomingIp: string;
-  existingIp: string;
-  incomingMachineId: string;
-  incomingHostname: string;
-  incomingOs: string;
-  count: number;
-};
-
 export type ClientAsset = ClientConfig & {
-  tokenConflict: TokenConflictInfo | null;
-  boundMachineId: string | null;
   id: string;
   isFavorite: boolean;
   status: ClientStatus;
@@ -90,13 +73,6 @@ export type ClientEvent = {
 
 export type Client = ReturnType<typeof presentClient>;
 
-export const connectionModeLabels: Record<ConnectionMode, string> = {
-  auto: '自动 · 优先 WebSocket',
-  websocket: '仅 WebSocket',
-  http: 'HTTP 上报',
-  pull: 'Pull 拉取',
-};
-export const needsAgentAddress = (mode: ConnectionMode) => mode === 'http' || mode === 'pull';
 export const groupsOf = (rows: ClientAsset[]) => [...new Set(rows.map((s) => s.group).filter(Boolean))].sort();
 export const isReporting = (s: ClientAsset) => s.online;
 export const configOf = (s: ClientAsset): ClientConfig => ({ ...s });
@@ -114,8 +90,6 @@ export const emptyConfig = (): ClientConfig => ({
   purchaseDate: null,
   expiresAt: '',
   autoRenew: false,
-  connectionMode: 'auto',
-  agentAddress: '',
   showIpv6: true,
   enabled: true,
   trafficLimitBytes: null,

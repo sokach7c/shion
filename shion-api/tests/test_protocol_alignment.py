@@ -8,16 +8,13 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from fastapi import FastAPI
-from sqlalchemy.orm import Session
-from support import MemoryCase, required_row
+from support import MemoryCase
 
 from app.api.v1 import clients as clients_api
 from app.api.v1 import deps
 from app.common.errors import Invalid
-from app.models import Client
 from app.schemas.clients import ClientRecord
 from app.services.fleet import clients
-from app.services.fleet.channel import Channel, encoded
 from app.services.fleet.transport import (
     PeerState,
 )
@@ -26,53 +23,42 @@ from app.services.xray import service as xray
 
 
 class ProtocolTests(MemoryCase):
-    async def test_validate_returns_same_false_for_direct_and_outbound_transports(self):
+    async def test_validate_returns_false_for_invalid_configuration(self):
         self.clients.seen["1"] = time.monotonic()
-        with Session(self.engine) as session:
-            required_row(session, Client, "1").agent_address = "http://agent.invalid"
-            session.commit()
         call = AsyncMock(return_value={"valid": False, "error": "configuration validation failed"})
         with patch.object(self.transport, "call", call):
             direct = await xray.validate(self.state, "1", 1)
-        with Session(self.engine) as session:
-            required_row(session, Client, "1").agent_address = None
-            session.commit()
-        with patch.object(xray, "_await_command", return_value=False):
-            outbound = await xray.validate(self.state, "1", 1)
-        self.assertEqual(direct, outbound)
         self.assertEqual(direct, {"ok": False, "error": "Agent 配置校验失败"})
 
-    async def test_operation_receipts_use_top_level_path_and_flat_payload(self):
-        with Session(self.engine) as session:
-            required_row(session, Client, "1").agent_address = "http://agent.invalid"
-            session.commit()
-        call = AsyncMock(side_effect=[{"status": "running"}, {"status": "succeeded"}])
-        payload = {"kind": "warp", "payload": {"id": "123", "action": "register"}}
+    async def test_site_and_warp_mutations_use_one_rpc_with_operation_deadline(self):
+        for kind, action in (("warp", "register"), ("fake_site", "deploy")):
+            call = AsyncMock(return_value={"status": "confirmed"})
+            payload = {"kind": kind, "payload": {"id": "123", "action": action}}
+            with patch.object(self.transport, "call", call):
+                await xray.send_managed(self.state, "1", payload, timeout=120)
+            call.assert_awaited_once_with("1", "POST", f"/api/v1/operations/{kind}", payload["payload"], timeout=120)
+
+    async def test_certificate_polling_only_queries_receipt(self):
+        call = AsyncMock(side_effect=[{"status": "running"}, {"status": "success"}])
+        payload = {"kind": "certificate", "payload": {"id": "123", "command": "true"}}
         with (
             patch.object(self.transport, "call", call),
             patch("app.services.xray._commands.asyncio.sleep", new_callable=AsyncMock),
         ):
             result = await xray.send_managed(self.state, "1", payload)
-        self.assertEqual(result, {"status": "succeeded"})
-        self.assertEqual(len(call.await_args_list), 2)
-        for invocation in call.await_args_list:
-            self.assertEqual(invocation.args[:3], ("1", "POST", "/api/v1/operations/warp"))
-        self.assertEqual(call.await_args_list[0].args[3], payload["payload"])
-        self.assertEqual(call.await_args_list[1].args[3], {"id": "123", "action": "receipt"})
+        self.assertEqual(result, {"status": "success"})
+        first, second = call.await_args_list
+        self.assertEqual(first.args, ("1", "POST", "/api/v1/operations/certificate", payload["payload"]))
+        self.assertEqual(second.args, ("1", "POST", "/api/v1/operations/certificate_receipt", {"id": "123"}))
 
     async def test_ws_loop_dispatches_xray_sync_and_returns_correlated_reply(self):
         socket = AsyncMock()
         socket.headers = {"user-agent": "shion-agent/next-custom-build"}
-        socket.receive_text.return_value = json.dumps(
-            {"type": "key_exchange", "payload": {"agent_ephemeral_pub": encoded(bytes(32))}}
-        )
-        channel = Mock()
-        channel.encrypt.side_effect = lambda data: data
-        handler = AsyncMock(return_value={"acknowledged_receipt": "receipt-1"})
+        handler = AsyncMock(return_value={"authorization": {"revision": "1"}})
         self.transport.route("xray/sync", handler)
-        data = {"state": {}, "receipt": {"id": "receipt-1", "success": True}}
+        data = {"state": {}}
         frames = [
-            {"type": "auth", "payload": {"token": "token", "instance_id": "node-1", "machine_id": "a" * 64}},
+            {"type": "auth", "payload": {"token": "token", "instance_id": "node-1"}},
             {"type": "xray_sync", "payload": {"request_id": "exchange-1", "data": data}},
             {"type": "heartbeat", "payload": {}},
             ConnectionError("offline test closed"),
@@ -91,19 +77,18 @@ class ProtocolTests(MemoryCase):
                 raise frame
             return frame
 
-        socket.send_bytes.side_effect = sent
+        socket.send_text.side_effect = sent
         with (
-            patch.object(Channel, "exchange", return_value=(channel, bytes(32))),
             patch.object(clients, "authenticate", return_value=SimpleNamespace(id="1")),
             patch.object(clients, "ingest", new_callable=AsyncMock) as ingest,
             patch.object(self.transport, "receive", side_effect=receive),
         ):
             await self.transport.websocket(socket)
         handler.assert_awaited_once_with("1", data)
-        replies = [json.loads(call.args[0]) for call in socket.send_bytes.await_args_list]
+        replies = [json.loads(call.args[0]) for call in socket.send_text.await_args_list]
         reply = next(frame for frame in replies if frame["type"] == "xray_sync_reply")
         self.assertEqual(
-            reply["payload"], {"request_id": "exchange-1", "status": 200, "data": {"acknowledged_receipt": "receipt-1"}}
+            reply["payload"], {"request_id": "exchange-1", "status": 200, "data": {"authorization": {"revision": "1"}}}
         )
         self.assertEqual(ingest.await_count, 2)
         self.assertNotIn("1", self.transport.peers)
@@ -234,8 +219,6 @@ class ProtocolTests(MemoryCase):
             "certificates.website_update",
             "certificates.master.renew",
             "clash.auto_refresh",
-            "clients.ledger_recovery.prepared",
-            "clients.ledger_recovery.confirmed",
             "setup.restore",
         }
         backend_resources = {

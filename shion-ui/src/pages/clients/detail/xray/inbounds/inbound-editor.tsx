@@ -30,7 +30,7 @@ import {
   withAutomaticNames,
 } from '@/services/xray/model';
 import { syncFor } from '@/services/xray/store';
-import type { Flow, SsMethod, XrayInbound } from '@/services/xray/types';
+import type { Flow, PortForward, SsMethod, XrayInbound } from '@/services/xray/types';
 
 export function ssPassword(method: SsMethod) {
   return method.startsWith('2022-') ? generateShadowsocks2022Password(method) : '';
@@ -44,6 +44,7 @@ export function InboundEditor({
   serverProvider,
   initial,
   others,
+  forwards = [],
   sniffDefault,
   onClose,
   onSave,
@@ -54,6 +55,7 @@ export function InboundEditor({
   serverProvider?: string;
   initial: XrayInbound | null;
   others: XrayInbound[];
+  forwards?: PortForward[];
   sniffDefault: boolean;
   onClose: () => void;
   onSave: (inbound: XrayInbound, created: boolean, base: number) => Promise<void>;
@@ -85,7 +87,7 @@ export function InboundEditor({
       flow: flow ? draft.flow : '',
       ipFilter: cleanFilter(draft.ipFilter ?? disabledFilter),
     };
-    const invalid = validateInbound(next, others);
+    const invalid = validateInbound(next, others, forwards);
     if (invalid) return setError(invalid);
     await onSave(next, created, base);
   }
@@ -188,7 +190,10 @@ export function InboundEditor({
               variant="ghost"
               size="sm"
               onClick={() => {
-                const used = new Set(others.filter((item) => item.id !== draft.id).map((item) => item.port));
+                const used = new Set([
+                  ...others.filter((item) => item.id !== draft.id).map((item) => item.port),
+                  ...forwards.map((item) => item.port),
+                ]);
                 const start = randomInteger(20_001, 65_535);
                 for (let offset = 0; offset < 45_535; offset += 1) {
                   const port = 20_001 + ((start - 20_001 + offset) % 45_535);

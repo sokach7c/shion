@@ -21,15 +21,14 @@ from app.api import static
 from app.api.exceptions import register_exception_handlers
 from app.api.v1 import clash, deps, my_subscription
 from app.api.v1.system_settings import AccessResponse
-from app.common.errors import Conflict, Invalid, RateLimited
-from app.core import safe_fetch, vault
+from app.common.errors import Conflict, RateLimited
+from app.core import safe_fetch
 from app.models import AuthSession, Client, ClientFakeSite, ClientRuntime, Log, Setting, User
 from app.schemas.config import AppConfig
 from app.schemas.fake_sites import Operation, SiteEntry
 from app.services.clash.builder.defaults import default_template_config
 from app.services.clash.service import ClashState
 from app.services.fleet import fake_sites as sites
-from app.services.fleet.transport import TransportState
 from app.services.identity import auth as auth_service
 from app.services.identity.security import LoginBucket, SecurityState
 from app.services.system import access
@@ -259,29 +258,6 @@ class BoundaryTests(IsolatedAsyncioTestCase):
             with self.assertRaises(OSError):
                 await response({"type": "http"}, AsyncMock(), AsyncMock(side_effect=OSError("disconnected")))
         launch.assert_awaited_once()
-
-    async def test_push_rejects_mixed_encryption_headers_before_auth(self):
-        transport = object.__new__(TransportState)
-        request = SimpleNamespace(headers={"x-key-exchange": "", "x-encrypted": "1"})
-        with self.assertRaises(Invalid) as caught:
-            await transport.report(request, "heartbeat")
-        self.assertEqual(caught.exception.status_code, 400)
-
-    async def test_disconnect_waits_for_pull_channel_lock(self):
-        with patch.object(vault, "_root", "transport-regression-" * 4):
-            state = TransportState(Mock())
-        lock = asyncio.Lock()
-        state.http_locks["1"] = lock
-        cached = Mock()
-        state.pull_channels["1"] = cached
-        with patch("app.services.fleet.transport._clients_service.mark_offline"):
-            async with lock:
-                task = asyncio.create_task(state.disconnect("1"))
-                await asyncio.sleep(0)
-                self.assertFalse(task.done())
-                self.assertIs(state.pull_channels["1"], cached)
-            await task
-        self.assertNotIn("1", state.pull_channels)
 
 
 class LimiterRegressionTests(TestCase):

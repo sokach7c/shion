@@ -13,7 +13,7 @@ from app.services.certificates.service import CertificateState
 from app.services.clash import service as clash_service
 from app.services.clash.service import ClashState
 from app.services.fleet import fake_sites as fake_site_service
-from app.services.fleet import master_migration, releases
+from app.services.fleet import releases
 from app.services.fleet.clients import ClientState
 from app.services.fleet.config_sync import synchronize
 from app.services.fleet.fake_sites import FakeSiteState
@@ -99,7 +99,7 @@ def build_resources(config: AppConfig, database: Database, *, configured_secret_
     transport = TransportState(clients)
     nodes = NodeState(database)
     release = ReleaseState(database, storage, tasks)
-    plans = PlanResources(database, clients)
+    plans = PlanResources(database, clients, wake=transport.xray_wake)
     xray = XrayState(
         database,
         clients,
@@ -186,7 +186,6 @@ async def start_resources(state: RuntimeState) -> bool:
     await clash_service.start(state.clash)
     await ensure_schedule(state.database, "sessions.cleanup", "清理过期会话", "sessions.cleanup", 3600)
     state.scheduler.every(partial(synchronize, state.xray), 10, "clients.sync")
-    state.scheduler.every(partial(master_migration.scan, state.migration), 15, "agent.migration")
     state.scheduler.every(partial(history.clean, state.history), 60, "history.cleanup")
 
     async def maintain_metrics():
@@ -197,12 +196,6 @@ async def start_resources(state: RuntimeState) -> bool:
         state.tasks.track(asyncio.current_task())
         await alerts_service.scan(state.alerts)
 
-    async def reconcile_operations():
-        state.tasks.track(asyncio.current_task())
-        await certificate_service.reconcile_pending(state.certificates)
-        await fake_site_service.reconcile_pending(state.fake_sites)
-
-    state.scheduler.every(reconcile_operations, 60, "operations.reconcile")
     state.scheduler.every(maintain_metrics, 15, "monitoring.maintenance")
     state.scheduler.every(evaluate_alerts, 15, "alerts.evaluate")
     await state.transport.start()
@@ -224,6 +217,7 @@ async def close_resources(state: RuntimeState) -> None:
         stack.push_async_callback(clash_service.stop, state.clash)
         stack.push_async_callback(backup_service.close, state.backups)
         stack.push_async_callback(state.transport.stop)
+        stack.push_async_callback(notifications.close, state.notifications)
         stack.push_async_callback(state.tasks.close)
         stack.push_async_callback(stop_releases)
         stack.push_async_callback(state.scheduler.close)

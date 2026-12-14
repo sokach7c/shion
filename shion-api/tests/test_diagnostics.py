@@ -1,6 +1,7 @@
 """Failure diagnostics, throttling and frozen migration schema."""
 
 import importlib
+import os
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,7 +12,6 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import sqlalchemy as sa
-import yaml
 from fastapi import FastAPI
 from loguru import logger
 from sqlalchemy import Table
@@ -30,7 +30,6 @@ from app.schemas.xray import XrayDiagnosis, XrayVersionState
 from app.services.fleet import fake_sites as sites
 from app.services.fleet import maintenance, upgrades
 from app.services.fleet.transport import AgentResponseError, StreamState
-from app.services.plans import ledger_recovery
 from app.services.system.storage import response_error
 from app.services.system.tasks import TaskFailure, failure_detail
 from app.services.xray import service as xray
@@ -50,13 +49,13 @@ class DiagnosticAndMigrationTests(TestCase):
             self.assertEqual(state.entries["1", "rpc"]["attempts"], 1)
 
     def test_config_error_identifies_field_without_echoing_values(self):
-        value = yaml.safe_load(Path("config.example.yml").read_text())
-        value["auth"]["secret_key"] = "s" * 64
-        value["server"]["port"] = "private-invalid-value"
         with TemporaryDirectory(dir=Path.cwd()) as directory:
-            path = Path(directory) / "config.yml"
-            path.write_text(yaml.safe_dump(value))
-            with self.assertRaises(config.ConfigError) as failure:
+            path = Path(directory) / ".env"
+            path.write_text(
+                f"SHION_SECRET_KEY={'s' * 64}\nSHION_SERVER_PORT=private-invalid-value\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True), self.assertRaises(config.ConfigError) as failure:
                 config.load_config(path)
         self.assertIn("server.port", str(failure.exception))
         self.assertNotIn("private-invalid-value", str(failure.exception))
@@ -70,7 +69,14 @@ class DiagnosticAndMigrationTests(TestCase):
         def batch_alter(table_name, **kwargs):
             table = metadata.tables[table_name]
             batch = Mock()
-            batch.alter_column.side_effect = lambda name, **kw: setattr(table.c[name], "type", kw["type_"])
+
+            def alter_column(name, **kw):
+                if "type_" in kw:
+                    table.c[name].type = kw["type_"]
+                if "nullable" in kw:
+                    table.c[name].nullable = kw["nullable"]
+
+            batch.alter_column.side_effect = alter_column
             batch.drop_column.side_effect = lambda name: table._columns.remove(table.c[name])
             batch.drop_constraint.side_effect = lambda name, **kw: table.constraints.remove(
                 next(constraint for constraint in table.constraints if constraint.name == name)
@@ -89,7 +95,15 @@ class DiagnosticAndMigrationTests(TestCase):
         operations.create_table.side_effect = lambda name, *columns, **kwargs: sa.Table(
             name, metadata, *columns, **kwargs
         )
-        for name in ("0001_initial_schema",):
+        for name in (
+            "0001_initial_schema",
+            "0002_simplify_ledger",
+            "0003_simplify_authorization",
+            "0004_simplify_transport",
+            "0005_simplify_probe_ingest",
+            "0006_simplify_notifications",
+            "0007_add_relay_forwards",
+        ):
             module = importlib.import_module("migrations.versions." + name)
             with patch.object(module, "op", operations):
                 module.upgrade()
@@ -146,7 +160,7 @@ class SafeFailureTests(TestCase):
             throttle.failed(
                 ("1", "sync"),
                 "authorization",
-                Conflict("账本校验失败 password=secret", code="ledger_generation_changed"),
+                Conflict("账本校验失败 password=secret", code="invalid_ledger_time"),
             )
             throttle.failed(("2", "sync"), "pull", AgentResponseError(503, {"error": "token=secret"}))
             try:
@@ -221,14 +235,14 @@ class SafeFailureTests(TestCase):
                         {
                             "last_seen": 1,
                             "stage": "authorization",
-                            "code": "ledger_generation_changed",
-                            "detail": "账本代次变化，请人工核对",
+                            "code": "invalid_ledger_time",
+                            "detail": "账本时间异常超前",
                         }
                     ]
                 },
                 "authorization",
-                "none",
-                "账本代次已变更",
+                "force_sync",
+                "账本时间异常超前",
             ),
             (
                 {
@@ -318,24 +332,6 @@ class DiagnosticIntegrationTests(MemoryCase):
         state = await xray.get_state(self.state, "1")
         self.assertTrue(state["busy"])
 
-    async def test_pull_handshake_normalizes_transport_errors(self):
-        for response in (httpx.Response(403), httpx.ConnectError("private URL")):
-
-            async def handler(request):
-                if isinstance(response, Exception):
-                    raise response
-                return response
-
-            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-                self.transport.http = http
-                with self.assertRaises(ConnectionError) as error:
-                    await self.transport.pull_channel("1", "https://agent.test", "test-token")
-                self.assertNotIn("private", str(error.exception))
-                if isinstance(response, httpx.Response):
-                    assert isinstance(error.exception, AgentResponseError)
-                    self.assertEqual(error.exception.status, 403)
-            self.assertNotIn("1", self.transport.pull_channels)
-
     async def test_reconcile_endpoints_return_409_on_remote_failure(self):
         routes = [
             (warp, "_xray_warp", "reconcile", (None, "1", SimpleNamespace(operation_id="2"))),
@@ -360,47 +356,6 @@ class DiagnosticIntegrationTests(MemoryCase):
                     self.assertEqual(response.status_code, 409)
                     self.assertIn("agent_unavailable", response.text)
                     self.assertNotIn("secret", response.text)
-
-    async def test_ledger_conflicts_have_stable_codes(self):
-        cases = [
-            ({"retired_generations": ["new"]}, {"generation": "new"}, "ledger_generation_retired"),
-            (
-                {"recovery_pending": {"generation": "new"}},
-                {"generation": "new", "storage_error": True},
-                "ledger_recovery_storage_error",
-            ),
-            (
-                {"recovery_pending": {"generation": "new", "id": "r1"}},
-                {"generation": "new"},
-                "ledger_recovery_ack_mismatch",
-            ),
-            ({"generation": "old"}, {"generation": "new", "records": []}, "ledger_generation_changed"),
-        ]
-        for report, data, code in cases:
-            with self.subTest(code=code), self.assertRaises(Conflict) as error:
-                await ledger_recovery.reconcile(Mock(), "1", SimpleNamespace(report=report), data)
-            self.assertEqual(error.exception.code, code)
-
-    async def test_ledger_recovery_limits_and_agent_upgrade_codes(self):
-        fresh = dict(
-            generation="b" * 32,
-            ledger_protocol=1,
-            recovery_eligible=True,
-            storage_error=False,
-            sequence="1",
-            records=[],
-        )
-        session = Mock()
-        session.execute = AsyncMock(return_value=SimpleNamespace(all=lambda: []))
-        session.scalar = AsyncMock(return_value=None)
-        cases = [
-            ({"generation": "old", "sequence": str(2**63)}, "ledger_recovery_limit"),
-            ({"generation": "old", "client_traffic_days": {"2026-01-01": "1"}}, "agent_upgrade_required"),
-        ]
-        for report, code in cases:
-            with self.subTest(code=code), self.assertRaises(Conflict) as error:
-                await ledger_recovery.reconcile(session, "1", SimpleNamespace(report=report), fresh)
-            self.assertEqual(error.exception.code, code)
 
     async def test_upgrade_preserves_safe_precondition_reason(self):
         error = Conflict("Agent 发布清单签名校验失败")

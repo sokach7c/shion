@@ -103,6 +103,74 @@ check_pending_uninstall() {
   done
 }
 
+time_sync_warned=false
+
+parse_http_date_epoch() {
+  local raw=$1
+  LC_ALL=C date -u -d "$raw" +%s 2>/dev/null \
+    || LC_ALL=C date -u -j -f '%a, %d %b %Y %H:%M:%S GMT' "$raw" +%s 2>/dev/null \
+    || true
+}
+
+check_system_time() {
+  local synced='unknown' val status_out chrony_out
+  if command -v timedatectl >/dev/null 2>&1; then
+    val=$(timedatectl show -p NTPSynchronized 2>/dev/null | sed -n 's/^NTPSynchronized=//p' | head -n 1 || true)
+    if [[ $val == 'yes' || $val == 'no' ]]; then
+      synced=$val
+    else
+      status_out=$(timedatectl status 2>/dev/null || true)
+      if printf '%s\n' "$status_out" | grep -Eiq '(System clock|NTP) synchronized:[[:space:]]*yes'; then
+        synced='yes'
+      elif printf '%s\n' "$status_out" | grep -Eiq '(System clock|NTP) synchronized:[[:space:]]*no'; then
+        synced='no'
+      fi
+    fi
+  elif command -v chronyc >/dev/null 2>&1; then
+    chrony_out=$(chronyc tracking 2>/dev/null || true)
+    if [[ -n $chrony_out ]]; then
+      if printf '%s\n' "$chrony_out" | grep -Eiq 'Leap status[[:space:]]*:[[:space:]]*Not synchronised|Reference ID[[:space:]]*:[[:space:]]*00000000'; then
+        synced='no'
+      else
+        synced='yes'
+      fi
+    fi
+  elif command -v ntpstat >/dev/null 2>&1; then
+    if ntpstat >/dev/null 2>&1; then
+      synced='yes'
+    else
+      synced='no'
+    fi
+  fi
+
+  if [[ $synced == 'no' ]]; then
+    time_sync_warned=true
+    warn '检测到本机系统时间未完成 NTP 同步！请尽快同步系统时间（例如执行 timedatectl set-ntp true 或配置 chrony/ntp），否则可能导致 TLS 证书校验失败、监控数据异常、计费周期偏移及代理连接异常。'
+  fi
+}
+
+check_controller_time_skew() {
+  local headers_file=$1 server_date server_epoch local_epoch skew
+  [[ -f $headers_file ]] || return 0
+  server_date=$(
+    tr -d '\r' < "$headers_file" \
+      | awk '{ if (tolower($0) ~ /^date:[ \t]*/) { sub(/^[^:]*:[ \t]*/, ""); d=$0 } } END { print d }' 2>/dev/null \
+      || true
+  )
+  [[ -n $server_date ]] || return 0
+  server_epoch=$(parse_http_date_epoch "$server_date")
+  local_epoch=$(date -u +%s 2>/dev/null || true)
+  [[ $server_epoch =~ ^[0-9]+$ && $local_epoch =~ ^[0-9]+$ ]] || return 0
+  skew=$((local_epoch - server_epoch))
+  if ((skew < 0)); then
+    skew=$((-skew))
+  fi
+  if ((skew > 30)); then
+    time_sync_warned=true
+    warn "检测到本机时间与主控相差 ${skew} 秒！请尽快同步系统时间（例如执行 timedatectl set-ntp true 或配置 chrony/ntp），否则会影响 TLS 校验、监控统计、计费周期和代理正常使用。"
+  fi
+}
+
 sha256_file() {
   local file=$1 out
   if command -v sha256sum >/dev/null 2>&1; then
@@ -225,6 +293,7 @@ done
 
 acquire_lock
 check_pending_uninstall
+check_system_time
 
 work=$(mktemp -d)
 cleanup() { rm -rf -- "$work"; }
@@ -235,9 +304,11 @@ printf 'header = "Authorization: Bearer %s"\n' "$token" > "$work/curl.conf"
 http_code=$(
   curl --config "$work/curl.conf" -sSL \
     --connect-timeout 15 --max-time 90 --max-filesize 131072 \
-    -o "$work/bootstrap" -w '%{http_code}' \
+    -D "$work/headers" -o "$work/bootstrap" -w '%{http_code}' \
     "$SHION_ORIGIN/api/v1/remote/installation?arch=$arch&format=shell"
 ) || fail "无法连接主控 ${SHION_ORIGIN}，请检查网络或证书配置"
+
+check_controller_time_skew "$work/headers"
 
 if [[ $http_code != '200' ]]; then
   err_preview=$(tr '\r\n' ' ' < "$work/bootstrap" | cut -c1-240)
@@ -514,3 +585,6 @@ done
 
 trap - ERR INT TERM HUP
 info "Shion Agent ${version} 安装完成，服务已启动（PID ${started_pid}）；请返回主控确认上线。"
+if [[ $time_sync_warned == true ]]; then
+  warn '请务必立即同步本机系统时间，否则节点运行、证书校验与流量统计将受到影响。'
+fi

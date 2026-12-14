@@ -32,6 +32,7 @@ class UsageState(StrEnum):
 class InboundLimitColumns:
     """套餐入站规则与直绑入站共用的限额列；接口以 GiB 表示额度，换算在 schemas/服务层完成。"""
 
+    relay_forwards: Mapped[list[dict]] = mapped_column(PlainJSON(), default=list, comment="订阅中转转发列表")
     traffic_limit_bytes: Mapped[int] = mapped_column(BigInteger, comment="流量额度（字节；0 不限）")
     speed_limit_mbps: Mapped[Decimal] = mapped_column(BusinessDecimal(9), comment="限速（Mbps；0 不限）")
     connection_limit: Mapped[int] = mapped_column(Integer, comment="连接数上限（0 不限）")
@@ -129,7 +130,6 @@ class PlanUsage(EntityMixin, Base):
     __table_args__ = (
         UniqueConstraint("user_id", "inbound_id"),
         Index("ix_plan_usage_inbound_id", "inbound_id"),
-        CheckConstraint("remainder BETWEEN 0 AND 9999", name="ck_plan_usage_remainder"),
         CheckConstraint("connections BETWEEN 0 AND 1000000", name="ck_plan_usage_connections"),
         CheckConstraint(
             "CAST(uplink AS NUMERIC) >= 0 AND CAST(downlink AS NUMERIC) >= 0 AND CAST(billed_bytes AS NUMERIC) >= 0",
@@ -141,8 +141,6 @@ class PlanUsage(EntityMixin, Base):
     user_id: Mapped[str] = mapped_column(SnowflakeID(), comment="用户 ID")
     inbound_id: Mapped[str] = mapped_column(SnowflakeID(), comment="稳定入站 ID")
     reset_sequence: Mapped[str | None] = mapped_column(SnowflakeID(), comment="请求重置序号")
-    remainder: Mapped[int] = mapped_column(BigInteger, default=0, comment="计费小数余量")
-    report_sequence: Mapped[int] = mapped_column(BigInteger, default=0, comment="最近账本报告序号（Agent 单调计数）")
     uplink: Mapped[int] = mapped_column(BigInteger, comment="累计上传字节数")
     downlink: Mapped[int] = mapped_column(BigInteger, comment="累计下载字节数")
     billed_bytes: Mapped[int] = mapped_column(BigInteger, comment="累计计费字节数")
@@ -150,15 +148,7 @@ class PlanUsage(EntityMixin, Base):
     next_reset: Mapped[str | None] = mapped_column(UTCText(), comment="下次重置时间（待确认时为空）")
     state: Mapped[str] = mapped_column(String(16), comment="授权执行状态")
     connections: Mapped[int] = mapped_column(Integer, comment="当前连接数")
-    applied_reset_sequence: Mapped[str | None] = mapped_column(SnowflakeID(), comment="已确认重置序号")
     reported_at: Mapped[str | None] = mapped_column(UTCText(), comment="最近回执时间")
-
-
-class RetiredLedger(Base):
-    __tablename__ = "retired_ledgers"
-    __table_args__ = {"comment": "禁止旧账本代次重新绑定"}
-    client_id: Mapped[str] = mapped_column(SnowflakeID(), primary_key=True, comment="客户端 ID")
-    generation: Mapped[str] = mapped_column(String(32), primary_key=True, comment="已退役流量账本代次")
 
 
 class ClientAuthorization(TimestampMixin, Base):

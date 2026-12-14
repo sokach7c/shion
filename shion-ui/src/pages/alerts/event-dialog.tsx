@@ -1,17 +1,12 @@
 import { AlertCircleIcon as AlertCircle } from '@hugeicons/core-free-icons';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { retryTaskApi } from '@/apis/infrastructure';
 import { StatusDot } from '@/components/display/cells';
-import { ConfirmPopover } from '@/components/feedback/confirm-popover';
 import { IconWell } from '@/components/panels/settings';
 import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
-import { toast } from '@/components/ui/toast';
 import { tintClasses } from '@/constants/tint';
 import { DetailItem } from '@/layout/components/detail-dialogs';
 import { cn } from '@/lib/utils';
 import type { AlertDelivery, AlertEvent, MetricCatalog } from '@/services/alerts/model';
-import { queryKeys } from '@/services/query-keys';
 import { formatDuration } from '@/services/tasks/model';
 import { formatDateTime } from '@/utils/format';
 import { ValueText } from './meta';
@@ -19,60 +14,24 @@ import { eventStatusMeta, metricName, metricUnit } from './model';
 
 const deliveryLabels: Record<AlertDelivery['status'], string> = {
   pending: '等待投递',
-  running: '投递中',
   sent: 'Bark 已确认',
   failed: '投递失败',
-  interrupted: '结果待确认',
   suppressed: '已跳过',
   unknown: '未记录投递确认',
   not_applicable: '尚无恢复事件',
 };
 
-function DeliveryDetail({
-  label,
-  delivery,
-  allowRetry,
-}: {
-  label: string;
-  delivery: AlertDelivery;
-  allowRetry: boolean;
-}) {
-  const cache = useQueryClient();
-  const retry = useMutation({
-    mutationFn: (id: string) => retryTaskApi(id),
-    onSuccess: () => {
-      void cache.invalidateQueries({ queryKey: queryKeys.alerts.events });
-      toast.success('通知重试已提交，等待 Bark 确认');
-    },
-  });
+function DeliveryDetail({ label, delivery }: { label: string; delivery: AlertDelivery }) {
   return (
     <div className="space-y-1 rounded-control bg-inset/60 p-3 text-12">
       <div className="flex items-center gap-2">
         <span className="flex-1 font-medium text-fg">{label}</span>
-        <span
-          className={delivery.status === 'failed' || delivery.status === 'interrupted' ? 'text-amber' : 'text-fg-2'}
-        >
+        <span className={delivery.status === 'failed' ? 'text-amber' : 'text-fg-2'}>
           {deliveryLabels[delivery.status]}
         </span>
-        {allowRetry && delivery.task_id && ['failed', 'interrupted'].includes(delivery.status) && (
-          <ConfirmPopover
-            title="重试这条通知？"
-            description="结果未确认时，Bark 可能已收到消息。请先核对设备，重试可能产生重复消息。"
-            confirmText="重试通知"
-            trigger={
-              <Button size="xs" variant="outline" disabled={retry.isPending}>
-                重试
-              </Button>
-            }
-            onConfirm={() => {
-              if (delivery.task_id) retry.mutate(delivery.task_id);
-            }}
-          />
-        )}
       </div>
       {delivery.reason && <p className="text-pretty text-fg-3">{delivery.reason}</p>}
       {delivery.sent_at && <p className="text-fg-3">确认时间：{formatDateTime(delivery.sent_at)}</p>}
-      {delivery.task_id && <p className="break-all text-fg-3">投递任务：{delivery.task_id}</p>}
     </div>
   );
 }
@@ -160,14 +119,8 @@ export function EventDialog({
             {event.id}
           </DetailItem>
         </dl>
-        <DeliveryDetail
-          label="触发通知"
-          delivery={event.trigger_delivery}
-          allowRetry={!error && event.status === 'firing' && !event.recovery_delivery.task_id}
-        />
-        {event.status === 'recovered' && (
-          <DeliveryDetail label="恢复通知" delivery={event.recovery_delivery} allowRetry={!error} />
-        )}
+        <DeliveryDetail label="触发通知" delivery={event.trigger_delivery} />
+        {event.status === 'recovered' && <DeliveryDetail label="恢复通知" delivery={event.recovery_delivery} />}
         <p className="text-12 text-pretty text-fg-3">
           触发值与恢复值分别保存。Bark 确认表示服务端已接受消息，不代表设备已读；时间按本地时区显示。
         </p>

@@ -17,7 +17,7 @@ import {
 import { HugeiconsIcon } from '@hugeicons/react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
-import { getCertificateHistoryApi, reconcileCertificateApi, retryCertificateCommandApi } from '@/apis/certificates';
+import { getCertificateHistoryApi, retryCertificateCommandApi } from '@/apis/certificates';
 import { Dash, StatusDot, Tag } from '@/components/display/cells';
 import { LoadingText } from '@/components/feedback/loading';
 import { EmptyState } from '@/components/feedback/notice';
@@ -55,7 +55,6 @@ import { certActions, downloadCertificate, useCertificates } from '@/services/ce
 import { isReporting } from '@/services/clients/display';
 import { useLiveClients } from '@/services/clients/queries';
 import { queryKeys } from '@/services/query-keys';
-import { confirmDialog } from '@/stores/confirmation';
 import { initialsOf } from '@/utils/avatar';
 import { errorMessage } from '@/utils/errors';
 import { formatDateTime, relativeTime } from '@/utils/format';
@@ -145,29 +144,13 @@ function DeploymentRow({
 }) {
   const clients = useLiveClients(false);
   const server = deployment.type === 'agent' ? clients.find((item) => item.id === deployment.client_id) : undefined;
-  const { mutate: runExecution, isPending: pending } = useMutation({
-    mutationFn: async ({ executionId, retry }: { executionId: string; retry: boolean }) => {
-      if (retry) await retryCertificateCommandApi(cert.id, executionId);
-      else await reconcileCertificateApi(cert.id, executionId);
+  const { mutate: retryCommand, isPending: pending } = useMutation({
+    mutationFn: async (executionId: string) => {
+      await retryCertificateCommandApi(cert.id, executionId);
       await queryClient.invalidateQueries({ queryKey: queryKeys.certificates.all });
     },
-    onSuccess: (_, { retry }) => toast.success(retry ? '命令重试已受理' : '回执已核对'),
+    onSuccess: () => toast.success('命令重试已受理'),
   });
-  async function executionAction(retry = false) {
-    const execution = deployment.execution;
-    if (!execution || pending) return;
-    if (
-      retry &&
-      !(await confirmDialog({
-        title: '重试部署后命令？',
-        description: '将再次执行当前证书版本和目标配置的命令，文件不重新部署。',
-        confirmText: '执行命令',
-        variant: 'warning',
-      }))
-    )
-      return;
-    runExecution({ executionId: execution.id, retry });
-  }
   const offline = deployment.type === 'agent' && (!server?.enabled || !isReporting(server));
   const status =
     deployment.last_status === 'pending'
@@ -226,14 +209,9 @@ function DeploymentRow({
                 size="xs"
                 variant="ghost"
                 disabled={pending || cert.operation !== null}
-                onClick={() => void executionAction(true)}
+                onClick={() => retryCommand(execution.id)}
               >
                 重试命令
-              </Button>
-            )}
-            {execution.status === 'unknown' && (
-              <Button size="xs" variant="ghost" disabled={pending} onClick={() => void executionAction()}>
-                核对回执
               </Button>
             )}
           </span>
@@ -509,7 +487,7 @@ export function CertPanel({
         )}
       </DetailSection>
 
-      <DeploymentHistory key={cert.id} certId={cert.id} />
+      <DeploymentHistory key={cert.id} certId={cert.id} active={busy} />
       <DetailSection title="动态" count={events.length || undefined}>
         {events.length ? (
           <ol className="flex flex-col">
@@ -560,13 +538,14 @@ function stageLabel(status: string) {
   );
 }
 
-function DeploymentHistory({ certId }: { certId: string }) {
+function DeploymentHistory({ certId, active }: { certId: string; active: boolean }) {
   const [offset, setOffset] = useState(0);
   const clients = useLiveClients(false);
   const query = useQuery({
     queryKey: queryKeys.certificates.executions(certId, offset),
     queryFn: ({ signal }) => getCertificateHistoryApi(certId, offset, signal),
-    refetchInterval: 5000,
+    refetchInterval: active && offset === 0 ? 3000 : false,
+    refetchIntervalInBackground: false,
   });
   const page = Math.floor(offset / 20) + 1;
   return (

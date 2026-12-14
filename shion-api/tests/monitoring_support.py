@@ -3,7 +3,7 @@
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import patch
 from uuid import uuid4
 
 from support import SQLiteCase
@@ -14,6 +14,7 @@ from app.schemas.config import AppConfig
 from app.schemas.monitoring import Groups, MonitoringSettings
 from app.services.observability import metrics as service
 from app.services.observability import settings
+from app.services.system import notifications
 
 
 class MonitoringCase(SQLiteCase):
@@ -25,9 +26,8 @@ class MonitoringCase(SQLiteCase):
         self.metrics = self.resources.metrics
         self.transport = self.resources.transport
         self.alerts = self.resources.alerts
-        # Notification jobs are registered durably, but never sent to the network.
-        self.launch = Mock()
-        self.resources.tasks.launch = self.launch
+        self.post = self.enterContext(patch.object(notifications, "post_json", return_value={"code": 200}))
+        self.addAsyncCleanup(notifications.close, self.resources.notifications)
         self.at = datetime.now(UTC) - timedelta(seconds=10)
         self.token = "offline-agent-token"
         async with self.db.session(write=True) as session:
@@ -68,9 +68,6 @@ class MonitoringCase(SQLiteCase):
         )
         self.revision = self.configuration["config_revision"]
         self.epoch = str(uuid4())
-        await self.dispatch("epoch", report_epoch=self.epoch, expected_epoch=None)
-        await self.dispatch("applied", config_revision=self.revision, status="applied")
-        self.sequence = 0
 
     async def dispatch(self, action, **fields):
         return await service.dispatch(
@@ -98,11 +95,9 @@ class MonitoringCase(SQLiteCase):
         )
 
     async def report(self, points, **fields):
-        self.sequence += 1
         return await self.dispatch(
             "report",
             report_epoch=self.epoch,
-            sequence=str(self.sequence),
             config_revision=self.revision,
             points=points,
             **fields,

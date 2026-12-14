@@ -143,7 +143,7 @@ async def download(state: XrayState, payload):
             raise TaskFailure("client_disabled", "客户端已停用，GEO 更新未确认")
         config = await geodata_service.agent_configuration(state.db, cid)
         # A refresh ID is idempotent and independent of configuration execution.
-        if client.agent_address or cid in state.transport.peers:
+        if cid in state.transport.peers:
             try:
                 async with lock(state, cid):
                     await state.transport.call(

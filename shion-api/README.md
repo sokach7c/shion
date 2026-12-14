@@ -6,15 +6,15 @@ Shion 主控后端，采用 Python 3.12+、FastAPI、SQLAlchemy 2、Alembic 与 
 
 ```sh
 uv sync --locked
-cp -n config.example.yml config.yml
-chmod 600 config.yml
-# 编辑 config.yml，设置至少 32 个随机字符的 auth.secret_key（已有数据禁止更换）
-uv run python run.py --config config.yml
+cp -n ../.env.example .env
+chmod 600 .env
+# 编辑 .env，设置 SHION_DATABASE_TYPE=sqlite 与至少 32 个随机字符的 SHION_SECRET_KEY（已有数据禁止更换）
+uv run python run.py
 ```
 
-- **配置优先级**：`--config` > `SHION_CONFIG` > 当前目录/上级目录/后端目录 `config.yml`。普通相对路径以配置目录为基准，`database.path` 相对路径以 `server.data_dir` 为基准。
-- **环境变量覆盖**：`SHION_DATABASE_TYPE`（`sqlite` / `postgresql`）、`SHION_SQLITE_PATH`、`POSTGRES_HOST/PORT/DB/USER/PASSWORD/SSLMODE/SSLROOTCERT`、`SHION_REQUIRE_UI=1`、`TZ`（默认 `Asia/Shanghai`，业务时间均存 UTC 毫秒文本）。仅当 YAML 未指定 `database.type` 且未设置 `SHION_DATABASE_TYPE` 时，任意 `POSTGRES_*` 才会自动切换为 PostgreSQL。
-- **首次启动与重置**：首次启动自动执行迁移并创建内置 `admin`（初始随机密码仅写入 `logs/shion.log`）；使用 `uv run python run.py --config config.yml --reset-admin` 可重置密码并撤销会话。
+- **配置加载（`pydantic-settings` + `.env`）**：所有配置项由 `app/core/config.py` 中的 `EnvSettings` 定义；`--env-file` > `SHION_ENV_FILE` > 当前目录/上级目录/后端目录 `.env`（未找到文件时直接读取进程环境变量）。进程环境变量优先级高于 `.env`。普通相对路径以 `.env` 所在目录（纯环境变量模式下以当前工作目录）为基准，`SHION_SQLITE_PATH` 相对路径以 `SHION_DATA_DIR` 为基准。
+- **核心环境变量**：`SHION_SECRET_KEY`（必填，≥32 字符）、`SHION_SERVER_LISTEN` / `SHION_SERVER_PORT`、`SHION_ROUTE_PREFIX`、`SHION_DATA_DIR`、`SHION_TRUSTED_PROXIES`（逗号分隔或 JSON 数组）、`SHION_DATABASE_TYPE`（`sqlite` / `postgresql`）、`SHION_SQLITE_PATH`、`POSTGRES_HOST/PORT/DB/USER/PASSWORD/SSLMODE/SSLROOTCERT`、`SHION_LOG_*`、`SHION_WORKER_ID`、`SHION_REQUIRE_UI=1`、`TZ`（默认 `Asia/Shanghai`，业务时间均存 UTC 毫秒文本）。未设置 `SHION_DATABASE_TYPE` 时，任意非空 `POSTGRES_*` 会自动切换为 PostgreSQL。
+- **首次启动与重置**：首次启动自动执行迁移并创建内置 `admin`（初始随机密码仅写入 `logs/shion.log`）；使用 `uv run python run.py --reset-admin` 可重置密码并撤销会话。
 - **前端与门户托管**：自动托管统一构建的 `../shion-ui/dist/`（控制台挂载在 `/<route_prefix>/`，免密订阅门户挂载在 `/portal/` 并由后端重写静态路径，不向订阅端暴露 `route_prefix`）；未构建时跳过，设置 `SHION_REQUIRE_UI=1` 时缺失将阻止启动。
 - **主控伪装与单端口**：默认单端口 `server.port: 29880`（同端口复用 HTTP/HTTPS）；配置 `server.route_prefix` 后，根路径 `/` 直接返回独立单文件伪装页 `app/resources/camouflage.html`（OpenAI 兼容的 AI 接口服务站点，自包含、无外部资源），`/v1/*` 按 OpenAI 兼容接口应答（OPTIONS 预检 204，无 Key 或格式不符 401，未知路由 404，`sk-` Key 恒为 429 `insufficient_quota`），真实主控及 API 位于 `/<route_prefix>/`（12–64 位），其余未授权路径返回 404；根路径公共入口（`/s/`、`/portal/` 与门户接口）的错误与未认证响应统一替换为同一个 404（`app/core/portal.py` 的 `send_not_found`）。
 
@@ -41,7 +41,7 @@ uv run python run.py --config config.yml
 - **备份恢复**：备份需提供独立口令（12–256 个字符，至少 6 种不同字符），离线命令交互读取。新 SQLite 实例可在线恢复，PostgreSQL 须离线恢复到空库，数据库连接密码需另行配置。口令加密 `.shionbak`（AES-GCM + scrypt），恢复命令只解包到不存在的新目录：
 
 ```sh
-uv run python -m app.services.system.backups backup.shionbak restored-dir --worker-id 1
+uv run python -m app.services.system.backups backup.shionbak restored-dir
 ```
 
 ## 验证命令

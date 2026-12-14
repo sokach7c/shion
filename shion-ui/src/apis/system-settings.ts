@@ -53,8 +53,7 @@ export type NotificationSettings = Dto<'NotificationSettings'>;
 
 export type NotificationSettingsUpdate = Dto<'NotificationSettingsUpdate'>;
 
-export type XrayAuthorizationSettings = { offline_tolerance_seconds: number };
-type XrayLeaseSettings = Dto<'LeaseSettings'>;
+export type XrayAuthorizationSettings = Dto<'LeaseSettings'>;
 
 export type Backup = Dto<'BackupView'>;
 
@@ -139,21 +138,17 @@ export function saveNotificationSettingsApi(data: NotificationSettingsUpdate) {
 }
 
 export function testNotificationSettingsApi() {
-  return requestClient.post('/settings/notifications/test');
+  return requestClient.post<Dto<'NotificationTestResult'>>('/settings/notifications/test');
 }
 
 export function getXrayAuthorizationSettingsApi(signal?: AbortSignal) {
   return requestClient.get<XrayAuthorizationSettings>('/settings/xray-lease', undefined, { signal });
 }
 
-export async function saveXrayAuthorizationSettingsApi(data: XrayAuthorizationSettings) {
-  // The original form edits only offline tolerance; preserve the server's maintenance grace and offline action.
-  const current = await requestClient.get<XrayLeaseSettings>('/settings/xray-lease');
-  return requestClient.put<XrayLeaseSettings>('/settings/xray-lease', {
-    offline_tolerance_seconds: data.offline_tolerance_seconds,
-    maintenance_grace_seconds: current.maintenance_grace_seconds,
-    offline_action: current.offline_action,
-  });
+export function saveXrayAuthorizationSettingsApi(
+  data: Pick<XrayAuthorizationSettings, 'offline_action' | 'offline_tolerance_seconds'>,
+) {
+  return requestClient.put<XrayAuthorizationSettings>('/settings/xray-lease', data);
 }
 
 /** 主控本地备份（.shionbak 加密归档）。 */

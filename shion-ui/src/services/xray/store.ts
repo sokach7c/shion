@@ -5,10 +5,11 @@ import { toast } from '@/components/ui/toast';
 import { queryClient } from '@/lib/query-client';
 import { queryKeys } from '@/services/query-keys';
 import { getResourceRemovalError } from '@/services/xray/diff';
-import { userAuthorizedInbound } from '@/services/xray/model';
+import { userAuthorizedInbound, validateXraySettings } from '@/services/xray/model';
 import { editInbound, editOutbound, invalidateXrayViews, xrayQueryOptions } from '@/services/xray/queries';
 import {
   defaultXrayConfig,
+  type PortForward,
   type RoutingRule,
   type XrayConfig,
   type XrayInbound,
@@ -42,7 +43,7 @@ export type SyncState = {
 };
 export type XrayEditBaseline = { base: number; expected: string; editor: XrayConfig };
 /** Local draft only; conflicts are derived from the current query data. */
-export type XrayDraft = { base: number; expected: string; original: XrayConfig; editor: XrayConfig };
+export type XrayDraft = { base: number; expected: string; editor: XrayConfig };
 type XrayState = {
   draftRevision: number;
   drafts: Record<string, XrayDraft>;
@@ -52,7 +53,12 @@ type XrayState = {
   /** Replace the cached server state (e.g. after an explicit refetch). */
   hydrate: (id: string, data: XrayVersionState) => void;
   load: (id: string) => Promise<void>;
-  update: (id: string, change: (config: XrayConfig) => XrayConfig, base?: number | XrayEditBaseline) => boolean;
+  update: (
+    id: string,
+    change: (config: XrayConfig) => XrayConfig,
+    base?: number | XrayEditBaseline,
+    options?: { silent?: boolean },
+  ) => boolean;
   syncNow: (id: string, review: () => Promise<boolean>) => Promise<void>;
   reset: (id: string) => Promise<boolean>;
 };
@@ -87,7 +93,13 @@ const memo = <T>(derive: (data: XrayVersionState) => T) => {
 };
 
 const deriveEditor = memo((data) =>
-  data.editor ? { ...data.editor, inbounds: data.editor.inbounds.map(userAuthorizedInbound) } : blank,
+  data.editor
+    ? {
+        ...data.editor,
+        forwards: data.editor.forwards ?? [],
+        inbounds: data.editor.inbounds.map(userAuthorizedInbound),
+      }
+    : blank,
 );
 const deriveSync = memo((data): SyncState => {
   const p = data.publication;
@@ -152,7 +164,7 @@ export const useXrayStore = create<XrayState>((set, get) => ({
     // Rejects on failure so callers (e.g. discarding a draft) never act on stale state.
     await queryClient.fetchQuery({ ...xrayQueryOptions(id), staleTime: 0 });
   },
-  update: (id, change, base) => {
+  update: (id, change, base, options) => {
     if (get().busy[id] || !loadedFor(id)) {
       toast.error('客户端尚未加载或有未确认操作，请先核对状态');
       return false;
@@ -162,13 +174,18 @@ export const useXrayStore = create<XrayState>((set, get) => ({
       draftFor(id)?.conflict ||
       (typeof base === 'object' ? !matchesXrayEditBaseline(id, base) : base !== undefined && base !== sync.desired)
     ) {
-      toast.error('配置基线已变化，请保留修改并核对差异');
+      toast.error('服务端配置已变化，请先点击重置还原当前配置后再编辑');
       return false;
     }
     const old = get().drafts[id];
-    const original = configFor(id);
-    const editor = change(original);
-    if (JSON.stringify(original) === JSON.stringify(editor)) return true;
+    const current = configFor(id);
+    const editor = change(current);
+    if (JSON.stringify(current) === JSON.stringify(editor)) return true;
+    const saved = editorFor(serverState(id));
+    if (JSON.stringify(saved) === JSON.stringify(editor)) {
+      if (old) dropDraft(id);
+      return true;
+    }
     set((state) => ({
       draftRevision: state.draftRevision + 1,
       drafts: {
@@ -176,19 +193,23 @@ export const useXrayStore = create<XrayState>((set, get) => ({
         [id]: {
           base: old?.base ?? sync.desired,
           expected: old?.expected ?? sync.publication,
-          original: old?.original ?? structuredClone(original),
           editor,
         },
       },
     }));
-    toast.success('已暂存到当前浏览器，发布后生效');
+    if (!options?.silent) toast.success('已暂存为本地草稿，发布后生效');
     return true;
   },
   discard: async (id) => {
     const epoch = useAuthStore.getState().sessionEpoch;
-    await get().load(id);
-    if (epoch !== useAuthStore.getState().sessionEpoch || get().busy[id]) return;
+    if (get().busy[id]) return;
     dropDraft(id);
+    try {
+      await get().load(id);
+    } catch {
+      // 草稿已在本地清除并还原为当前缓存配置；刷新失败时静默忽略。
+    }
+    if (epoch !== useAuthStore.getState().sessionEpoch || get().busy[id]) return;
   },
   syncNow: async (id, review) => {
     if (get().busy[id] || !loadedFor(id)) return;
@@ -196,10 +217,15 @@ export const useXrayStore = create<XrayState>((set, get) => ({
     const draft = draftFor(id);
     const sync = syncFor(id);
     if (draft?.conflict) {
-      toast.error('服务端配置已变化，请核对差异或丢弃本地修改');
+      toast.error('服务端配置已变化，请点击重置还原当前配置后再重新编辑');
       return;
     }
     const editor = structuredClone(configFor(id));
+    const invalidSettings = validateXraySettings(editor.settings);
+    if (invalidSettings) {
+      toast.error(`高级设置无效：${invalidSettings.message}`);
+      return;
+    }
     if (!(await review())) return;
     if (epoch !== useAuthStore.getState().sessionEpoch || get().busy[id]) return;
     if (JSON.stringify(editor) !== JSON.stringify(configFor(id))) {
@@ -279,6 +305,11 @@ export function useXrayEditorConfig(serverId: string) {
   return draft ?? editorFor(data);
 }
 
+/** 服务端已保存的高级设置，用于在设置页高亮与已保存版本的字段差异。 */
+export function useXraySavedSettings(serverId: string) {
+  return editorFor(useServerState(serverId)).settings;
+}
+
 export function useXrayRendered(serverId: string) {
   return renderedOf(useServerState(serverId));
 }
@@ -349,6 +380,21 @@ export function xrayActions(serverId: string, base?: number) {
         ...config,
         inbounds: config.inbounds.filter((entry) => entry.id !== item.id),
       })),
+    saveForward: (item: PortForward, options?: { silent?: boolean }) =>
+      useXrayStore
+        .getState()
+        .update(serverId, (config) => ({ ...config, forwards: upsert(config.forwards ?? [], item) }), base, options),
+    removeForward: (item: PortForward, options?: { silent?: boolean }) =>
+      useXrayStore
+        .getState()
+        .update(
+          serverId,
+          (config) => ({ ...config, forwards: (config.forwards ?? []).filter((entry) => entry.id !== item.id) }),
+          base,
+          options,
+        ),
+    reorderForwards: (next: PortForward[]) =>
+      update(serverId, (config) => ({ ...config, forwards: reorder(config.forwards ?? [], next) })),
     saveOutbound: (item: XrayOutbound) => update(serverId, (config) => editOutbound(config, item)),
     importOutbounds: (items: XrayOutbound[]) =>
       update(serverId, (config) => ({ ...config, outbounds: [...config.outbounds, ...items] })),
@@ -373,7 +419,8 @@ export function xrayActions(serverId: string, base?: number) {
       })),
     moveRule: (id: string, delta: number) =>
       update(serverId, (config) => ({ ...config, rules: move(config.rules, id, delta) })),
-    saveSettings: (settings: XraySettings) => update(serverId, (config) => ({ ...config, settings })),
+    saveSettings: (settings: XraySettings) =>
+      useXrayStore.getState().update(serverId, (config) => ({ ...config, settings }), base, { silent: true }),
   };
 }
 

@@ -1,6 +1,5 @@
 import {
   BrowserIcon as Browser,
-  CheckmarkCircle02Icon as CircleCheck,
   CloudUploadIcon as CloudUpload,
   Image01Icon as ImageIcon,
   LibraryIcon as Library,
@@ -13,15 +12,15 @@ import {
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { type CSSProperties, type ReactNode, useId, useState } from 'react';
+import { type CSSProperties, type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import {
   type ClientFakeSite,
   type FakeSite,
   type FakeSiteAccess,
   getClientFakeSiteApi,
   operateFakeSiteApi,
-  reconcileFakeSiteApi,
 } from '@/apis/fake-sites';
+import { getTaskApi } from '@/apis/infrastructure';
 import { Pill, type PillTone } from '@/components/display/pill';
 import { ConfirmPopover } from '@/components/feedback/confirm-popover';
 import { LoadingBlock } from '@/components/feedback/loading';
@@ -65,7 +64,7 @@ function CategoryBadge({ category, className }: { category: string; className?: 
   );
 }
 
-/** 执行结果与自动同步分别展示，未知结果只核对回执。 */
+/** 网站操作结果与客户端实时状态分别展示。 */
 const operationStates: Record<
   string,
   {
@@ -247,7 +246,6 @@ function SiteOverview({
   pendingSite,
   stale,
   blocked,
-  busy,
   onRun,
 }: {
   row: ClientFakeSite;
@@ -255,14 +253,13 @@ function SiteOverview({
   pendingSite: FakeSite | undefined;
   stale: boolean;
   blocked: boolean;
-  busy: boolean;
-  onRun: (action: 'start' | 'stop' | 'remove' | 'reconcile') => Promise<unknown>;
+  onRun: (action: 'start' | 'stop' | 'remove') => Promise<unknown>;
 }) {
   const shown = pendingSite ?? site;
   const runtime = runtimeOf(row, stale);
   const operation = row.syncing
     ? {
-        label: '同步中 · 自动续接',
+        label: '同步中',
         tone: 'sky' as PillTone,
       }
     : (operationStates[row.status] ?? {
@@ -270,7 +267,6 @@ function SiteOverview({
         tone: 'neutral' as PillTone,
       });
   const switching = row.pending_site_id && row.pending_site_id !== row.site_id;
-  const reconcilable = !row.syncing && row.operation_id && ['pending', 'unknown', 'failed'].includes(row.status);
   const missingOnAgent = !stale && row.status === 'confirmed' && row.live.status === 'confirmed' && !row.live.digest;
   const listenerDown =
     !stale &&
@@ -281,7 +277,7 @@ function SiteOverview({
   const { applied_access: applied, desired_access: desired, certificate_installation: installation } = row;
   // 启动需要客户端已确认部署了网站文件；不可用时说明原因。
   const startHint = blocked
-    ? '有未完成的操作，请等待或核对结果'
+    ? '有未完成的操作，请等待操作完成'
     : stale || row.live.status !== 'confirmed'
       ? '运行状态未确认，暂不能启动'
       : !row.live.digest
@@ -384,18 +380,15 @@ function SiteOverview({
       )}
       <footer className="flex flex-wrap items-center gap-1.5 bg-inset/40 px-3.5 py-2">
         {row.live.running ? (
-          <ConfirmPopover
-            title="停止此网站？"
-            description="停止后网站不再对外提供访问，可随时重新启动。"
-            confirmText="停止"
-            trigger={
-              <Button variant="outline" size="xs" disabled={blocked || stale}>
-                <HugeiconsIcon icon={Stop} data-icon="inline-start" aria-hidden />
-                停止
-              </Button>
-            }
-            onConfirm={() => onRun('stop')}
-          />
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={blocked || stale}
+            onClick={() => void onRun('stop').catch(() => undefined)}
+          >
+            <HugeiconsIcon icon={Stop} data-icon="inline-start" aria-hidden />
+            停止
+          </Button>
         ) : (
           <Button
             variant="outline"
@@ -406,17 +399,6 @@ function SiteOverview({
           >
             <HugeiconsIcon icon={Play} data-icon="inline-start" aria-hidden />
             启动
-          </Button>
-        )}
-        {reconcilable && (
-          <Button
-            variant="outline"
-            size="xs"
-            disabled={busy}
-            onClick={() => void onRun('reconcile').catch(() => undefined)}
-          >
-            <HugeiconsIcon icon={CircleCheck} data-icon="inline-start" aria-hidden />
-            核对结果
           </Button>
         )}
         <span className="flex-1" />
@@ -452,22 +434,61 @@ export function FakeSiteBadge({ server }: { server: Client }) {
   const formId = useId();
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [operation, setOperation] = useState<{
+    clientId: string;
+    taskId: string;
+    action: Parameters<typeof operateFakeSiteApi>[1]['action'];
+  } | null>(null);
+  const confirmUntilRef = useRef(0);
+  const lastActionRef = useRef<Parameters<typeof operateFakeSiteApi>[1]['action'] | null>(null);
+  const settledTaskRef = useRef<string | null>(null);
+  const taskId = operation?.clientId === server.id ? operation.taskId : null;
+  const task = useQuery({
+    queryKey: queryKeys.tasks.detail(taskId),
+    queryFn: ({ signal }) => getTaskApi(taskId as string, signal),
+    enabled: Boolean(taskId),
+    refetchInterval: (q) => (q.state.data && !['pending', 'running'].includes(q.state.data.status) ? false : 1500),
+    refetchIntervalInBackground: false,
+  });
+  const taskRunning = Boolean(
+    taskId && !task.error && (!task.data || ['pending', 'running'].includes(task.data.status)),
+  );
   const sites = useQuery({
     ...fakeSitesOptions,
     enabled: open,
   });
-  // 操作进行中高频跟随进度，弹窗打开时适度刷新，关闭时低频刷新按钮状态。
+  // 操作进行中及刚结束的短确认窗口内轮询跟随实时状态；弹窗打开时按 10 秒轻刷新。
   const state = useQuery({
     queryKey: queryKeys.clients.fakeSite(server.id),
     queryFn: ({ signal }) => getClientFakeSiteApi(server.id, signal),
     refetchInterval: (query) => {
+      if (!server.online) return false;
       const current = query.state.data?.site;
       const active = Boolean(
-        current && (current.syncing || current.status === 'pending' || current.status === 'running'),
+        taskRunning || (current && (current.syncing || current.status === 'pending' || current.status === 'running')),
       );
-      if (active) return 2000;
-      return open ? 5000 : 30000;
+      if (active) return 1500;
+      if (confirmUntilRef.current > Date.now()) {
+        const expectedRunning =
+          lastActionRef.current === 'start' || lastActionRef.current === 'deploy'
+            ? true
+            : lastActionRef.current === 'stop'
+              ? false
+              : null;
+        const settled =
+          lastActionRef.current === 'remove'
+            ? !current
+            : Boolean(
+                current &&
+                current.live.status === 'confirmed' &&
+                (expectedRunning === null || current.live.running === expectedRunning),
+              );
+        if (!settled) return 1500;
+        confirmUntilRef.current = 0;
+      }
+      return open ? 10_000 : false;
     },
+    refetchIntervalInBackground: false,
   });
   const [instance, setInstance] = useState<ClientFakeSite>();
   const [site, setSite] = useState('');
@@ -479,15 +500,18 @@ export function FakeSiteBadge({ server }: { server: Client }) {
     meta: {
       inlineError: true,
     },
-    mutationFn: (
-      data:
-        | Parameters<typeof operateFakeSiteApi>[1]
-        | {
-            action: 'reconcile';
-          },
-    ) => (data.action === 'reconcile' ? reconcileFakeSiteApi(server.id) : operateFakeSiteApi(server.id, data)),
-    onSuccess: async (_, data) => {
-      if (data.action === 'deploy' || data.action === 'configure') setEditing(false);
+    mutationFn: async (data: Parameters<typeof operateFakeSiteApi>[1]) => {
+      const res = await operateFakeSiteApi(server.id, data);
+      return { taskId: res.task_id, message: '请求已受理，正在等待客户端确认…' };
+    },
+    onSuccess: (res, data) => {
+      lastActionRef.current = data.action;
+      confirmUntilRef.current = Date.now() + 12_000;
+      settledTaskRef.current = null;
+      setOperation({ clientId: server.id, taskId: res.taskId, action: data.action });
+    },
+    onSettled: async (_, error, data) => {
+      if (!error && (data.action === 'deploy' || data.action === 'configure')) setEditing(false);
       await Promise.all([
         cache.invalidateQueries({
           queryKey: queryKeys.clients.fakeSite(server.id),
@@ -498,10 +522,28 @@ export function FakeSiteBadge({ server }: { server: Client }) {
       ]);
     },
   });
+  const resetMutation = mutation.reset;
+  const taskStatus = task.data?.status;
+  useEffect(() => {
+    if (!taskId || !taskStatus || ['pending', 'running'].includes(taskStatus)) return;
+    if (settledTaskRef.current === taskId) return;
+    settledTaskRef.current = taskId;
+    confirmUntilRef.current = Date.now() + 8_000;
+    resetMutation();
+    void cache.invalidateQueries({ queryKey: queryKeys.clients.fakeSite(server.id) });
+    void cache.invalidateQueries({ queryKey: queryKeys.tasks.inbox });
+  }, [taskId, taskStatus, cache, server.id, resetMutation]);
+  const prevOnlineRef = useRef(server.online);
+  useEffect(() => {
+    if (prevOnlineRef.current !== server.online) {
+      prevOnlineRef.current = server.online;
+      void cache.invalidateQueries({ queryKey: queryKeys.clients.fakeSite(server.id) });
+    }
+  }, [server.online, cache, server.id]);
   const row = state.data?.site ?? null;
   const library = sites.data ?? [];
   const blocked =
-    mutation.isPending || Boolean(row && (row.syncing || ['pending', 'running', 'unknown'].includes(row.status)));
+    mutation.isPending || taskRunning || Boolean(row && (row.syncing || ['pending', 'running'].includes(row.status)));
   const full = Boolean(row);
   const find = (id: string | null) => library.find((item) => item.id === id);
   const openManager = () => {
@@ -509,6 +551,7 @@ export function FakeSiteBadge({ server }: { server: Client }) {
     setFormError(null);
     setEditing(false);
     setOpen(true);
+    void state.refetch();
   };
   const close = () => {
     if (!mutation.isPending) setOpen(false);
@@ -525,7 +568,7 @@ export function FakeSiteBadge({ server }: { server: Client }) {
     setPort(httpsConfigured ? 20667 : (target?.desired_access.port ?? target?.port ?? 20667));
     setEditing(true);
   };
-  const run = (action: 'start' | 'stop' | 'remove' | 'reconcile') =>
+  const run = (action: 'start' | 'stop' | 'remove') =>
     mutation.mutateAsync({
       action,
       expected_updated_at: row?.updated_at,
@@ -542,7 +585,8 @@ export function FakeSiteBadge({ server }: { server: Client }) {
     listenPort <= 65535;
   const chosen = find(site || null);
   const error = formError ?? (editing && mutation.isError ? mutation.error.message : null);
-  const runtime = row ? runtimeOf(row, state.isError) : null;
+  const stale = state.isError || !server.online;
+  const runtime = row ? runtimeOf(row, stale) : null;
   const badge: {
     label: string;
     dot: keyof typeof badgeDot;
@@ -563,32 +607,37 @@ export function FakeSiteBadge({ server }: { server: Client }) {
           label: '未配置',
           dot: 'none',
         }
-      : {
-          label: runtime.label,
-          dot: runtime.tone,
-          ...(row?.syncing || row?.status === 'pending' || row?.status === 'running'
-            ? {
-                note: '操作中',
-                noteClass: 'text-sky',
-                dot: 'busy' as const,
-              }
-            : row?.status === 'unknown'
+      : !server.online
+        ? {
+            label: server.enabled ? '离线' : '已停用',
+            dot: 'error',
+          }
+        : {
+            label: runtime.label,
+            dot: runtime.tone,
+            ...(taskRunning || row?.syncing || row?.status === 'pending' || row?.status === 'running'
               ? {
-                  note: '待核对',
-                  noteClass: 'text-amber',
-                  dot: 'unknown' as const,
+                  note: '操作中',
+                  noteClass: 'text-sky',
+                  dot: 'busy' as const,
                 }
-              : row?.status === 'failed'
+              : row?.status === 'unknown'
                 ? {
-                    note: '执行失败',
-                    noteClass: 'text-rose',
-                    dot: 'error' as const,
+                    note: '待核对',
+                    noteClass: 'text-amber',
+                    dot: 'unknown' as const,
                   }
-                : {}),
-        };
+                : row?.status === 'failed'
+                  ? {
+                      note: '执行失败',
+                      noteClass: 'text-rose',
+                      dot: 'error' as const,
+                    }
+                  : {}),
+          };
   const submit = (forceDeploy = false) => {
     if (mutation.isPending) return;
-    if (blocked) return setFormError('该客户端有未完成的操作，请等待或核对结果后再发布。');
+    if (blocked) return setFormError('该客户端有未完成的操作，请等待完成后再发布。');
     const missingOnAgent = Boolean(instance && instance.live.status === 'confirmed' && !instance.live.digest);
     const action =
       instance && (instance.site_id ?? '') === site && !forceDeploy && !missingOnAgent ? 'configure' : 'deploy';
@@ -617,7 +666,9 @@ export function FakeSiteBadge({ server }: { server: Client }) {
       <button type="button" className={headerBadgeClass} onClick={openManager} title="管理伪装网站">
         <span aria-hidden="true" className={cn('size-1.5 shrink-0 rounded-full', badgeDot[badge.dot])} />
         <span className="text-fg-3">伪装网站</span>
-        <span className={runtime?.tone === 'teal' ? 'text-fg-2' : 'text-fg-3'}>{badge.label}</span>
+        <span className={badge.dot === 'error' ? 'text-rose' : runtime?.tone === 'teal' ? 'text-fg-2' : 'text-fg-3'}>
+          {badge.label}
+        </span>
         {badge.note && <span className={badge.noteClass}>· {badge.note}</span>}
       </button>
       <Dialog
@@ -714,18 +765,12 @@ export function FakeSiteBadge({ server }: { server: Client }) {
             />
           ) : (
             <>
-              {blocked && (
-                <Notice tone="info">
-                  {row?.syncing || mutation.isPending
-                    ? '配置正在同步，连接恢复后会自动续接。'
-                    : '操作结果未知，系统会自动核对回执，也可手动核对。'}
-                </Notice>
-              )}
+              {blocked && <Notice tone="info">正在处理客户端操作，请稍候。</Notice>}
               {mutation.isError && <Notice tone="error">{mutation.error.message}</Notice>}
               {state.isError && <Notice tone="error">状态刷新失败，运行状态暂按未知处理，请重试。</Notice>}
               {mutation.isSuccess && (
                 <p role="status" className="text-12 text-fg-3">
-                  {mutation.variables.action === 'reconcile' ? '已核对回执。' : '请求已受理，请以客户端确认结果为准。'}
+                  {mutation.data.message}
                 </p>
               )}
               {row ? (
@@ -733,9 +778,8 @@ export function FakeSiteBadge({ server }: { server: Client }) {
                   row={row}
                   site={find(row.site_id)}
                   pendingSite={find(row.pending_site_id)}
-                  stale={state.isError}
+                  stale={stale}
                   blocked={blocked}
-                  busy={mutation.isPending}
                   onRun={run}
                 />
               ) : (

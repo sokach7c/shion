@@ -89,5 +89,5 @@ export function operateFakeSiteApi(
   return requestClient.post<{ task_id: string }>(`/clients/${id}/fake-site/operations`, data);
 }
 export function reconcileFakeSiteApi(id: string) {
-  return requestClient.post(`/clients/${id}/fake-site/reconcile`);
+  return requestClient.post<FakeSiteReport>(`/clients/${id}/fake-site/reconcile`);
 }

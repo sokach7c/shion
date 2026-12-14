@@ -43,16 +43,11 @@ export type SubscriberRow = {
   credentialVersion: number | undefined;
 };
 
-/** 直绑入站的计费读数，口径与套餐入站一致：30 秒内的真实上报且重置已确认才视为可用。 */
+/** 直绑入站的计费读数，口径与套餐入站一致：30 秒内的上报视为可用。 */
 export function directUsage(binding: DirectBinding, now = Date.now()) {
   const sample = binding.usage;
   const available = Boolean(
-    sample?.reported_at &&
-    now - Date.parse(sample.reported_at) <= 30000 &&
-    typeof sample.billed_bytes === 'number' &&
-    (sample.reset_sequence === undefined ||
-      sample.requested_reset_sequence === undefined ||
-      BigInt(sample.reset_sequence) >= BigInt(sample.requested_reset_sequence)),
+    sample?.reported_at && now - Date.parse(sample.reported_at) <= 30000 && typeof sample.billed_bytes === 'number',
   );
   const billed = (sample?.billed_bytes ?? 0) / GIB;
   const limit = binding.traffic_limit_gb;

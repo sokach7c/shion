@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, TypeGuard
 import app.services.fleet.clients as _clients_service
 import app.services.system.geodata as _geodata_service
 import app.services.xray.policies as authorization_service
-from app.common.errors import Conflict
 from app.core.database import Database
 from app.core.diagnostics import FailureThrottler
 from app.services.fleet.clients import ClientState
@@ -23,9 +22,7 @@ from app.services.fleet.maintenance import client_task, maintenance_busy
 from app.services.fleet.transport import TransportState
 from app.services.system.tasks import TaskState
 from app.services.xray._commands import (
-    _await_command,
     _managed_once,
-    command_response,
     control,
     force_authorization_sync,
     logs,
@@ -46,18 +43,13 @@ from app.services.xray._observations import (
     preserved_report,
 )
 from app.services.xray._synchronization import (
-    FALLBACK_SYNC_SECONDS,
-    GEODATA_RESEND_SECONDS,
-    _geodata_due,
     current_authorization,
     exchange,
-    fallback_due,
     notification_in_session,
     notify_pending,
     notify_publication,
     notify_published,
     pull_publication,
-    sync,
     sync_route_targets,
 )
 from app.services.xray._versions import (
@@ -97,17 +89,13 @@ __all__ = [
     "_stable_report",
     "_observed_publication",
     "_persist_due",
-    "_geodata_due",
     "current_authorization",
-    "fallback_due",
-    "sync",
     "notification_in_session",
     "notify_publication",
     "notify_published",
     "notify_pending",
     "sync_route_targets",
     "pull_publication",
-    "command_response",
     "exchange",
     "force_authorization_sync",
     "logs",
@@ -115,20 +103,16 @@ __all__ = [
     "control",
     "send_managed",
     "_managed_once",
-    "_await_command",
     "redact",
     "wire_config",
     "authorization_failed",
     "authorization_recovered",
-    "sync_failed",
     "disconnected",
     "deleted",
     "RUNTIME_ERRORS",
     "PRESERVED_REPORT_KEYS",
     "VOLATILE_REPORT_KEYS",
     "REPORT_PERSIST_SECONDS",
-    "GEODATA_RESEND_SECONDS",
-    "FALLBACK_SYNC_SECONDS",
     "json",
     "_geodata_service",
     "authorization_service",
@@ -154,16 +138,12 @@ class XrayState:
         )
         self.resources = ResourceState(db, clients, external_nodes)
         self.observed = {}
-        self.commands = {}
         self.scan_lock = asyncio.Lock()
         self.failures = FailureThrottler()
         self.sync_success = {}
         self.manual_syncs = set()
-        self.fallback_sync_at: dict[str, float] = {}
         # 客户端 → (发布 ID, 最近落库时间)，用于限制易变运行报告的写入频率。
         self.persisted_reports: dict[str, tuple[str, float]] = {}
-        # 客户端 → (GEO 配置摘要, 下发时间, WS 连接标识)，配置未变时不在每轮同步重复下发。
-        self.geodata_sent: dict[str, tuple[str, float, int | None]] = {}
         tasks.register(
             "xray.control",
             partial(control, self),
@@ -207,23 +187,14 @@ def authorization_recovered(state: XrayState, cid, source):
     state.failures.recovered((cid, source))
 
 
-def sync_failed(state: XrayState, cid, pid, stage, exc):
-    state.failures.failed((cid, "sync"), stage, exc)
-
-
 async def disconnected(state: XrayState, cid):
     state.observed.pop(cid, None)
     state.sync_success.pop(cid, None)
-    state.geodata_sent.pop(cid, None)
-    command = state.commands.pop(cid, None)
-    if command and not command["future"].done():
-        command["future"].set_exception(Conflict("连接已断开，操作结果需核对", code="agent_unconfirmed"))
 
 
 async def deleted(state: XrayState, cid):
     await disconnected(state, cid)
     state.persisted_reports.pop(cid, None)
-    state.fallback_sync_at.pop(cid, None)
     state.manual_syncs.discard(cid)
     for key in tuple(state.failures.entries):
         if key[0] == cid:

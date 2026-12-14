@@ -116,32 +116,44 @@ run_deploy() {
   require docker
   require unzip
   step '部署：Compose 模板、发布包与 setup.sh 场景'
-  local work bundle dir before after
+  local work bundle dir before after sum1 sum2
   (cd "$root" && POSTGRES_PASSWORD=placeholder docker compose --env-file .env.example --file compose.yaml config --quiet)
   (cd "$root" && POSTGRES_PASSWORD=placeholder docker compose --env-file .env.example --file compose.yaml --file compose.postgres.yaml config --quiet)
 
   work=$(scratch)
-  "$root/scripts/build-release.sh" 0.0.0 --output "$work/release" >/dev/null
-  bundle=$work/release/shion-0.0.0.zip
-  (cd "$work/release" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c shion-0.0.0.zip.sha256; else shasum -a 256 -c shion-0.0.0.zip.sha256; fi) >/dev/null
+  "$root/scripts/build-release.sh" --output "$work/release" >/dev/null
+  bundle=$work/release/shion.zip
+  (cd "$work/release" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c shion.zip.sha256; else shasum -a 256 -c shion.zip.sha256; fi) >/dev/null
+  sum1=$(cat "$work/release/shion.zip.sha256")
+  "$root/scripts/build-release.sh" --output "$work/release" >/dev/null
+  sum2=$(cat "$work/release/shion.zip.sha256")
+  [[ $sum1 == "$sum2" ]] || fail '重复构建 shion.zip 应逐字节可复现'
 
-  # PostgreSQL defaults, pinned release image, idempotent rerun.
+  # Custom image repo pins <repo>:latest across setup.sh, .env.example and compose.yaml.
+  "$root/scripts/build-release.sh" --image-repo example.com/team/shion --output "$work/custom-repo" >/dev/null
+  dir=$(unpack "$work/custom-repo-unpacked" "$work/custom-repo/shion.zip")
+  assert_line "$dir/.env.example" 'SHION_IMAGE=example.com/team/shion:latest'
+  assert_line "$dir/compose.yaml" "    image: \${SHION_IMAGE:-example.com/team/shion:latest}"
+  "$dir/setup.sh" --non-interactive --db sqlite >/dev/null
+  assert_line "$dir/.env" 'SHION_IMAGE=example.com/team/shion:latest'
+
+  # PostgreSQL defaults, latest release image, idempotent rerun.
   dir=$(unpack "$work/pg" "$bundle")
   "$dir/setup.sh" --non-interactive --db postgresql >/dev/null
-  before=$(cat "$dir/config.yml" "$dir/.env")
+  before=$(cat "$dir/.env")
   "$dir/setup.sh" --non-interactive --db sqlite >/dev/null
-  after=$(cat "$dir/config.yml" "$dir/.env")
+  after=$(cat "$dir/.env")
   [[ $before == "$after" ]] || fail '重复执行 setup.sh 修改了已有配置'
-  assert_line "$dir/.env" 'SHION_IMAGE=sokacho/shion:0.0.0'
+  [[ ! -e $dir/config.yml ]] || fail '不应生成已移除的 config.yml'
+  [[ -d $dir/data/postgres && ! -e $dir/pg-data ]] || fail 'PostgreSQL 数据目录应位于 data/postgres 且不应生成独立 pg-data'
+  assert_line "$dir/.env" 'SHION_IMAGE=sokacho/shion:latest'
   assert_line "$dir/.env" 'SHION_PORT=29880'
+  assert_line "$dir/.env" 'SHION_DATABASE_TYPE=postgresql'
+  assert_line "$dir/.env" 'POSTGRES_HOST=postgres'
   assert_match "$dir/.env" '^POSTGRES_PASSWORD=[0-9a-f]{64}$'
-  assert_match "$dir/config.yml" '^  route_prefix: "[a-z0-9]{16}"$'
-  assert_match "$dir/config.yml" '^  secret_key: "[0-9a-f]{64}"$'
-  assert_line "$dir/config.yml" '  type: postgresql'
-  assert_line "$dir/config.yml" '  host: postgres'
-  assert_absent "$dir/config.yml" 'path: shion.db'
-  [[ $(grep '^POSTGRES_PASSWORD=' "$dir/.env" | cut -d= -f2) == "$(sed -n 's/^  password: "\(.*\)"$/\1/p' "$dir/config.yml")" ]] ||
-    fail 'config.yml 与 .env 的 PostgreSQL 口令不一致'
+  assert_match "$dir/.env" '^SHION_ROUTE_PREFIX=[a-z0-9]{16}$'
+  assert_match "$dir/.env" '^SHION_SECRET_KEY=[0-9a-f]{64}$'
+  assert_absent "$dir/.env" 'SHION_SQLITE_PATH='
   (cd "$dir" && docker compose config --quiet)
 
   # SQLite, custom port and prefix.
@@ -149,23 +161,35 @@ run_deploy() {
   "$dir/setup.sh" --non-interactive --db sqlite --port 18080 --route-prefix custom_panel_01 >/dev/null
   assert_line "$dir/.env" 'SHION_PORT=18080'
   assert_line "$dir/.env" 'COMPOSE_FILE=compose.yaml'
-  assert_line "$dir/config.yml" '  route_prefix: "custom_panel_01"'
-  assert_line "$dir/config.yml" '  path: shion.db'
+  assert_line "$dir/.env" 'SHION_DATABASE_TYPE=sqlite'
+  assert_line "$dir/.env" 'SHION_SQLITE_PATH=shion.db'
+  assert_line "$dir/.env" 'SHION_ROUTE_PREFIX=custom_panel_01'
+  assert_match "$dir/.env" '^SHION_SECRET_KEY=[0-9a-f]{64}$'
+  [[ ! -e $dir/data/postgres && ! -e $dir/pg-data ]] || fail 'SQLite 模式不应创建 PostgreSQL 数据目录'
   (cd "$dir" && docker compose config --quiet)
 
   # Route prefix disabled.
   dir=$(unpack "$work/noprefix" "$bundle")
   "$dir/setup.sh" --non-interactive --db sqlite --port 28080 --no-route-prefix >/dev/null
-  assert_line "$dir/config.yml" '  route_prefix: ""'
+  assert_line "$dir/.env" 'SHION_ROUTE_PREFIX='
 
-  # Existing data without configuration must never get new credentials.
+  # Existing data without configuration must never get new credentials (both SQLite and PG).
   dir=$(unpack "$work/refuse" "$bundle")
   touch "$dir/data/shion.db"
   if "$dir/setup.sh" --non-interactive >/dev/null 2>&1; then fail '已有数据且缺少配置时 setup.sh 应拒绝执行'; fi
-  [[ ! -e $dir/config.yml && ! -e $dir/.env ]] || fail '拒绝执行时不应生成配置'
+  [[ ! -e $dir/.env ]] || fail '拒绝执行时不应生成配置'
+
+  dir=$(unpack "$work/refuse-pg" "$bundle")
+  mkdir -p "$dir/data/postgres/18"
+  touch "$dir/data/postgres/18/PG_VERSION"
+  if "$dir/setup.sh" --non-interactive --db postgresql >/dev/null 2>&1; then fail '已有 PostgreSQL 数据且缺少配置时 setup.sh 应拒绝执行'; fi
+  [[ ! -e $dir/.env ]] || fail '拒绝执行时不应生成配置'
 
   # Invalid input exits with status 2.
   local status
+  status=0
+  "$root/scripts/build-release.sh" 0.0.0 --output "$work/invalid" >/dev/null 2>&1 || status=$?
+  [[ $status == 2 ]] || fail "build-release.sh 不再接受版本号参数，应以状态 2 退出（实际 ${status}）"
   for args in '--db mysql' '--port 70000' '--route-prefix api' '--route-prefix admin12345'; do
     status=0
     # shellcheck disable=SC2086 # intentional word splitting of the argument pairs
@@ -182,8 +206,8 @@ run_image() {
   local work dir status prefix port=39880 tag=shion:check
   "$root/scripts/build-image.sh" --tag "$tag"
   work=$(scratch)
-  "$root/scripts/build-release.sh" 0.0.0 --output "$work/release" >/dev/null
-  dir=$(unpack "$work/smoke" "$work/release/shion-0.0.0.zip")
+  "$root/scripts/build-release.sh" --output "$work/release" >/dev/null
+  dir=$(unpack "$work/smoke" "$work/release/shion.zip")
   "$dir/setup.sh" --non-interactive --db sqlite --port "$port" >/dev/null
   sed -i.bak "s|^SHION_IMAGE=.*|SHION_IMAGE=$tag|" "$dir/.env"
   cleanup_compose+=("$dir")
@@ -197,7 +221,7 @@ run_image() {
     (cd "$dir" && docker compose --project-name shion-check logs --tail 80 shion) >&2 || true
     fail "容器健康检查未通过：$status"
   fi
-  prefix=$(sed -n 's/^  route_prefix: "\(.*\)"$/\1/p' "$dir/config.yml")
+  prefix=$(sed -n 's/^SHION_ROUTE_PREFIX=\(.*\)$/\1/p' "$dir/.env")
   curl -fsS "http://127.0.0.1:$port/" >/dev/null || fail '伪装首页不可访问'
   curl -fsS "http://127.0.0.1:$port/$prefix/api/v1/setup/status" | grep -q '"data"' || fail '主控 API 不可访问'
   status=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/_shion_health")

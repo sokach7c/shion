@@ -79,6 +79,7 @@ async def client_history(db: Database, cid, range_name="24h", group="all", objec
         if await session.get(Client, cid) is None:
             raise NotFound("客户端不存在")
         storage = (await load_policy(session))[0]
+        settings = await settings_in(session)
     fields = {
         "system": [name for name, spec in METRICS.items() if spec.group == "system"],
         "network": ["network.rx.rate", "network.tx.rate", "network.rx.delta", "network.tx.delta"],
@@ -88,7 +89,12 @@ async def client_history(db: Database, cid, range_name="24h", group="all", objec
         "users": ["xray.user_inbound.uplink.delta", "xray.user_inbound.downlink.delta"],
     }
     names = list(dict.fromkeys(fields["system"] + fields["network"])) if group == "all" else fields[group]
-    start_ms, end_ms, step, _ = resolve_window(range_name, start, end, storage=storage)
+    min_step = 0
+    if group == "probe" and settings["probe_interval_seconds"] > 60:
+        min_step = 300000
+    elif group in {"system", "all"} and settings["system_interval_seconds"] > 60:
+        min_step = 300000
+    start_ms, end_ms, step, _ = resolve_window(range_name, start, end, storage=storage, min_step=min_step)
     query = MetricQuery.model_validate(
         {
             "client_ids": [cid],

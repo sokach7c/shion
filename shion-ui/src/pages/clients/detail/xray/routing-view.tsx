@@ -32,7 +32,6 @@ import {
   UserPicker,
   useXrayResources,
 } from '@/pages/clients/detail/xray/resource-fields';
-import { useSettingsDraft } from '@/pages/clients/detail/xray/shared';
 import type { Client as Server } from '@/services/clients/model';
 import {
   conditionValues,
@@ -384,34 +383,27 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
   const config = useXrayConfig(server.id);
   const resources = useXrayResources(server.id);
   const actions = xrayActions(server.id);
-  const { draft, baseline, base, update: setDraft, clear } = useSettingsDraft(server.id, settings);
   const [editing, setEditing] = useState<RoutingRule | 'new' | null>(null);
-  const set = (patch: Partial<XraySettings>) => setDraft((current) => ({ ...current, ...patch }));
-  const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
+  const set = (patch: Partial<XraySettings>) => actions.saveSettings({ ...settings, ...patch });
   const enabledOutbounds = config.outbounds.filter((item) => item.enabled);
   const outboundTags = enabledOutbounds.map((item) => item.tag);
   const allOutboundTags = config.outbounds.map((item) => item.tag);
   const blockTag = enabledOutbounds.find((item) => item.protocol === 'blackhole')?.tag;
   const directTag = enabledOutbounds.find((item) => item.protocol === 'freedom')?.tag;
   const inbounds = config.inbounds.filter((item) => item.enable);
-  const fallback = (outboundTags.includes(draft.defaultOutbound) && draft.defaultOutbound) || outboundTags[0] || '';
+  const fallback =
+    (outboundTags.includes(settings.defaultOutbound) && settings.defaultOutbound) || outboundTags[0] || '';
 
   async function remove(rule: RoutingRule) {
     const ok = await confirmDialog({
       title: `删除规则${rule.name ? ` ${rule.name}` : ''}？`,
-      description: '规则删除保存后仍需显式发布。',
+      description: '规则删除后仍需点击顶部发布才会生效。',
       confirmText: '删除规则',
       variant: 'destructive',
     });
     if (!ok) return;
     if (!(await actions.removeRule(rule))) return;
     toast.success('已删除路由规则');
-  }
-
-  async function save() {
-    if (!(await xrayActions(server.id, base).saveSettings(draft))) return;
-    clear();
-    toast.success('路由设置已保存', { description: '已生成新修订，发布后生效。' });
   }
 
   return (
@@ -455,14 +447,14 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
             <SwitchRow
               label="BitTorrent"
               hint="依赖入站嗅探识别。"
-              checked={draft.blockTorrent}
+              checked={settings.blockTorrent}
               onCheckedChange={(value) => set({ blockTorrent: value })}
             />
             <Row label="IP" stacked>
               <GeoTokenField
                 kind="geoip"
                 label="阻断 IP"
-                value={draft.blockedIps}
+                value={settings.blockedIps}
                 onChange={(value) => set({ blockedIps: value })}
                 placeholder="geoip:private"
               />
@@ -470,7 +462,7 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
             <Row label="域名" stacked>
               <fieldset className="flex flex-wrap gap-1.5" aria-label="阻断域名预设">
                 {blockingPresets.map((preset) => {
-                  const included = preset.domains.every((domain) => draft.blockedDomains.includes(domain));
+                  const included = preset.domains.every((domain) => settings.blockedDomains.includes(domain));
                   return (
                     <Button
                       key={preset.name}
@@ -479,10 +471,9 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
                       variant="outline"
                       disabled={included}
                       onClick={() =>
-                        setDraft((current) => ({
-                          ...current,
-                          blockedDomains: [...new Set([...current.blockedDomains, ...preset.domains])],
-                        }))
+                        set({
+                          blockedDomains: [...new Set([...settings.blockedDomains, ...preset.domains])],
+                        })
                       }
                     >
                       {preset.name}
@@ -494,11 +485,11 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
               <GeoTokenField
                 kind="geosite"
                 label="阻断域名"
-                value={draft.blockedDomains}
+                value={settings.blockedDomains}
                 onChange={(value) => set({ blockedDomains: value })}
                 placeholder="geosite:category-ads-all"
               />
-              <p className="text-12 text-fg-3">预设只补充缺少的条目；可在列表中移除，保存并发布后生效。</p>
+              <p className="text-12 text-fg-3">预设只补充缺少的条目；修改直接写入本地草稿，顶部发布后生效。</p>
             </Row>
           </BuiltinCard>
           <BuiltinCard tone="teal" title="直连" target={directTag} missing="缺少启用的 Freedom 出站">
@@ -506,7 +497,7 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
               <GeoTokenField
                 kind="geoip"
                 label="直连 IP"
-                value={draft.directIps}
+                value={settings.directIps}
                 onChange={(value) => set({ directIps: value })}
                 placeholder="geoip:cn"
               />
@@ -515,7 +506,7 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
               <GeoTokenField
                 kind="geosite"
                 label="直连域名"
-                value={draft.directDomains}
+                value={settings.directDomains}
                 onChange={(value) => set({ directDomains: value })}
                 placeholder="geosite:cn"
               />
@@ -628,10 +619,10 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
         <FormCard>
           <Row
             label="默认出站"
-            hint={draft.defaultOutbound ? '手动指定。' : `按出站顺序，当前为 ${outboundTags[0] ?? '无'}。`}
+            hint={settings.defaultOutbound ? '手动指定。' : `按出站顺序，当前为 ${outboundTags[0] ?? '无'}。`}
           >
             <SelectMenu
-              value={draft.defaultOutbound || '__order__'}
+              value={settings.defaultOutbound || '__order__'}
               onChange={(value) => set({ defaultOutbound: value === '__order__' ? '' : value })}
               options={[
                 { value: '__order__', label: '按出站顺序' },
@@ -643,7 +634,7 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
           </Row>
           <Row label="域名策略" hint="IPIfNonMatch：域名未命中时解析为 IP 再匹配。">
             <SelectMenu
-              value={draft.routingStrategy}
+              value={settings.routingStrategy}
               onChange={(value) => set({ routingStrategy: value as XraySettings['routingStrategy'] })}
               options={(['AsIs', 'IPIfNonMatch', 'IPOnDemand'] as const).map((value) => ({ value, label: value }))}
               ariaLabel="域名策略"
@@ -660,24 +651,6 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
           </p>
         )}
       </Stage>
-
-      <div
-        className={cn(
-          'sticky bottom-4 z-10 mt-6 flex items-center justify-between gap-3 rounded-card bg-raised px-4 py-2.5 shadow-popover transition-[opacity,translate] duration-200 motion-reduce:transition-none',
-          dirty ? 'translate-y-0 opacity-100' : 'pointer-events-none translate-y-2 opacity-0',
-        )}
-        aria-hidden={!dirty}
-      >
-        <p className="text-12 text-fg-2">内置规则或默认出口有未保存的修改</p>
-        <div className="flex items-center gap-1.5">
-          <Button variant="ghost" size="sm" tabIndex={dirty ? 0 : -1} onClick={clear}>
-            撤销
-          </Button>
-          <Button size="sm" tabIndex={dirty ? 0 : -1} variant="primary" onClick={save}>
-            保存
-          </Button>
-        </div>
-      </div>
 
       {editing && (
         <RuleEditor

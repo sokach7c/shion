@@ -122,6 +122,7 @@ class ContractAndTaskTests(DomainCase):
                     title="title",
                     body="body",
                     sent_at="2026-01-01T00:00:00Z",
+                    delivery_status="sent",
                 )
             )
             session.commit()

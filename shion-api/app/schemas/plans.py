@@ -91,17 +91,43 @@ def milliseconds(value: datetime) -> datetime:
 GrantTime = Annotated[AwareDatetime, AfterValidator(milliseconds)]
 
 
+class RelayForwardRef(Model):
+    client_id: ID
+    forward_id: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_.-]+$")
+
+
+class RelayForwardOption(RelayForwardRef):
+    target_key: str
+    client_name: str
+    remark: str
+    host: str
+    port: int
+    network: Literal["tcp", "udp", "tcp,udp"]
+    online: bool
+    published: bool
+
+
+class RelayForwardCatalog(Model):
+    items: list[RelayForwardOption]
+
+
 class PlanInbound(Model):
     ip_limit: int = Field(default=0, ge=0, le=1000000)
     ip_filter: IPFilter = Field(default_factory=IPFilter)
 
     key: InboundKey
+    relay_forwards: list[RelayForwardRef] = Field(default_factory=list, max_length=32)
     traffic_limit_gb: Decimal = Field(default=Decimal(0), ge=0, le=8388607, decimal_places=2)
     speed_limit_mbps: Decimal = Field(default=Decimal(0), ge=0, le=1000000, decimal_places=2)
     connection_limit: int = Field(default=0, ge=0, le=1000000)
     traffic_direction: TrafficDirection = TrafficDirection.TOTAL
     multiplier: Decimal = Field(default=Decimal("1"), gt=0, le=10000, decimal_places=2)
     traffic_mode: TrafficMode | None = None
+
+    @field_validator("relay_forwards")
+    @classmethod
+    def distinct_forwards(cls, refs):
+        return list({(ref.client_id, ref.forward_id): ref for ref in refs}.values())
 
 
 class PlanPayload(Model):
@@ -244,7 +270,6 @@ class UsageView(BaseModel):
     period_start: str | None = None
     next_reset: str | None = None
     reset_sequence: str = "0"
-    requested_reset_sequence: str = "0"
 
 
 class AssignmentView(BaseModel):
@@ -262,6 +287,8 @@ class AssignmentView(BaseModel):
 
 
 class AuthorizationView(BaseModel):
+    client_traffic_sample_error: bool = False
+    source_geoip_pending: bool = False
     revision: str
     applied_revision: str | None = None
     reported_at: str | None = None
@@ -299,7 +326,6 @@ class SourceBinding(BaseModel):
 
 
 class SourceBindings(BaseModel):
-    source_geoip: bool
     missing_geoip: str | None
     confirmed: bool
     count: int

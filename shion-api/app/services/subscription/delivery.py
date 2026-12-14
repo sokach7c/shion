@@ -6,10 +6,11 @@ from sqlalchemy import func, select
 
 import app.services.fleet.clients as _clients_service
 import app.services.plans.service as _plans_service
-from app.common.errors import Conflict, Forbidden
+from app.common.errors import Conflict, Forbidden, Invalid
 from app.models import Client, InboundIdentity, User, XrayPublication
 from app.models.base import utc_now
 from app.models.plans import PlanUsage
+from app.services.plans import relays
 from app.services.plans.access import grants
 from app.services.subscription.links import export_protocols, share_links
 from app.services.subscription.names import context_for, render_name, unique_name
@@ -20,6 +21,10 @@ def row_values(row):
     if row is None:
         return ()
     return tuple((column.name, str(getattr(row, column.name))) for column in row.__table__.columns)
+
+
+def relay_ids(rows):
+    return {ref["client_id"] for grant in rows for ref in grant.limits.relay_forwards}
 
 
 async def fingerprint(database, uid):
@@ -37,7 +42,7 @@ async def fingerprint_in(session, uid):
         await session.execute(
             select(Client.id, Client.enabled, func.max(XrayPublication.id))
             .join(XrayPublication, XrayPublication.client_id == Client.id)
-            .where(Client.id.in_(clients))
+            .where(Client.id.in_(clients) | Client.id.in_(relay_ids(rows)))
             .group_by(Client.id, Client.enabled)
             .order_by(Client.id)
         )
@@ -85,6 +90,29 @@ async def effective_grants(session, user, *, for_editor=False):
     return result
 
 
+def append_endpoint(
+    result, used_names, template, key, client, inbound, credential, host, *, port=None, relay=None, sni_fallback=None
+):
+    names = {}
+    for protocol in export_protocols(inbound):
+        context = context_for(client, inbound, host, protocol, port=port, relay=relay)
+        names[protocol] = unique_name(render_name(template, context), used_names)
+    links = share_links(inbound, credential, host, names, port=port, sni_fallback=sni_fallback)
+    nodes = [
+        {"key": f"{key}:{protocol}", "name": title, "protocol": protocol, "link": link}
+        for protocol, title, link in links
+    ]
+    result["nodes"].extend(nodes)
+    result["entries"].append(
+        {
+            "key": key,
+            "name": next(iter(names.values())),
+            "host": host,
+            "links": [{"key": node["key"], "label": node["protocol"].upper(), "link": node["link"]} for node in nodes],
+        }
+    )
+
+
 async def generate(plans, clients, session, user, assignment, *, require_available=True, for_editor=False):
     """The caller resolves the subject; this function never compiles or writes grants."""
     result = {"entries": [], "nodes": [], "warnings": []}
@@ -106,7 +134,10 @@ async def generate(plans, clients, session, user, assignment, *, require_availab
         raise Conflict("授权入站身份缺失，请核对套餐及直绑入站记录")
     pairs = [(g, identities[g.inbound_id]) for g in access]
     pairs.sort(key=lambda pair: (pair[1].client_id, pair[1].editor_id))
-    endpoints = await published_endpoints(session, {identity.client_id for _, identity in pairs})
+    relay_clients = relay_ids(access)
+    endpoints = await published_endpoints(session, {identity.client_id for _, identity in pairs} | relay_clients)
+    forwards = {cid: relays.by_id(endpoints[cid][2].editor) for cid in relay_clients if cid in endpoints}
+    relay_warnings = []
 
     name_template = (await read_in(session)).node_name_template
     used_names = {"DIRECT", "REJECT", *(module["name"] for module in TEMPLATE_DATA["modules"])}
@@ -132,30 +163,42 @@ async def generate(plans, clients, session, user, assignment, *, require_availab
             continue
         try:
             selected = _plans_service.get_client(plans.credential_key, grant, identity, inbound)
-            target_names = set(used_names)
-            names = {
-                protocol: unique_name(
-                    render_name(name_template, context_for(client, inbound, host, protocol)), target_names
-                )
-                for protocol in export_protocols(inbound)
-            }
-            links = share_links(inbound, selected, host, names)
-            used_names.update(target_names)
-            nodes = [
-                {"key": f"{key}:{protocol}", "name": title, "protocol": protocol, "link": link}
-                for protocol, title, link in links
-            ]
-            result["nodes"].extend(nodes)
-            result["entries"].append(
-                {
-                    "key": key,
-                    "name": next(iter(names.values())),
-                    "host": host,
-                    "links": [
-                        {"key": node["key"], "label": node["protocol"].upper(), "link": node["link"]} for node in nodes
-                    ],
-                }
-            )
+            append_endpoint(result, used_names, name_template, key, client, inbound, selected, host)
         except (KeyError, ValueError, TypeError):
             result["warnings"].append(f"{name}：当前协议或传输配置无法导出分享链接。")
+            continue
+        for ref in grant.limits.relay_forwards:
+            cid, fid = ref["client_id"], ref["forward_id"]
+            forward = forwards.get(cid, {}).get(fid)
+            if not forward or relays.target_key(forward) != key:
+                relay_warnings.append(f"{name}：中转 {cid}:{fid} 尚未发布、已停用或目标已变更，已跳过。")
+                continue
+            relay, relay_pub, _ = endpoints[cid]
+            relay_host = client_host(relay)
+            label = f"{name}：中转 {relay.name}[{fid}]"
+            if not relay.enabled or not relay_host:
+                relay_warnings.append(f"{label} 已停用或缺少连接地址，已跳过。")
+                continue
+            if require_available and (not _clients_service.is_online(clients, relay) or relay_pub.status != "applied"):
+                relay_warnings.append(f"{label} 离线或配置尚未生效，已跳过。")
+                continue
+            try:
+                append_endpoint(
+                    result,
+                    used_names,
+                    name_template,
+                    f"{key}:relay:{cid}:{fid}",
+                    client,
+                    inbound,
+                    selected,
+                    relay_host,
+                    port=forward["port"],
+                    relay=relay,
+                    sni_fallback=host,
+                )
+            except (Invalid, KeyError, ValueError, TypeError):
+                relay_warnings.append(f"{label} 无法生成节点名称或分享链接，已跳过。")
+    # Only failures of the original endpoints should prevent a complete download.
+    result["direct_errors"] = result["warnings"]
+    result["warnings"] = result["direct_errors"] + relay_warnings
     return result

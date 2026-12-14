@@ -33,7 +33,7 @@ from app.schemas.backups import BackupPassword, BackupView
 from app.schemas.clash import SourceSecuritySettings
 from app.schemas.history import HistorySettings
 from app.schemas.ids import ID
-from app.schemas.records import NotificationSettings, NotificationSettingsUpdate, TaskCreated
+from app.schemas.records import NotificationSettings, NotificationSettingsUpdate, NotificationTestResult
 from app.schemas.response import ApiResponse
 from app.schemas.storage import StoragePublic, StorageUpdate
 from app.schemas.subscription import (
@@ -221,10 +221,9 @@ async def settings_update(
     return ok(await _system_notifications.save_settings(notifier, payload.model_dump(exclude_unset=True)))
 
 
-@router.post("/settings/notifications/test", response_model=ApiResponse[TaskCreated], status_code=202)
-async def test_notification(notifier: NotifierStateDep, request: Request, claims: Admin):
-    task_id = await _system_notifications.send_test(notifier, claims["sub"], request.state.log_id)
-    return ok({"task_id": task_id})
+@router.post("/settings/notifications/test", response_model=ApiResponse[NotificationTestResult])
+async def test_notification(notifier: NotifierStateDep):
+    return ok(await _system_notifications.send_test(notifier))
 
 
 @router.get("/backups", response_model=ApiResponse[list[BackupView]])

@@ -16,9 +16,7 @@ import { BulkEditDialog } from '@/pages/clash/editor/nodes/bulk-edit-dialog';
 import { NodeRow } from '@/pages/clash/editor/nodes/node-row';
 import { restoreDeletedNode } from '@/pages/clash/editor/state/draft-actions';
 import { useEditorStore } from '@/pages/clash/editor/state/store';
-import { confirmDialog } from '@/stores/confirmation';
 
-const LISTENER_WARNING_KEY = 'shion:clash:listener-port-warning-accepted';
 const EMPTY_DELETED_NODES: DeletedNode[] = [];
 
 // ---- 批量编辑 ----
@@ -49,37 +47,7 @@ export function NodeManagementSection({ isExpanded, onToggle }: { isExpanded: bo
     ? deleted.filter((d) => d.name.toLowerCase().includes(query) || d.originName.toLowerCase().includes(query))
     : deleted;
 
-  const toggleListener = async (next: boolean) => {
-    if (!next) return setListenerOn(false);
-    let accepted = false;
-    try {
-      accepted = localStorage.getItem(LISTENER_WARNING_KEY) === '1';
-    } catch {
-      accepted = false;
-    }
-    if (!accepted) {
-      const ok = await confirmDialog({
-        title: '确认开启「监听端口」？',
-        description: (
-          <span className="block pt-2">
-            <span className="block rounded-card bg-amber/10 px-3 py-2 leading-6 text-amber/90 shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--data-amber)_20%,transparent)]">
-              警告：请确保你的设备处于受信任网络；如果你的监听端口暴露在公网，任何人都可以使用你的节点。
-            </span>
-            <span className="mt-3 block leading-6 text-fg-3">如果你不清楚安全风险及规避方法，请不要开启。</span>
-          </span>
-        ),
-        confirmText: '我已了解，开启',
-        variant: 'warning',
-      });
-      if (!ok) return;
-      try {
-        localStorage.setItem(LISTENER_WARNING_KEY, '1');
-      } catch {
-        // 无法持久化时下次再提醒
-      }
-    }
-    setListenerOn(true);
-  };
+  const toggleListener = (next: boolean) => setListenerOn(next);
 
   return (
     <div>
@@ -118,7 +86,7 @@ export function NodeManagementSection({ isExpanded, onToggle }: { isExpanded: bo
                 <SwitchField
                   label="监听端口"
                   checked={listenerVisible}
-                  onCheckedChange={(v) => void toggleListener(v)}
+                  onCheckedChange={toggleListener}
                   disabled={nodes.length === 0 && !hasPorts}
                   density="compact"
                 />

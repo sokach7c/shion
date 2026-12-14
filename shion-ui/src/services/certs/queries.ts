@@ -30,11 +30,23 @@ export const certificatesQuery = queryOptions({
 });
 
 /**
- * 证书、DNS 凭据与事件。页面入口传 `poll`（毫秒）轮询；子组件不传，只订阅同一份缓存。
+ * 证书、DNS 凭据与事件。`poll` 为毫秒数时仅在有签发 / 续期 / 部署进行中时短轮询；不传则只订阅缓存。
  * 未加载时返回空列表，`query` 提供加载 / 错误状态。
  */
 export function useCertificates(poll?: number) {
-  const query = useQuery({ ...certificatesQuery, refetchInterval: poll ?? false });
+  const query = useQuery({
+    ...certificatesQuery,
+    refetchInterval: poll
+      ? (q) => {
+          const certs = q.state.data?.certs;
+          const busy = Boolean(
+            certs?.some((cert) => cert.operation !== null || cert.deployments.some((d) => d.last_status === 'pending')),
+          );
+          return busy ? poll : false;
+        }
+      : false,
+    refetchIntervalInBackground: false,
+  });
   return { query, data: query.data ?? empty };
 }
 

@@ -56,15 +56,15 @@ class BillingCycle(StrEnum):
     YEAR = "year"
 
 
-class ConnectionMode(StrEnum):
-    AUTO = "auto"
-    WEBSOCKET = "websocket"
-    HTTP = "http"
-    PULL = "pull"
-
-
 class NotificationChannel(StrEnum):
     BARK = "bark"
+
+
+class DeliveryStatus(StrEnum):
+    PENDING = "pending"
+    SENT = "sent"
+    FAILED = "failed"
+    SUPPRESSED = "suppressed"
 
 
 class NotificationLevel(StrEnum):

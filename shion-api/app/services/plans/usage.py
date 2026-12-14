@@ -27,6 +27,7 @@ PLAN_FIELDS = (
     "traffic_mode",
 )
 RULE_FIELDS = (
+    "relay_forwards",
     "traffic_limit_gb",
     "speed_limit_mbps",
     "connection_limit",
@@ -76,12 +77,7 @@ def limit_columns(values: dict) -> dict:
 
 
 def usage_fields(usage) -> dict:
-    """计费用量展示字段；重置序号区分已确认与待确认。"""
-    return {
-        **fields(usage, USAGE_FIELDS),
-        "reset_sequence": usage.applied_reset_sequence or "0",
-        "requested_reset_sequence": usage.reset_sequence or "0",
-    }
+    return {**fields(usage, USAGE_FIELDS), "reset_sequence": usage.reset_sequence or "0"}
 
 
 def new_usage(uid, iid) -> PlanUsage:
@@ -89,7 +85,6 @@ def new_usage(uid, iid) -> PlanUsage:
         user_id=uid,
         inbound_id=iid,
         reset_sequence=None,
-        report_sequence=0,
         uplink=0,
         downlink=0,
         billed_bytes=0,
@@ -97,7 +92,6 @@ def new_usage(uid, iid) -> PlanUsage:
         next_reset=None,
         state="pending",
         connections=0,
-        applied_reset_sequence=None,
         reported_at=None,
     )
 
@@ -108,11 +102,22 @@ def effective(rule, override, key):
     return value if value is not None else getattr(rule, key)
 
 
-def policy_terms(grant: Grant, usage) -> dict:
+def usage_baseline(usage) -> dict:
+    return {
+        "baseline_uplink": str(usage.uplink) if usage else "0",
+        "baseline_downlink": str(usage.downlink) if usage else "0",
+        "baseline_billed_bytes": str(usage.billed_bytes) if usage else "0",
+        "baseline_period_start": (usage.period_start or "") if usage else "",
+        "baseline_next_reset": (usage.next_reset or "") if usage else "",
+    }
+
+
+def policy_terms(grant: Grant, usage, *, include_baseline=True) -> dict:
     """下发 Agent 的单用户入站策略条款；订阅页按同一口径核对授权是否已确认。"""
     rule, override, period = grant.limits, grant.override, grant.period
     speed = effective(rule, override, "speed_limit_mbps")
     return {
+        **(usage_baseline(usage) if include_baseline else {}),
         "credential_version": str(grant.credential_version),
         "starts_at": period.starts_at,
         "expires_at": period.expires_at,

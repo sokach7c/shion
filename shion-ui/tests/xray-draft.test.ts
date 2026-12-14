@@ -15,6 +15,24 @@ import { draftFor, useXrayStore } from '@/services/xray/store';
 import { defaultXrayConfig } from '@/services/xray/types';
 import { useAuthStore } from '@/stores/auth';
 
+it('defaults new nodes to local DNS first, dual-stack IPv4-preferred outbound, IPIfNonMatch routing and an eight-second handshake', () => {
+  const { json } = generateConfig(defaultXrayConfig());
+  expect(json.dns).toMatchObject({
+    queryStrategy: 'UseIP',
+    servers: ['localhost', 'https+local://1.1.1.1/dns-query'],
+  });
+  expect(json.routing).toMatchObject({ domainStrategy: 'IPIfNonMatch' });
+  expect(json.outbounds).toContainEqual(
+    expect.objectContaining({ tag: 'direct', streamSettings: { sockopt: { domainStrategy: 'UseIPv4v6' } } }),
+  );
+  expect(json.policy).toHaveProperty('levels.0.handshake', 8);
+  expect(createInbound('vless', [], true).sniffing).toMatchObject({
+    enabled: true,
+    destOverride: ['http', 'tls', 'quic'],
+    routeOnly: true,
+  });
+});
+
 it('defaults historical and new inbounds to off and validates source filters', () => {
   const inbound = createInbound('vmess', [], false);
   inbound.port = 443;

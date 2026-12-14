@@ -19,7 +19,7 @@ import {
   monthlyUsd,
   reported,
 } from '@/services/clients/display';
-import { type Client, connectionModeLabels } from '@/services/clients/model';
+import type { Client } from '@/services/clients/model';
 import { copyText } from '@/utils/clipboard';
 import { formatDate, formatDateTime, formatGiB } from '@/utils/format';
 
@@ -194,10 +194,6 @@ export function AccessPanel({ server, onEdit }: { server: Client; onEdit: () => 
       }
     >
       <Rows>
-        <Row label="连接模式">{connectionModeLabels[server.connectionMode]}</Row>
-        <Row label="管理地址">
-          {server.agentAddress ? <Mono>{server.agentAddress}</Mono> : <span className="text-fg-3">使用主动连接</span>}
-        </Row>
         <Row label="探针版本">
           <Mono>{reported(server.agentVersion, '未部署')}</Mono>
         </Row>
@@ -216,9 +212,6 @@ export function AccessPanel({ server, onEdit }: { server: Client; onEdit: () => 
           </li>
         ))}
       </ul>
-      {server.connectionMode === 'pull' && (
-        <p className="text-12 text-pretty text-fg-3">Pull 模式仅提供网卡速率和流量，不采集 CPU、内存、磁盘。</p>
-      )}
     </Panel>
   );
 }
