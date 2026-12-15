@@ -54,22 +54,28 @@ for name in compose.yaml compose.postgres.yaml .env.example; do
   cp "$root/$name" "$stage/$name"
 done
 
-# Pin the image repository to <repo>:latest across setup.sh, .env.example and compose.yaml.
+# Pin the image repository to <repo>:latest across setup.sh, start.sh, upgrade.sh, .env.example and compose.yaml.
 image_line="readonly SHION_IMAGE_DEFAULT='sokacho/shion:latest' # release-image"
-[[ $(grep -cxF "$image_line" "$root/scripts/setup.sh") == 1 ]] || fail 'setup.sh 缺少唯一的 release-image 标记行。'
+for script_name in setup.sh start.sh upgrade.sh; do
+  [[ -f $root/scripts/$script_name && ! -L $root/scripts/$script_name ]] || fail "缺少脚本文件：scripts/${script_name}"
+  [[ $(grep -cxF "$image_line" "$root/scripts/$script_name") == 1 ]] ||
+    fail "${script_name} 缺少唯一的 release-image 标记行。"
+  awk -v line="$image_line" -v pinned="readonly SHION_IMAGE_DEFAULT='${image_ref}' # release-image" \
+    '$0 == line { print pinned; next } { print }' "$root/scripts/$script_name" > "$stage/$script_name"
+done
+[[ -f $root/scripts/stop.sh && ! -L $root/scripts/stop.sh ]] || fail '缺少脚本文件：scripts/stop.sh'
+cp "$root/scripts/stop.sh" "$stage/stop.sh"
+
 compose_image_line="    image: \${SHION_IMAGE:-sokacho/shion:latest}"
 [[ $(grep -cxF "$compose_image_line" "$root/compose.yaml") == 1 ]] || fail 'compose.yaml 缺少唯一的默认镜像行。'
-
-awk -v line="$image_line" -v pinned="readonly SHION_IMAGE_DEFAULT='${image_ref}' # release-image" \
-  '$0 == line { print pinned; next } { print }' "$root/scripts/setup.sh" > "$stage/setup.sh"
 awk -v ref="$image_ref" \
   '/^SHION_IMAGE=/ { print "SHION_IMAGE=" ref; next } { print }' "$root/.env.example" > "$stage/.env.example"
 awk -v line="$compose_image_line" -v pinned="    image: \${SHION_IMAGE:-${image_ref}}" \
   '$0 == line { print pinned; next } { print }' "$root/compose.yaml" > "$stage/compose.yaml"
-bash -n "$stage/setup.sh"
+bash -n "$stage/setup.sh" "$stage/start.sh" "$stage/stop.sh" "$stage/upgrade.sh"
 
 chmod 0644 "$stage"/compose.yaml "$stage"/compose.postgres.yaml "$stage"/.env.example
-chmod 0755 "$stage/setup.sh" "$stage"
+chmod 0755 "$stage/setup.sh" "$stage/start.sh" "$stage/stop.sh" "$stage/upgrade.sh" "$stage"
 install -d -m 0700 "$stage/data" "$stage/logs"
 
 # --------------------------------------------------------------- test mode --
@@ -77,7 +83,7 @@ install -d -m 0700 "$stage/data" "$stage/logs"
 if [[ $mode == test ]]; then
   target=$root/dev_test
   mkdir -p "$target"
-  for name in compose.yaml compose.postgres.yaml .env.example setup.sh; do
+  for name in compose.yaml compose.postgres.yaml .env.example setup.sh start.sh stop.sh upgrade.sh; do
     cp -p "$stage/$name" "$target/$name"
   done
   for directory in data logs; do

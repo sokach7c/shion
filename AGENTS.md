@@ -8,7 +8,7 @@
 | --- | --- |
 | `shion-api/` | Python 3.12+、FastAPI、SQLAlchemy、Alembic（基线 `0001_initial_schema`，0.1.0 发布后的结构变更按序追加迁移，不再改写基线）、uv；默认 SQLite，生产 Compose 支持 PostgreSQL 18 / SQLite |
 | `shion-ui/` | React 19、TypeScript、Vite 8、pnpm 10、Biome（Lint）+ Prettier（格式化）、Tailwind CSS、Base UI、React Query + Zustand；`pnpm build` 输出 `dist/` |
-| `deploy/` / `scripts/` / `.github/` | 容器入口与健康探测；纯 bash 的检查（`check.sh`）、部署初始化（`setup.sh`）、发布包（`build-release.sh`）与本地镜像（`build-image.sh`）脚本；Docker（`v*.*.*` tag 触发）与 Release（手动触发无版本号部署包）双工作流 |
+| `deploy/` / `scripts/` / `.github/` | 容器入口与健康探测；纯 bash 的检查（`check.sh`）、部署与运维（`setup.sh`、`start.sh`、`stop.sh`、`upgrade.sh`）、发布包（`build-release.sh`）与本地镜像（`build-image.sh`）脚本；Docker（`v*.*.*` tag 触发）与 Release（手动触发无版本号部署包）双工作流 |
 
 主控入口 `shion-api/run.py`（装配在 `app/lifecycle.py`、`app/main.py`）。
 

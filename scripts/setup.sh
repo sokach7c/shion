@@ -377,7 +377,7 @@ fi
 printf '\n初始化完成！\n  部署目录：%s\n  数据库：  %s\n  镜像：    %s\n  映射端口：%s -> 29880\n' \
   "$root" "${effective_db:-sqlite}" "${effective_image:-$SHION_IMAGE_DEFAULT}" "$effective_port"
 [[ -z $effective_prefix ]] || printf '  主控后缀：/%s\n' "$effective_prefix"
-printf '\n下一步启动命令：\n  cd %s\n  docker login               # 私有镜像仓库需先登录\n  docker compose pull\n  docker compose up -d\n' "$root"
+printf '\n下一步启动命令：\n  cd %s\n  docker login               # 私有镜像仓库需先登录\n  ./start.sh --pull\n' "$root"
 printf '\n启动后访问：\n'
 if [[ -n $effective_prefix ]]; then
   printf '  伪装站点：%s/\n  真实主控：%s/%s/\n' "$access_origin" "$access_origin" "$effective_prefix"
@@ -385,5 +385,5 @@ else
   printf '  主控入口：%s/\n' "$access_origin"
 fi
 printf '首次启动请打开真实主控地址完成管理员账号与公共地址初始化（或上传备份恢复）。\n'
-printf '升级：执行 docker compose pull && docker compose up -d（默认使用 latest，如需固定版本可修改 .env 中的 SHION_IMAGE）。\n'
+printf '日常启停：./start.sh / ./stop.sh；安全升级：./upgrade.sh（自动备份数据库，失败自动回滚；回滚可用 ./upgrade.sh --rollback）。\n'
 printf '如需启用内置 HTTPS，请在控制台「系统设置 -> 公共地址与 HTTPS」绑定证书，同一端口将切换为 HTTPS。\n'

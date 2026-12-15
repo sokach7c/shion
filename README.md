@@ -21,7 +21,7 @@ sed -i 's|^SHION_IMAGE=.*|SHION_IMAGE=shion:dev|' .env
 docker compose up -d
 ```
 
-如使用发布包（`shion.zip`，不携带版本号），先用同一 Release 附带的 `shion.zip.sha256` 校验（`sha256sum -c`），解压进入 `shion/` 后执行 `./setup.sh` 交互式选择数据库（PostgreSQL 18 或 SQLite）、单端口映射与主控随机路由后缀（默认镜像为 `sokacho/shion:latest`），再运行 `docker compose pull && docker compose up -d`。升级直接执行 `docker compose pull && docker compose up -d`（如需固定版本可修改 `.env` 中的 `SHION_IMAGE`）。
+如使用发布包（`shion.zip`，不携带版本号），先用同一 Release 附带的 `shion.zip.sha256` 校验（`sha256sum -c`），解压进入 `shion/` 后执行 `./setup.sh` 交互式选择数据库（PostgreSQL 18 或 SQLite）、单端口映射与主控随机路由后缀（默认镜像为 `sokacho/shion:latest`），再运行 `./start.sh --pull`。日常启停使用 `./start.sh` / `./stop.sh`；安全升级直接执行 `./upgrade.sh`（先拉取镜像、自动创建数据库快照、等待健康检查并在失败时自动回滚；支持 `./upgrade.sh --version X.Y.Z` 固定版本与 `./upgrade.sh --rollback` 一键回滚）。
 
 - **单端口映射**：默认宿主机 `29880 → 29880`；关闭内置 HTTPS 时监听 HTTP，开启后同一端口切换为 HTTPS。
 - **主控伪装与随机路由后缀**：`setup.sh` 自动生成随机 `SHION_ROUTE_PREFIX` 写入 `.env`。根路径 `/` 伪装为 OpenAI 兼容的 AI 接口服务站点（介绍、模型价格、接入文档与仅限邀请的登录，页面内的 Key 检测直接请求下方的诱饵接口），`/v1/*` 按 OpenAI 兼容接口应答（无 Key 或 Key 格式不符 401、未知路由 404、`sk-` Key 恒为 429 额度耗尽），真实主控位于 `/<route_prefix>/`（12–64 位），其他未授权端点一律返回 404。订阅短链 `/s/` 与免密门户 `/portal/` 保留在根路径；伪装开启（或命中独立订阅域名）时，这些入口的任何错误、限流与未认证的门户接口响应都统一为与未知路径逐字节一致的 404。独立订阅域名须使用只覆盖自身的独立证书：与主控共用或互相覆盖（含泛域名）的证书会在保存时被拒绝，否则任何拿到订阅链接的人都能从证书读出主控域名；两者同属一个主域或订阅域未启用 HTTPS 时，系统设置会给出风险提示。

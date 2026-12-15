@@ -82,7 +82,16 @@ shellcheck_cmd() {
 
 run_scripts() {
   step 'Shell 脚本：语法与 shellcheck'
-  local -a own=(scripts/check.sh scripts/setup.sh scripts/build-release.sh scripts/build-image.sh deploy/entrypoint.sh)
+  local -a own=(
+    scripts/check.sh
+    scripts/setup.sh
+    scripts/start.sh
+    scripts/stop.sh
+    scripts/upgrade.sh
+    scripts/build-release.sh
+    scripts/build-image.sh
+    deploy/entrypoint.sh
+  )
   local -a builtin=()
   local -a sc
   local file
@@ -129,13 +138,28 @@ run_deploy() {
   sum2=$(cat "$work/release/shion.zip.sha256")
   [[ $sum1 == "$sum2" ]] || fail '重复构建 shion.zip 应逐字节可复现'
 
-  # Custom image repo pins <repo>:latest across setup.sh, .env.example and compose.yaml.
+  # Custom image repo pins <repo>:latest across setup.sh, start.sh, upgrade.sh, .env.example and compose.yaml.
   "$root/scripts/build-release.sh" --image-repo example.com/team/shion --output "$work/custom-repo" >/dev/null
   dir=$(unpack "$work/custom-repo-unpacked" "$work/custom-repo/shion.zip")
+  for script_name in setup.sh start.sh stop.sh upgrade.sh; do
+    [[ -x $dir/$script_name ]] || fail "发布包缺少可执行脚本：${script_name}"
+    "$dir/$script_name" --help >/dev/null
+  done
   assert_line "$dir/.env.example" 'SHION_IMAGE=example.com/team/shion:latest'
   assert_line "$dir/compose.yaml" "    image: \${SHION_IMAGE:-example.com/team/shion:latest}"
+  assert_line "$dir/start.sh" "readonly SHION_IMAGE_DEFAULT='example.com/team/shion:latest' # release-image"
+  assert_line "$dir/upgrade.sh" "readonly SHION_IMAGE_DEFAULT='example.com/team/shion:latest' # release-image"
+  if "$dir/start.sh" >/dev/null 2>&1; then fail '缺少 .env 时 start.sh 应拒绝执行'; fi
+  if "$dir/upgrade.sh" --dry-run >/dev/null 2>&1; then fail '缺少 .env 时 upgrade.sh 应拒绝执行'; fi
   "$dir/setup.sh" --non-interactive --db sqlite >/dev/null
   assert_line "$dir/.env" 'SHION_IMAGE=example.com/team/shion:latest'
+  local dry_out
+  dry_out=$("$dir/upgrade.sh" --dry-run --version 0.1.4)
+  [[ $dry_out == *'目标镜像：example.com/team/shion:0.1.4'* ]] ||
+    fail 'upgrade.sh --dry-run --version 未正确推导目标镜像'
+  dry_out=$("$dir/upgrade.sh" --dry-run --version v0.1.5)
+  [[ $dry_out == *'目标镜像：example.com/team/shion:0.1.5'* ]] ||
+    fail 'upgrade.sh --dry-run --version vX.Y.Z 应规范去掉 v 前缀'
 
   # PostgreSQL defaults, latest release image, idempotent rerun.
   dir=$(unpack "$work/pg" "$bundle")
@@ -195,6 +219,22 @@ run_deploy() {
     # shellcheck disable=SC2086 # intentional word splitting of the argument pairs
     "$dir/setup.sh" --non-interactive $args >/dev/null 2>&1 || status=$?
     [[ $status == 2 ]] || fail "setup.sh $args 应以状态 2 退出（实际 $status）"
+  done
+  for args in '--timeout 0' '--unknown'; do
+    status=0
+    # shellcheck disable=SC2086 # intentional word splitting of the argument pairs
+    "$dir/start.sh" $args >/dev/null 2>&1 || status=$?
+    [[ $status == 2 ]] || fail "start.sh $args 应以状态 2 退出（实际 $status）"
+    status=0
+    # shellcheck disable=SC2086 # intentional word splitting of the argument pairs
+    "$dir/stop.sh" $args >/dev/null 2>&1 || status=$?
+    [[ $status == 2 ]] || fail "stop.sh $args 应以状态 2 退出（实际 $status）"
+  done
+  for args in '--version bad' '--version 1.0' '--keep 999' '--timeout 1' '--rollback --version 0.1.4' '--version 0.1.4 --image a:b'; do
+    status=0
+    # shellcheck disable=SC2086 # intentional word splitting of the argument pairs
+    "$dir/upgrade.sh" $args >/dev/null 2>&1 || status=$?
+    [[ $status == 2 ]] || fail "upgrade.sh $args 应以状态 2 退出（实际 $status）"
   done
 }
 

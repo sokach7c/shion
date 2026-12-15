@@ -38,7 +38,7 @@ jobs:
 
           - 构建提交：\`${short_sha}\`
           - \`shion.zip\` SHA256：\`${sha}\`
-          - 包含文件：\`compose.yaml\`、\`compose.postgres.yaml\`、\`.env.example\`、\`setup.sh\`
+          - 包含文件：\`compose.yaml\`、\`compose.postgres.yaml\`、\`.env.example\`、\`setup.sh\`、\`start.sh\`、\`stop.sh\`、\`upgrade.sh\`
 
           ### 快速部署
 
@@ -46,10 +46,10 @@ jobs:
           sha256sum -c shion.zip.sha256
           unzip shion.zip && cd shion
           ./setup.sh
-          docker compose pull && docker compose up -d
+          ./start.sh --pull
           \`\`\`
 
-          升级直接执行 \`docker compose pull && docker compose up -d\`；如需固定版本可修改 \`.env\` 中的 \`SHION_IMAGE\`。
+          日常启停使用 \`./start.sh\` / \`./stop.sh\`；安全升级使用 \`./upgrade.sh\`（自动备份数据库、健康检查并在失败时自动回滚；支持 \`--version X.Y.Z\` 与 \`--rollback\`）。
           EOF
 
           git tag -f "$RELEASE_TAG" "$GITHUB_SHA"
