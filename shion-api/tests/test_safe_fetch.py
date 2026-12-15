@@ -30,6 +30,36 @@ class ChunkStream(httpx.AsyncByteStream):
 
 
 class SafeFetchTests(IsolatedAsyncioTestCase):
+    async def test_redirect_credentials_are_retained_same_origin_and_stripped_cross_origin(self):
+        seen = []
+
+        async def send(request, **kwargs):
+            seen.append(request.headers)
+            return (
+                httpx.Response(302, headers={"location": "/next"})
+                if len(seen) == 1
+                else httpx.Response(302, headers={"location": "https://other.example/final"})
+                if len(seen) == 2
+                else httpx.Response(200, content=b"ok")
+            )
+
+        headers = {
+            "Authorization": "secret",
+            "cOoKiE": "secret",
+            "Proxy-Authorization": "secret",
+            "X-API-Key": "secret",
+        }
+        with (
+            patch.object(safe_fetch, "checked_addresses", return_value=["8.8.8.8"]),
+            patch.object(httpx.AsyncClient, "send", side_effect=send),
+        ):
+            result = await safe_fetch.request_bytes("https://example.com/start", limit=100, headers=headers)
+        self.assertEqual(result.body, b"ok")
+        for name in headers:
+            self.assertIn(name, seen[1])
+            self.assertNotIn(name, seen[2])
+        self.assertEqual(headers["Authorization"], "secret")
+
     async def test_redirect_without_location_keeps_each_callers_error_contract(self):
         with patch.object(httpx.AsyncClient, "send", side_effect=lambda *a, **kw: httpx.Response(302)):
             with self.assertRaises(safe_fetch.FetchError) as error:

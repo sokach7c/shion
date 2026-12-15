@@ -164,8 +164,6 @@ function Hero({
 function Overview({ data, rows }: { data: Assignment | null; rows: NodeRow[] }) {
   const reported = rows.filter((row) => row.usage.available);
   const total = reported.reduce((sum, row) => sum + row.usage.billed, 0);
-  const direct = rows.filter((row) => row.source === 'direct').length;
-  const planned = rows.length - direct;
   const resets = data?.assignment.is_reset;
   const cells: { label: string; value: ReactNode; note?: string }[] = [
     {
@@ -176,7 +174,7 @@ function Overview({ data, rows }: { data: Assignment | null; rows: NodeRow[] }) 
           <span className="ml-1.5 text-12 font-normal text-fg-3">个</span>
         </>
       ),
-      note: !direct ? '全部来自当前套餐' : !planned ? '全部为直绑节点' : `套餐 ${planned} · 直绑 ${direct}`,
+      note: '每个入站独立计费',
     },
     {
       label: '计费用量',
@@ -190,7 +188,7 @@ function Overview({ data, rows }: { data: Assignment | null; rows: NodeRow[] }) 
     {
       label: '额度重置',
       value: !data ? '各节点独立' : resets ? `每月 ${data.assignment.reset_day} 日` : '不自动重置',
-      note: data && direct ? '直绑节点按各自周期重置' : !data || resets ? '具体时间见节点卡片' : '额度不会按月恢复',
+      note: !data || resets ? '具体时间见节点卡片' : '额度不会按月恢复',
     },
   ];
   return (
@@ -217,7 +215,7 @@ function Overview({ data, rows }: { data: Assignment | null; rows: NodeRow[] }) 
  */
 function SubscriptionContent() {
   const user = useAuthStore((state) => state.user);
-  const [exporting, setExporting] = useState(false);
+  const [exporting, setExporting] = useState<'copy' | 'download' | null>(null);
   const [message, setMessage] = useState('');
   const [exportError, setExportError] = useState('');
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -241,7 +239,7 @@ function SubscriptionContent() {
   const status = planStatus(current);
   const failed = Boolean(query.error);
   const loading = query.isPending;
-  const canUseSubscription = (Boolean(current) || !!data?.direct_bindings?.length) && !failed;
+  const hasPlan = Boolean(current);
 
   const owner = {
     id: String(user?.id ?? ''),
@@ -250,14 +248,13 @@ function SubscriptionContent() {
     enabled: user?.enabled ?? true,
   };
   const rows = data ? nodeRows(data, owner) : [];
-  const directCount = rows.filter((row) => row.source === 'direct').length;
-  const canExport = canUseSubscription && !query.isFetching && !exporting;
+  const canExport = hasPlan && rows.length > 0 && !failed && !query.isFetching && !exporting;
 
   async function exportSubscription(action: 'copy' | 'download') {
     if (!canExport || exportController.current) return;
     const controller = new AbortController();
     exportController.current = controller;
-    setExporting(true);
+    setExporting(action);
     setMessage('');
     setExportError('');
     setWarnings([]);
@@ -282,7 +279,7 @@ function SubscriptionContent() {
       if (!controller.signal.aborted) setExportError(errorMessage(error, '订阅导出失败，请稍后重试。'));
     } finally {
       exportController.current = null;
-      if (!controller.signal.aborted) setExporting(false);
+      if (!controller.signal.aborted) setExporting(null);
     }
   }
 
@@ -303,28 +300,36 @@ function SubscriptionContent() {
         loading={loading}
         data={current}
         status={status}
-        refreshing={query.isFetching || exporting}
+        refreshing={query.isFetching || !!exporting}
         onRefresh={() => void query.refetch()}
       />
 
       {failed && (
-        <Notice tone="error" title="订阅信息读取失败">
+        <Notice
+          tone="error"
+          title="订阅信息读取失败"
+          action={
+            <Button variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>
+              重试
+            </Button>
+          }
+        >
           {query.error?.message || '请稍后重试。'}
           {query.data ? ' 当前展示上次成功读取的数据，订阅导出暂不可用。' : ''}
         </Notice>
       )}
       {loading && <LoadingBlock label="正在加载订阅…" className="min-h-40" />}
-      {data && !canUseSubscription && (
+      {data && !failed && !hasPlan && (
         <EmptyState
           framed={false}
           icon={Rss}
           title="你的订阅还未就绪"
-          description="管理员为你分配套餐或直接绑定入站后，节点与流量信息会显示在这里。无需手动填写连接凭据。"
+          description="管理员为你分配套餐后，节点与流量信息会显示在这里。无需手动填写连接凭据。"
           className={cn(panelClass, 'min-h-64')}
         />
       )}
 
-      {data && canUseSubscription && (
+      {data && hasPlan && (
         <>
           <Overview data={current} rows={rows} />
 
@@ -342,7 +347,7 @@ function SubscriptionContent() {
             formats={data.formats}
             expiresAt={data.links_expires_at}
             publicUrlConfigured={data.public_url_configured}
-            hasPlan={canUseSubscription}
+            hasPlan={hasPlan}
             readVersion={query.dataUpdatedAt}
             onRotate={rotateLinks}
             onRenew={renewLinks}
@@ -372,7 +377,8 @@ function SubscriptionContent() {
                 disabled={!canExport}
                 onClick={() => void exportSubscription('download')}
               >
-                {icon(Download)}下载节点文件
+                {icon(Download)}
+                {exporting === 'download' ? '正在下载…' : '下载节点文件'}
               </Button>
               <Button
                 size="md"
@@ -381,7 +387,7 @@ function SubscriptionContent() {
                 onClick={() => void exportSubscription('copy')}
               >
                 {icon(Copy)}
-                {exporting ? '正在生成…' : '复制节点列表'}
+                {exporting === 'copy' ? '正在复制…' : '复制节点列表'}
               </Button>
             </div>
           </Panel>
@@ -413,13 +419,11 @@ function SubscriptionContent() {
                   节点与用量
                 </h2>
                 <p className="text-12 leading-5 text-fg-3">
-                  套餐与直绑入站分别标识。用量来自节点最近一次上报，并非实时测量；离线或未确认时显示为未知。
+                  用量来自节点最近一次上报，并非实时测量；离线或未确认时显示为未知。
                 </p>
               </div>
               <div className="flex items-center gap-3">
-                <span className="text-12 text-fg-3 tnum">
-                  {rows.length} 个节点 · 套餐 {rows.length - directCount} · 直绑 {directCount}
-                </span>
+                <span className="text-12 text-fg-3 tnum">{rows.length} 个节点</span>
                 {rows.length > 0 && (
                   <Segmented
                     fit

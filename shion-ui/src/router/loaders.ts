@@ -63,7 +63,6 @@ async function requireSession(request: Request) {
       { status: 503 },
     );
   }
-  if (state.status === 'setup') throw redirect('/setup');
   if (state.status === 'authenticated' && !state.can()) {
     // Expired locally or disabled: end the session here instead of rendering stale access.
     state.forget('expired');
@@ -98,7 +97,6 @@ export function permissionLoader(permission: PermissionRequirement, fallback: Gu
 /** The sign-in page is for signed-out visitors; others go straight to where they were headed. */
 export async function guestLoader({ request }: LoaderFunctionArgs) {
   const state = await settledSession(request.signal);
-  if (state.status === 'setup') throw redirect('/setup');
   if (state.status !== 'authenticated') return null;
   if (!state.can()) {
     state.forget('expired');
@@ -106,26 +104,6 @@ export async function guestLoader({ request }: LoaderFunctionArgs) {
   }
   const requested = safeRedirect(new URL(request.url).searchParams.get('redirect'));
   throw redirect(requested ?? homePathFor(state.permissions));
-}
-
-/** First-boot initialization page: only accessible while the system is uninitialized. */
-export async function setupLoader({ request }: LoaderFunctionArgs) {
-  const state = await settledSession(request.signal);
-  if (state.status === 'unreachable') {
-    throw data<GuardError>(
-      { reason: 'unreachable', message: state.error?.message ?? '服务暂时不可用，请稍后重试。' },
-      { status: 503 },
-    );
-  }
-  if (state.status === 'setup') return null;
-  if (state.status === 'authenticated') {
-    if (!state.can()) {
-      state.forget('expired');
-      throw redirect('/login');
-    }
-    throw redirect(homePathFor(state.permissions));
-  }
-  throw redirect('/login');
 }
 
 /** Send the console root to the account's available home page. */

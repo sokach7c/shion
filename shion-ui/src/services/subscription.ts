@@ -1,6 +1,6 @@
 import type { UserInfo } from '@/apis/clash';
 import type { Dto } from '@/apis/dto';
-import type { PlanInbound, ProxyPlan, UsageSnapshot, UserPlan } from '@/services/plans/model';
+import type { ProxyPlan, UserPlan } from '@/services/plans/model';
 import { formatBytes } from '@/utils/format';
 
 export type SubscriptionNode = {
@@ -20,15 +20,6 @@ export type SubscriptionTarget = SubscriptionFormat['target'];
 
 /** `/my/subscription` 响应。 */
 export type SubscriptionOverview = {
-  direct_bindings?: (PlanInbound & {
-    id: string;
-    enabled: boolean;
-    starts_at: string;
-    expires_at: string;
-    is_reset: boolean;
-    reset_day: number;
-    usage: UsageSnapshot | null;
-  })[];
   plan: ProxyPlan | null;
   assignment: UserPlan | null;
   nodes: SubscriptionNode[];

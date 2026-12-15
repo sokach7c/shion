@@ -296,9 +296,7 @@ export function InboundRow({
                 编辑入站
               </Button>
             </div>
-            <p className="text-13 text-fg-3">
-              仅允许通过套餐或直接绑定获授权的用户连接。请在用户订阅中管理授权并获取连接凭据。
-            </p>
+            <p className="text-13 text-fg-3">仅允许通过套餐获授权的用户连接。请在用户订阅中管理授权并获取连接凭据。</p>
           </div>
         </section>
       )}

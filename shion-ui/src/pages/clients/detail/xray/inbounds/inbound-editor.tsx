@@ -94,6 +94,7 @@ export function InboundEditor({
 
   return (
     <EditorSheet
+      draft={draft}
       open
       onOpenChange={(open) => !open && onClose()}
       title={created ? '新建入站' : `编辑入站 ${initial.tag}`}
@@ -322,9 +323,9 @@ export function InboundEditor({
           stacked
           label="可混填 IP、CIDR 和 GeoIP 分类"
           hint="跨节点中转连接也受此限制。经过中转或反向代理时，入站看到的是上游节点或反向代理的 IP。"
-          error={fieldError('ipFilter')}
         >
           <SourceFilterField
+            submitted={error?.field === 'ipFilter'}
             filter={draft.ipFilter ?? disabledFilter}
             onFilter={(ipFilter) => set({ ipFilter: ipFilter ?? disabledFilter })}
           />

@@ -54,10 +54,25 @@
 
 - **配置与数据库**：后端采用 `pydantic-settings`（`app/core/config.py`）+ `.env` / 环境变量配置，不再使用独立 `config.yml`；加载顺序 `--env-file` > `SHION_ENV_FILE` > 当前目录/上级目录/后端目录 `.env`（无文件时直接读进程环境变量），进程环境变量优先于 `.env`。普通相对路径以 `.env` 所在目录（或当前工作目录）为基准，SQLite 相对路径以 `server.data_dir` 为基准。`SHION_DATABASE_TYPE` 显式选型，`SHION_SQLITE_PATH` / `POSTGRES_*` 配置连接字段；未设 `SHION_DATABASE_TYPE` 且存在非空 `POSTGRES_*` 时自动切到 PG。生产镜像开启 `SHION_REQUIRE_UI=1`。
 - **加密与会话**：Vault 使用 `shion:v1:` 用途隔离格式，**已有数据的 `auth.secret_key` 禁止轮换或重新生成**；禁止在服务层重复加密 ORM 加密字段。浏览器使用 HttpOnly `shion_session` + 同源 + `X-Shion-Request: 1` + 写操作 `X-CSRF-Token`；保留 `X-Shion-Session` / `X-Shion-Session-Changed` 与门户会话隔离。
+- **首次启动与恢复**：在写事务中检查并创建缺失的内置管理员 `admin`。仅在首次创建提交成功后向控制台（含 Docker 日志）和 `logs/shion.log` 输出随机初始密码，重启沿用已有账号。`--reset-admin` 撤销原会话，新密码仅写入受限日志文件。普通日志继续使用 `redact()` 脱敏，审计中禁止记录凭据。SQLite 和 PostgreSQL 的 `.shionbak` 均停服后通过 `python -m app.services.system.backups` 离线恢复到新目录。
 - **Agent 通信与发布**：Agent 从 `master_url`（HTTPS）主动建立 WSS 连接，首帧 `auth` 携带 `token` 和 `instance_id`（也可由 Upgrade 请求携带 `Authorization: Bearer <token>`）。同客户端新连接接管旧连接。心跳、探针、Xray 同步和管理 RPC 统一使用 JSON 文本帧，主控迁移探针通过 HTTPS Bearer 校验 `target_digest`。Agent 对主控文档严格解码，主控新增下发字段须同步 Agent 结构体。`User-Agent` 不用于鉴权。发布验签固定公钥 `shion-agent/internal/selfupdate/public-key.txt`，清单域前缀 `"shion-agent-release\n"`。
 - **运行态策略**：GEO 按实际配置与授权依赖按需下载和更新（无依赖不自动下载，管理员 force 仍可用）；授权 `offline_action` 支持 `stop` / `keep_running`（默认 `keep_running`），单份 `entries` 授权携带主控用量基线，按 `reset_sequence` 与周期单调合并，首次同步自动补齐账户和网卡日流量；Xray `applying`/`unknown` 发布可在 `Load()` 与实时 `Notify()` 自愈并核验修订与摘要；WARP/FakeSite 允许重试收敛，不形成永久 `unknown` 锁，WARP license 仅在已注册且 `license_active is True` 时确认成功；证书/GEO 回执按 Snowflake ID 降序保留最新 50 条并持久化 `retired` 水位。
 - **敏感文件**：禁止提交 `.env`、`config.yml`、私钥、Token、数据库、日志、`.shionbak` 与构建产物；Docker 上下文与发布包坚持白名单，镜像仓库由 `release` 环境的 `DOCKER_REPO` 指定。源码与发布包中的 `setup.sh`、`.env.example` 与 Compose 统一使用 `<REPO>:latest`（默认 `sokacho/shion:latest`）。
 - **CI/CD**：脚本只用 bash（兼容 macOS 自带 bash 3.2：不用 `mapfile`，非 ASCII 文字前的变量写成 `${var}`，空数组用 `${a[@]+"${a[@]}"}`），并须通过 `shellcheck --severity=style`；断言不用 `! cmd`（`set -e` 下不生效），改用 `if cmd; then fail; fi`。工作流拆分为两个独立文件：`docker.yml` 仅在推送 `vX.Y.Z` tag 时构建并推送多架构镜像 `DOCKER_REPO:X.Y.Z` 与 `:latest`；`release.yml` 仅手动触发（`workflow_dispatch`），构建不带版本号的部署包 `shion.zip` 与 `.sha256`（镜像使用 `DOCKER_REPO:latest`）并更新滚动 `latest` Release。不在 CI 中运行检查，**打 tag 前须本地通过 `./scripts/check.sh`**；Action 使用主版本标签，不引入 Dependabot 等机器人；默认 `contents: read`，只有 `release` job 可写；发布包附 `.sha256`，同一输入逐字节可复现。只有 Docker 工作流推送镜像，`build-image.sh` 仅本地 `--load`。
+
+## 测试要求
+
+本项目**不追求高测试覆盖率**，**单元测试不必覆盖所有功能，仅针对核心代码编写即可**，只守护高风险核心不变量，避免维护成本与运行耗时膨胀：
+
+- **禁止 Docker 构建与容器测试**：日常开发与验证**禁止执行 Docker 镜像构建、Docker Compose 冒烟测试或拉起临时 Docker 容器**（如 `./scripts/check.sh image`、`./scripts/build-image.sh`、临时 PostgreSQL 容器验证等），除非用户明确要求；PostgreSQL 迁移默认通过离线 `uv run alembic -x dialect=postgresql upgrade head --sql` 校验即可。
+- **仅针对核心代码覆盖**：鉴权/越权/SSRF/路径穿越/加解密等安全边界；套餐计费、限额与授权编译核心逻辑；主控↔Agent 跨端协议对齐；Xray/Clash/Sing-box 核心配置生成与解析；数据库从零迁移至 `head`（SQLite + PostgreSQL 离线 SQL）。非核心外围功能、辅助/展示逻辑不强制补单测。
+- **明确不写的测试**：
+  - 禁止写“重构墓碑测试”（如 `assert not hasattr(...)` 断言已删函数、冻结历史路由列表、模块导入顺序）。
+  - 禁止写绑定内部实现的脆弱测试（如断言 SQL 查询次数、序列化调用次数、精确日志/文案/标签文本）。
+  - 禁止为简单 CRUD、静态字典/常量映射、薄封装或已由 Pydantic/basedpyright 覆盖的基础校验单独补单测。
+  - 禁止为每个历史 Alembic 迁移长期保留逐版本 `upgrade/downgrade` 往返测试；仅在当次变更涉及复杂数据迁移时做精简验证。
+  - 禁止重度 Mock `systemd`/`chrony`/`timedatectl` 等系统环境编写大段 Shell 脚本沙箱测试（脚本以 `bash -n`/`sh -n`/`shellcheck` 为主）。
+- **组织原则**：按业务域聚合测试文件，**禁止为单个 bug 或评审意见新开零散 `test_*.py` 或杂物回归文件**；优先用少量高信号用例覆盖主路径与关键不变量，而非排列组合边界矩阵；前端（`shion-ui`）仅测关键纯逻辑（格式、解析、状态计算），不写组件渲染或 UI 交互测试。
 
 ## 验证命令
 
@@ -70,7 +85,7 @@
 ./scripts/check.sh ui         # 仅前端（Biome / Prettier / Vitest / Vite build）
 ./scripts/check.sh scripts    # 全部 Shell 脚本（含节点内置工具与 Agent 安装脚本）的语法与 shellcheck
 ./scripts/check.sh deploy     # Compose 模板、发布包与 setup.sh 多场景回归
-./scripts/check.sh image      # 本地构建镜像并以 docker compose 冒烟测试（需 Docker）
+./scripts/check.sh image      # 本地构建镜像并以 docker compose 冒烟测试（日常禁止，仅在用户明确要求时执行）
 
 # 其他常用命令
 (cd shion-ui && pnpm gen:api) # 后端 schema 变更后重新生成 src/apis/schema.d.ts（需 uv）

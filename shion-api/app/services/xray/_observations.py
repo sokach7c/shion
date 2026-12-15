@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from app.services.xray.service import XrayState
 
 
+OBSERVATION_TTL = 75
+
 RUNTIME_ERRORS = {
     "port_in_use": "监听端口已被占用",
     "port_permission_denied": "没有监听端口的权限",
@@ -69,7 +71,9 @@ async def get_state(state: XrayState, cid):
         publication = await queries.latest(session, XrayPublication, cid)
         target = await queries.version(session, cid, publication.version) if publication else None
         seen, runtime = state.observed.get(cid, (0, None))
-        fresh = bool(runtime and time.monotonic() - seen < 35 and _clients_service.is_online(state.clients, client))
+        fresh = bool(
+            runtime and time.monotonic() - seen < OBSERVATION_TTL and _clients_service.is_online(state.clients, client)
+        )
         runtime = runtime if fresh else None
         revisions = (
             {runtime[key] for key in ("applied_revision", "cached_revision") if runtime.get(key)} if runtime else set()
@@ -102,7 +106,7 @@ async def get_state(state: XrayState, cid):
         failures = [
             value
             for (client_id, _), value in state.failures.entries.items()
-            if client_id == cid and time.monotonic() - value.get("last_seen", 0) < 35
+            if client_id == cid and time.monotonic() - value.get("last_seen", 0) < OBSERVATION_TTL
         ]
         if waiting and publication is not None:
             issue = issue or publication.report.get("error", "")

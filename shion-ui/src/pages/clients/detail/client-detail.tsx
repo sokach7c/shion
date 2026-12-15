@@ -14,6 +14,7 @@ import { PublishButton, XrayDataBoundary } from '@/pages/clients/detail/xray/sha
 import { overviewSection, type SectionMeta, serverSections, xraySections } from '@/pages/clients/sections';
 import { useClientActions } from '@/pages/clients/use-client-actions';
 import type { Client, clientNeighbors } from '@/services/clients/model';
+import { useXrayQuery } from '@/services/xray/queries';
 import { isEditableTarget } from '@/utils/dom';
 
 const ConfigView = lazy(() =>
@@ -60,6 +61,8 @@ const xrayViews = {
 } as const;
 
 function NavButton({ to, label, children }: { to: Neighbor; label: string; children: ReactNode }) {
+  const [params] = useSearchParams();
+  const tab = params.get('tab');
   if (!to)
     return (
       <IconButton label={label} disabled>
@@ -70,7 +73,7 @@ function NavButton({ to, label, children }: { to: Neighbor; label: string; child
     <ButtonLink
       variant="ghost"
       size="icon-sm"
-      to={`/clients/${to.id}`}
+      to={`/clients/${to.id}${tab ? `?tab=${encodeURIComponent(tab)}` : ''}`}
       aria-label={`${label}：${to.name}`}
       title={to.name}
     >
@@ -109,6 +112,7 @@ function SectionTab({ section, active }: { section: SectionMeta; active: boolean
  * 概览为「监控 · 事件」主栏 + 右侧档案卡；Xray 分区沿用原有编辑视图。
  */
 export function ClientDetail({ server, nav }: { server: Client; nav: Nav }) {
+  useXrayQuery(server.id, true);
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const requested = params.get('tab');
@@ -213,7 +217,7 @@ export function ClientDetail({ server, nav }: { server: Client; nav: Nav }) {
           return (
             <Tabs.Panel key={section.value} value={section.value} className="outline-none">
               <Suspense fallback={sectionFallback}>
-                <XrayDataBoundary serverId={server.id}>
+                <XrayDataBoundary serverId={server.id} preview={section.value === 'config'}>
                   <View server={server} />
                 </XrayDataBoundary>
               </Suspense>

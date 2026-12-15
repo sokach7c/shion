@@ -146,16 +146,15 @@ def apply_template(config: Json, template: Json) -> Json:
 
 def config_to_template(config: Json) -> Json:
     template = normalize_template_type(config.get("template"))
-    defaults = default_user_config(template)
+    groups = (
+        _string_ids(config["enabledGroups"], _MODULE_IDS) if isinstance(config.get("enabledGroups"), list) else None
+    )
+    defaults = default_user_config(template, groups)
 
     def pick(key: str, fallback: Any) -> Any:
         return config[key] if key in config and config[key] is not None else fallback
 
-    enabled = (
-        _string_ids(config["enabledGroups"], _MODULE_IDS)
-        if isinstance(config.get("enabledGroups"), list)
-        else defaults["enabledGroups"]
-    )
+    enabled = defaults["enabledGroups"]
     return validate_template_config(
         {
             "schema": TEMPLATE_CONFIG_SCHEMA,
@@ -166,7 +165,7 @@ def config_to_template(config: Json) -> Json:
             "proxyGroupAdvanced": pick("proxyGroupAdvanced", {}),
             "proxyGroupAdvancedModeEnabled": config.get("proxyGroupAdvancedModeEnabled") is True,
             "customRuleSets": pick("customRuleSets", []),
-            "builtinRuleEdits": pick("builtinRuleEdits", {}),
+            "builtinRuleEdits": pick("builtinRuleEdits", defaults["builtinRuleEdits"]),
             "customRules": pick("customRules", []),
             "ruleOrder": pick("ruleOrder", []),
             "cnIpNoResolve": pick("cnIpNoResolve", DEFAULTS["cnIpNoResolve"]),

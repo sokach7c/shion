@@ -1,4 +1,4 @@
-"""口令加密 .shionbak 系统备份与校验提取；支持在线恢复与离线目录恢复。"""
+"""创建口令加密的 .shionbak 系统备份，校验并离线恢复到新目录。"""
 
 from __future__ import annotations
 
@@ -91,14 +91,11 @@ class BackupState:
         config: AppConfig,
         tasks: TaskState,
         repo_lock: asyncio.Lock,
-        *,
-        configured_secret_key: str | None = None,
     ):
         self.db = db
         self.repo_lock = repo_lock
         self.tasks = tasks
         self.config = config
-        self.configured_secret_key = configured_secret_key or config.auth.secret_key
         tasks.register("backups.create", partial(perform, self), label="创建系统备份", timeout=330)
         self.root = db.data_dir / "backups"
         self.lock = asyncio.Lock()

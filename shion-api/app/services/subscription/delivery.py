@@ -56,6 +56,7 @@ async def fingerprint_in(session, uid):
                     grant.inbound_id,
                     grant.credential_version,
                     row_values(grant.period),
+                    row_values(grant.plan),
                     row_values(grant.limits),
                     row_values(grant.override),
                 )
@@ -83,7 +84,7 @@ async def effective_grants(session, user, *, for_editor=False):
         if not period.enabled or not period.starts_at <= now < period.expires_at:
             continue
         usage = usages.get(grant.inbound_id)
-        limit = _plans_service.effective(grant.limits, grant.override, "traffic_limit_bytes")
+        limit = _plans_service.effective(grant, "traffic_limit_bytes")
         if usage and ((limit and usage.billed_bytes >= limit) or (for_editor and usage.state != "active")):
             continue
         result.append(grant)
@@ -131,7 +132,7 @@ async def generate(plans, clients, session, user, assignment, *, require_availab
         )
     }
     if any(g.inbound_id not in identities for g in access):
-        raise Conflict("授权入站身份缺失，请核对套餐及直绑入站记录")
+        raise Conflict("授权入站身份缺失，请核对套餐入站记录")
     pairs = [(g, identities[g.inbound_id]) for g in access]
     pairs.sort(key=lambda pair: (pair[1].client_id, pair[1].editor_id))
     relay_clients = relay_ids(access)

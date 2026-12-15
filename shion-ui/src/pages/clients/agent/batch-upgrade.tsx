@@ -1,7 +1,7 @@
 import { CloudUploadIcon as Upgrade, XIcon as X } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { type AgentUpgradeInfo, getClientUpgradeInfoApi, startClientUpgradeApi } from '@/apis/clients';
 import { ConfirmPopover } from '@/components/feedback/confirm-popover';
 import { Button } from '@/components/ui/button';
@@ -80,6 +80,7 @@ function progressOf(
             : submission.message,
     };
   }
+  if (check?.error) return { label: '读取失败', tone: 'rose', error: check.error };
   const operation = check?.info?.operation;
   if (submission?.taskId && operation?.id !== submission.taskId) return { label: '已受理', tone: 'sky' };
   if (!operation || (!submission && operation.payload.version !== version)) return null;
@@ -98,7 +99,7 @@ function progressOf(
  * 客户端列表的批量升级：进入选择模式后在卡片上勾选，再统一提交。
  * 每台以主控升级信息逐台核对，并发 4 台提交；受理不代表完成，以目标版本重新接入确认。
  */
-export function useBatchUpgrade(clients: Client[], version: string | null) {
+export function useBatchUpgrade(clients: Client[], allClients: Client[], version: string | null) {
   const cache = useQueryClient();
   const [active, setActive] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -112,10 +113,8 @@ export function useBatchUpgrade(clients: Client[], version: string | null) {
     };
   }, []);
 
-  const trackedIds = Object.entries(submissions)
-    .filter(([, sub]) => sub.phase === 'accepted')
-    .map(([id]) => id);
-  const trackedClients = clients.filter((client) => trackedIds.includes(client.id));
+  const trackedClients = allClients.filter((client) => submissions[client.id]?.phase === 'accepted');
+  const trackedIds = trackedClients.map((client) => client.id).sort();
   const checks = useQuery({
     queryKey: queryKeys.clients.agentUpgradeBatch(trackedIds),
     queryFn: async ({ signal }) => {
@@ -140,18 +139,24 @@ export function useBatchUpgrade(clients: Client[], version: string | null) {
     refetchInterval: (query) => {
       if (!active || trackedClients.length === 0) return false;
       const map = query.state.data;
-      if (!map) return 3000;
-      const stillActive = trackedIds.some((id) => {
+      if (!map || query.state.error) return false;
+      let waitingOffline = false;
+      for (const { id, online } of trackedClients) {
         const info = map[id]?.info;
+        if (map[id]?.error || agentUpgradeConfirmed(info)) continue;
         const op = info?.operation;
-        if (!op) return true;
-        return ['pending', 'running'].includes(op.status);
-      });
-      return stillActive ? 3000 : false;
+        const taskId = submissions[id]?.taskId;
+        if (!op || (taskId && op.id !== taskId)) return 3000;
+        if (!['pending', 'running'].includes(op.status)) continue;
+        if (online && info.online) return 3000;
+        waitingOffline = true;
+      }
+      return waitingOffline ? 30_000 : false;
     },
     refetchIntervalInBackground: false,
     retry: false,
   });
+  const checkError = checks.error?.message ?? trackedIds.map((id) => checks.data?.[id]?.error).find(Boolean) ?? null;
   const reasonOf = (client: Client) =>
     submissions[client.id] ? '已提交' : unavailable(client, checks.data?.[client.id], version);
   const eligible = clients.filter((client) => reasonOf(client) === null);
@@ -212,12 +217,12 @@ export function useBatchUpgrade(clients: Client[], version: string | null) {
     setSelected(new Set());
     setActive(true);
   }
-  function exit() {
+  const exit = useCallback(() => {
     if (sending.current) return;
     setActive(false);
     setSelected(new Set());
     setSubmissions({});
-  }
+  }, []);
   function toggle(id: string) {
     if (sending.current) return;
     setSelected((current) => {
@@ -228,7 +233,7 @@ export function useBatchUpgrade(clients: Client[], version: string | null) {
     });
   }
   function run() {
-    if (sending.current || !version || !chosen.length || checks.isError) return;
+    if (sending.current || !version || !chosen.length || checkError) return;
     sending.current = true;
     mutation.mutate({ targets: chosen, target: version });
   }
@@ -242,13 +247,13 @@ export function useBatchUpgrade(clients: Client[], version: string | null) {
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  });
+  }, [active, exit]);
 
   return {
     active,
     running: mutation.isPending,
     checking: checks.isPending && active && trackedClients.length > 0,
-    checkError: checks.isError ? checks.error.message : null,
+    checkError,
     refetch: () => void checks.refetch(),
     submitted: Object.keys(submissions).length,
     version,
@@ -321,7 +326,11 @@ export function BatchUpgradeBar({ batch }: { batch: BatchUpgrade }) {
           variant="warning"
           onConfirm={batch.run}
           trigger={
-            <Button variant="primary" size="sm" disabled={batch.running || batch.count === 0 || !batch.version}>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={batch.running || Boolean(batch.checkError) || batch.count === 0 || !batch.version}
+            >
               <HugeiconsIcon aria-hidden="true" icon={Upgrade} strokeWidth={1.75} />
               {batch.running ? '正在提交…' : batch.version ? `升级至 ${batch.version}` : '未取得目标版本'}
             </Button>

@@ -4,27 +4,36 @@ import { useMutation } from '@tanstack/react-query';
 import { useState } from 'react';
 import { CountryFlag } from '@/components/display/country-flag';
 import { Pill } from '@/components/display/pill';
+import { ConfirmPopover } from '@/components/feedback/confirm-popover';
 import { EmptyState } from '@/components/feedback/notice';
-import { Disclosure, FieldCell, FieldStrip, InlineInput } from '@/components/form/compose';
+import { Disclosure, FieldCell, FieldStrip } from '@/components/form/compose';
 import { EditorSheet } from '@/components/panels/settings';
 import { TableSearch } from '@/components/table/table-toolbar';
 import { Button } from '@/components/ui/button';
 import { SegmentFilter } from '@/components/ui/segmented';
-import { InboundFieldRow } from '@/features/subscription/inbound-form';
+import { toast } from '@/components/ui/toast';
+import { LimitFields } from '@/features/subscription/limit-fields';
+import { PlanConflict } from '@/features/subscription/plan-conflict';
 import { RelayForwardsField } from '@/features/subscription/relay-forwards-field';
-import { SourceFilterField } from '@/features/subscription/source-ip-fields';
 import { cn } from '@/lib/utils';
 import {
-  cleanFilter,
-  disabledFilter,
-  isPlanDecimal,
-  modeFactor,
-  modeLabel,
+  fieldInvalid,
+  inheritDraft,
+  limitsDraft,
+  limitFields as numberFields,
+  limitPattern as numberPattern,
+  type OverrideDraft,
+  overrideCount,
+  draftError as ruleError,
+  toOverrides,
+} from '@/services/plans/limits';
+import {
+  billingLabel,
+  directionLabels,
   type PlanInbound,
   type ProxyPlan,
   type RelayForwardOption,
-  sourceIPError,
-  type TrafficMode,
+  resolveLimits,
 } from '@/services/plans/model';
 import { planActions, useRelayForwards } from '@/services/plans/queries';
 import type { InboundOption } from '@/services/xray/generate';
@@ -33,144 +42,27 @@ import { confirmDialog } from '@/stores/confirmation';
 import { errorMessage } from '@/utils/errors';
 
 type Direction = NonNullable<PlanInbound['traffic_direction']>;
-type NumberKey = 'traffic_limit_gb' | 'multiplier' | 'speed_limit_mbps' | 'connection_limit' | 'ip_limit';
-type RuleDraft = Omit<PlanInbound, NumberKey> & Record<NumberKey, number | null>;
-
-const directionLabels: Record<Direction, string> = { total: '上传 + 下载', upload: '仅上传', download: '仅下载' };
-const numberFields: { key: NumberKey; label: string; unit: string; decimal: boolean }[] = [
-  { key: 'traffic_limit_gb', label: '流量额度', unit: 'GiB', decimal: true },
-  { key: 'multiplier', label: '计费倍率', unit: '×', decimal: true },
-  { key: 'speed_limit_mbps', label: '限速', unit: 'Mbps', decimal: true },
-  { key: 'connection_limit', label: '连接数上限', unit: '个', decimal: false },
-  { key: 'ip_limit', label: '历史 IP 上限', unit: '个', decimal: false },
-];
-/** 卡片中的用量限制四格（与分配套餐的用户限制同一组字段）；倍率放在计费模式一行。 */
-const limitFields = numberFields.filter((field) => field.key !== 'multiplier');
+type RuleDraft = Pick<PlanInbound, 'key' | 'relay_forwards'> & OverrideDraft;
 
 function syncLabel(option: InboundOption) {
   if (!option.serverEnabled) return { text: '服务器已停用', tone: 'text-fg-3', dot: 'bg-fg-4' };
   if (option.online === null) return { text: '探针待接入', tone: 'text-fg-3', dot: 'bg-fg-4' };
   if (!option.online) return { text: '探针离线', tone: 'text-amber', dot: 'bg-amber' };
+  if (option.sync === 'blocked') return { text: option.syncReason || '授权阻塞', tone: 'text-rose', dot: 'bg-rose' };
+  if (option.syncReason) return { text: option.syncReason, tone: 'text-amber', dot: 'bg-amber' };
   if (option.sync === 'pending') return { text: '配置待同步', tone: 'text-amber', dot: 'bg-amber' };
   return { text: '在线', tone: 'text-teal', dot: 'bg-teal' };
 }
 
-function newRule(key: string): PlanInbound {
-  return {
-    key,
-    relay_forwards: [],
-    traffic_direction: 'total',
-    traffic_limit_gb: 0,
-    multiplier: 1,
-    traffic_mode: null,
-    speed_limit_mbps: 0,
-    connection_limit: 0,
-    ip_limit: 0,
-    ip_filter: disabledFilter,
-  };
-}
-
-function ruleError(rule: RuleDraft) {
-  if (
-    rule.traffic_limit_gb === null ||
-    rule.multiplier === null ||
-    rule.speed_limit_mbps === null ||
-    rule.connection_limit === null ||
-    rule.ip_limit === null
-  )
-    return '请填写所有额度与限制值。';
-  if (!isPlanDecimal(rule.traffic_limit_gb, 8388607)) return '额度范围为 0–8388607 GiB，最多两位小数。';
-  if (!isPlanDecimal(rule.multiplier, 10000) || rule.multiplier < 0.01) return '倍率范围为 0.01–10000，最多两位小数。';
-  if (!isPlanDecimal(rule.speed_limit_mbps, 1000000)) return '限速范围为 0–1000000 Mbps，最多两位小数。';
-  if (!Number.isInteger(rule.connection_limit) || rule.connection_limit < 0 || rule.connection_limit > 1000000)
-    return '连接数上限需为 0–1000000 的整数。';
-  return sourceIPError(rule.ip_limit, rule.ip_filter);
-}
-
-const numberPattern = { decimal: /^\d*(?:\.\d{0,2})?$/, integer: /^\d*$/ };
-
-/**
- * 数值格：保留输入中的文本（如「1.」），只把可解析的值交给上层；0 时单位位置显示「不限」（倍率除外）。
- * 外部批量改值时由上层更换 key 重新挂载。
- */
-function RuleNumber({
-  field,
-  value,
-  invalid,
-  onChange,
-}: {
-  field: (typeof numberFields)[number];
-  value: number | null;
-  invalid: boolean;
-  onChange: (value: number | null) => void;
-}) {
-  const [draft, setDraft] = useState(Number.isFinite(value) ? String(value) : '');
-  const unlimited = field.key !== 'multiplier' && value === 0;
-  return (
-    <FieldCell
-      label={field.label}
-      unit={unlimited ? '不限' : field.unit}
-      value={draft}
-      inputMode={field.decimal ? 'decimal' : 'numeric'}
-      placeholder="0"
-      aria-invalid={invalid || undefined}
-      onChange={(event) => {
-        const raw = event.target.value.trim();
-        if (!numberPattern[field.decimal ? 'decimal' : 'integer'].test(raw)) return;
-        setDraft(raw);
-        onChange(raw === '' ? null : Number(raw));
-      }}
-    />
-  );
-}
-
-/** 计费倍率：与计费模式同一行的行内输入，同样保留输入文本，只把可解析的值交给上层。 */
-function MultiplierInput({
-  value,
-  label,
-  invalid,
-  onChange,
-}: {
-  value: number | null;
-  label: string;
-  invalid: boolean;
-  onChange: (value: number | null) => void;
-}) {
-  const [draft, setDraft] = useState(Number.isFinite(value) ? String(value) : '');
-  return (
-    <span className="flex items-center gap-1.5 text-12 text-fg-3">
-      计费倍率
-      <InlineInput
-        inputMode="decimal"
-        value={draft}
-        placeholder="1"
-        aria-label={label}
-        aria-invalid={invalid || undefined}
-        className="w-16 text-center"
-        onChange={(event) => {
-          const raw = event.target.value.trim();
-          if (!numberPattern.decimal.test(raw)) return;
-          setDraft(raw);
-          onChange(raw === '' ? null : Number(raw));
-        }}
-      />
-      <span aria-hidden="true">×</span>
-    </span>
-  );
+function newRule(key: string): RuleDraft {
+  return { key, relay_forwards: [], ...inheritDraft };
 }
 
 function formula(rule: RuleDraft, plan: ProxyPlan) {
-  const mode = rule.traffic_mode ?? plan.traffic_mode;
-  const multiplier = Number.isFinite(rule.multiplier) ? rule.multiplier : '?';
-  const cap =
-    rule.traffic_limit_gb !== null && rule.traffic_limit_gb > 0 ? ` ≤ ${rule.traffic_limit_gb} GiB` : ' · 不限额度';
-  return `计费 =（${directionLabels[rule.traffic_direction ?? 'total']}）× ${modeFactor(mode)} × ${multiplier}${cap}`;
+  const effective = resolveLimits(plan, toOverrides(rule));
+  return `计费 =（${directionLabels[effective.traffic_direction]}）× ${effective.multiplier} · ${effective.traffic_limit_gb ? `额度 ${effective.traffic_limit_gb} GiB` : '不限额度'}`;
 }
-
-type Bulk = Record<NumberKey, string> & {
-  traffic_direction: Direction | 'keep';
-  traffic_mode: TrafficMode | 'inherit' | 'keep';
-};
+type Bulk = Omit<OverrideDraft, 'ip_filter' | 'traffic_direction'> & { traffic_direction: Direction | 'keep' };
 const emptyBulk: Bulk = {
   traffic_limit_gb: '',
   multiplier: '',
@@ -178,24 +70,24 @@ const emptyBulk: Bulk = {
   connection_limit: '',
   ip_limit: '',
   traffic_direction: 'keep',
-  traffic_mode: 'keep',
 };
 
 /** 批量设置：留空 / 「不改」的项保持各入站原值，应用后各入站仍可单独调整。 */
 function BulkEditor({
   count,
-  plan,
   onApply,
+  bulk,
+  setBulk,
 }: {
   count: number;
-  plan: ProxyPlan;
   onApply: (patch: Partial<RuleDraft>) => void;
+  bulk: Bulk;
+  setBulk: (value: Bulk) => void;
 }) {
-  const [bulk, setBulk] = useState<Bulk>(emptyBulk);
   const patch: Partial<RuleDraft> = {};
-  for (const field of numberFields) if (bulk[field.key] !== '') patch[field.key] = Number(bulk[field.key]);
+  for (const field of numberFields) if (bulk[field.key] !== '') patch[field.key] = bulk[field.key];
   if (bulk.traffic_direction !== 'keep') patch.traffic_direction = bulk.traffic_direction;
-  if (bulk.traffic_mode !== 'keep') patch.traffic_mode = bulk.traffic_mode === 'inherit' ? null : bulk.traffic_mode;
+  const invalid = numberFields.some((field) => fieldInvalid(field, bulk[field.key]));
   const changes = Object.keys(patch).length;
   return (
     <Disclosure title="批量设置" summary={changes ? `将修改 ${changes} 项` : `应用到全部 ${count} 个入站`}>
@@ -207,6 +99,7 @@ function BulkEditor({
               label={field.label}
               unit={field.unit}
               value={bulk[field.key]}
+              aria-invalid={fieldInvalid(field, bulk[field.key]) || undefined}
               placeholder="不改"
               inputMode={field.decimal ? 'decimal' : 'numeric'}
               onChange={(event) => {
@@ -233,25 +126,22 @@ function BulkEditor({
               ]}
             />
           </span>
-          <span className="flex items-center gap-2">
-            计费模式
-            <SegmentFilter
-              label="批量计费模式"
-              value={bulk.traffic_mode}
-              onChange={(traffic_mode) => setBulk({ ...bulk, traffic_mode })}
-              options={[
-                { value: 'keep', label: '不改' },
-                { value: 'inherit', label: `继承 ${modeLabel(plan.traffic_mode)}` },
-                { value: 'oneway', label: '单向 ×1' },
-                { value: 'twoway', label: '双向 ×2' },
-              ]}
-            />
-          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              const { ip_filter: _filter, ...visible } = inheritDraft;
+              onApply(visible);
+              setBulk(emptyBulk);
+            }}
+          >
+            恢复限额与计费继承
+          </Button>
           <Button
             size="sm"
             variant="primary"
             className="ml-auto"
-            disabled={!changes}
+            disabled={!changes || invalid}
             onClick={() => {
               onApply(patch);
               setBulk(emptyBulk);
@@ -265,30 +155,33 @@ function BulkEditor({
   );
 }
 
-/** 单个入站的配置卡：标题行（服务器 / 入站 / 协议 / 状态）→ 用量限制四格 → 来源名单 → 统计方向 → 计费模式与倍率 → 计费公式。 */
 function RuleCard({
   rule,
   option,
   plan,
-  version,
   relayOptions,
   relayLoading,
   relayError,
+  onRetry,
+  submitted,
   onChange,
   onRemove,
 }: {
   rule: RuleDraft;
   option: InboundOption | undefined;
   plan: ProxyPlan;
-  version: number;
   relayOptions: RelayForwardOption[];
   relayLoading: boolean;
   relayError: boolean;
+  onRetry: () => void;
+  submitted: boolean;
   onChange: (patch: Partial<RuleDraft>) => void;
   onRemove: () => void;
 }) {
   const status = option ? syncLabel(option) : null;
-  const issue = ruleError(rule);
+  const issue = ruleError({ ...rule, ip_filter: null });
+  const count = overrideCount(rule);
+  const effective = resolveLimits(plan, toOverrides(rule));
   const relayCount = rule.relay_forwards?.length ?? 0;
   return (
     <section
@@ -341,67 +234,24 @@ function RuleCard({
       </header>
 
       <div className="flex flex-col gap-3 p-3.5">
-        <InboundFieldRow label="用量限制">
-          <FieldStrip className="grid-cols-2 sm:grid-cols-4">
-            {limitFields.map((field) => (
-              <RuleNumber
-                key={`${field.key}-${version}`}
-                field={field}
-                value={rule[field.key]}
-                invalid={Boolean(issue) && ruleError({ ...newRule(rule.key), [field.key]: rule[field.key] }) !== null}
-                onChange={(value) => onChange({ [field.key]: value })}
-              />
-            ))}
-          </FieldStrip>
-        </InboundFieldRow>
-        <InboundFieldRow label="来源名单">
-          <SourceFilterField
-            filter={rule.ip_filter}
-            onFilter={(ip_filter) => onChange({ ip_filter: ip_filter ?? disabledFilter })}
-          />
-        </InboundFieldRow>
+        <div className="flex items-center justify-between text-12 text-fg-3">
+          <span>{count ? `单独覆盖 ${count} 项` : '继承套餐默认'}</span>
+          <Button type="button" size="xs" variant="ghost" disabled={!count} onClick={() => onChange(inheritDraft)}>
+            恢复继承
+          </Button>
+        </div>
+        <LimitFields submitted={submitted} draft={rule} plan={plan} onChange={onChange} />
         <RelayForwardsField
           targetKey={rule.key}
           options={relayOptions}
           loading={relayLoading}
           error={relayError}
+          onRetry={onRetry}
           value={rule.relay_forwards ?? []}
-          ipLimit={rule.ip_limit}
-          ipFilter={rule.ip_filter}
+          ipLimit={effective.ip_limit}
+          ipFilter={effective.ip_filter}
           onChange={(relay_forwards) => onChange({ relay_forwards })}
         />
-        <InboundFieldRow label="统计方向">
-          <SegmentFilter
-            label="计费统计方向"
-            value={rule.traffic_direction ?? 'total'}
-            onChange={(traffic_direction) => onChange({ traffic_direction })}
-            options={(Object.keys(directionLabels) as Direction[]).map((value) => ({
-              value,
-              label: directionLabels[value],
-            }))}
-          />
-        </InboundFieldRow>
-        <InboundFieldRow label="计费模式">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-            <SegmentFilter
-              label="计费模式"
-              value={rule.traffic_mode ?? 'inherit'}
-              onChange={(value) => onChange({ traffic_mode: value === 'inherit' ? null : value })}
-              options={[
-                { value: 'inherit', label: `继承 ${modeLabel(plan.traffic_mode)}` },
-                { value: 'oneway', label: '单向 ×1' },
-                { value: 'twoway', label: '双向 ×2' },
-              ]}
-            />
-            <MultiplierInput
-              key={`multiplier-${version}`}
-              value={rule.multiplier}
-              label={`${option?.tag ?? rule.key} 计费倍率`}
-              invalid={Boolean(issue) && ruleError({ ...newRule(rule.key), multiplier: rule.multiplier }) !== null}
-              onChange={(multiplier) => onChange({ multiplier })}
-            />
-          </div>
-        </InboundFieldRow>
       </div>
 
       <p
@@ -418,29 +268,36 @@ function RuleCard({
 
 /**
  * 管理入站：左侧按服务器搜索 / 勾选入站（可整台全选），右侧为已选入站的配置卡；
- * 两个以上入站时可展开「批量设置」一次改额度、倍率、限速、连接数、历史 IP 上限、统计方向与计费模式。
+ * 两个以上入站时可展开「批量设置」一次改额度、倍率、限速、连接数、历史 IP 上限、统计方向。
  */
 export function PlanInboundsSheet({
-  plan,
+  plan: latest,
+  onReload,
   options,
   onClose,
 }: {
   plan: ProxyPlan;
   options: InboundOption[];
+  onReload: () => void;
   onClose: () => void;
 }) {
-  const [rules, setRules] = useState<RuleDraft[]>(plan.inbounds);
+  const [plan] = useState(latest);
+  const [bulk, setBulk] = useState<Bulk>(emptyBulk);
+  const [rules, setRules] = useState<RuleDraft[]>(() =>
+    plan.inbounds.map((rule) => ({ key: rule.key, relay_forwards: rule.relay_forwards, ...limitsDraft(rule) })),
+  );
   const [error, setError] = useState<string | null>(null);
   const relayQuery = useRelayForwards();
   const relayOptions = relayQuery.data ?? [];
-  const { mutate: saveInbounds, isPending: saving } = useMutation({
+  const {
+    mutateAsync: saveInbounds,
+    isPending: saving,
+    error: saveError,
+  } = useMutation({
     mutationFn: (inbounds: PlanInbound[]) => planActions.patchPlan(plan.id, { inbounds }, plan.updated_at),
-    onSuccess: () => onClose(),
     onError: (reason) => setError(errorMessage(reason, '保存失败')),
   });
   const [query, setQuery] = useState('');
-  // 批量应用后递增，使数值格按新值重新挂载
-  const [version, setVersion] = useState(0);
   const selected = new Set(rules.map((rule) => rule.key));
   const order = new Map(options.map((option, index) => [option.key, index]));
   const sorted = [...rules].sort(
@@ -468,7 +325,11 @@ export function PlanInboundsSheet({
         .filter((option) => !option.authError && !current.some((rule) => rule.key === option.key))
         .map((option) => newRule(option.key)),
     ]);
-  const remove = (keys: string[]) => setRules((current) => current.filter((rule) => !keys.includes(rule.key)));
+  const remove = (keys: string[]) => {
+    setError(null);
+    if (rules.filter((rule) => !keys.includes(rule.key)).length < 2) setBulk(emptyBulk);
+    setRules((current) => current.filter((rule) => !keys.includes(rule.key)));
+  };
   const toggle = (option: InboundOption) => {
     setError(null);
     if (selected.has(option.key)) remove([option.key]);
@@ -479,11 +340,11 @@ export function PlanInboundsSheet({
     setError(null);
   };
 
-  const invalid = sorted.filter((rule) => ruleError(rule)).length;
+  const invalid = sorted.filter((rule) => ruleError(error ? rule : { ...rule, ip_filter: null })).length;
   const serverCount = new Set(
     sorted.map((rule) => options.find((option) => option.key === rule.key)?.serverId ?? rule.key),
   ).size;
-  const limited = sorted.filter((rule) => rule.traffic_limit_gb !== null && rule.traffic_limit_gb > 0).length;
+  const limited = sorted.filter((rule) => (toOverrides(rule).traffic_limit_gb ?? plan.traffic_limit_gb) > 0).length;
 
   async function submit() {
     const first = sorted.find((rule) => ruleError(rule));
@@ -501,38 +362,37 @@ export function PlanInboundsSheet({
       if (!ok) return;
     }
     if (saving) return;
-    saveInbounds(
-      sorted.map((rule) => ({
-        ...rule,
-        relay_forwards: rule.relay_forwards ?? [],
-        traffic_limit_gb: Number(rule.traffic_limit_gb),
-        multiplier: Number(rule.multiplier),
-        speed_limit_mbps: Number(rule.speed_limit_mbps),
-        connection_limit: Number(rule.connection_limit),
-        ip_limit: Number(rule.ip_limit),
-        ip_filter: cleanFilter(rule.ip_filter),
-      })),
-    );
+    await saveInbounds(
+      sorted.map((rule) => ({ key: rule.key, relay_forwards: rule.relay_forwards ?? [], ...toOverrides(rule) })),
+      {
+        onSuccess: () => {
+          toast.success('套餐入站已保存');
+          onClose();
+        },
+      },
+    ).catch(() => undefined);
   }
 
   return (
     <EditorSheet
+      draft={{ rules, bulk }}
       open
       wide
       onOpenChange={(open) => !open && onClose()}
       title={`管理入站 · ${plan.name}`}
-      description="额度、倍率、限速、连接数与历史 IP 按「每位用户 × 每个入站」独立执行，0 表示不限。HTTP / Mixed 关联后关闭匿名访问；SS 2022 使用独立用户密钥。"
+      description="留空继承套餐默认值，单独填写即可覆盖。限额填 0 表示不限，倍率须大于 0。HTTP / Mixed 关联后关闭匿名访问；SS 2022 使用独立用户密钥。"
       icon={Network}
       error={error}
       submitLabel={saving ? '保存中…' : `保存 ${rules.length} 个入站`}
       onSubmit={submit}
     >
+      <PlanConflict error={saveError} onReload={onReload} />
       <dl className="grid shrink-0 grid-cols-2 overflow-hidden rounded-card bg-raised shadow-[inset_0_0_0_1px_var(--line)] sm:grid-cols-4 [&>div+div]:border-l [&>div+div]:border-line-subtle">
         {[
           ['已选入站', `${rules.length}`],
           ['涉及服务器', `${serverCount}`],
           ['限额入站', `${limited} / ${rules.length}`],
-          ['套餐计费', modeLabel(plan.traffic_mode)],
+          ['套餐计费', billingLabel(plan)],
         ].map(([label, value]) => (
           <div key={label} className="flex min-w-0 flex-col gap-0.5 px-3.5 py-2.5 max-sm:[&:nth-child(3)]:border-l-0">
             <dt className="text-11 text-fg-3">{label}</dt>
@@ -565,7 +425,11 @@ export function PlanInboundsSheet({
               const pickable = inbounds.filter((option) => !option.authError);
               const count = all.filter((option) => selected.has(option.key)).length;
               const allOn = pickable.length > 0 && pickable.every((option) => selected.has(option.key));
-              const status = syncLabel(server);
+              const statuses = all.map(syncLabel);
+              const status =
+                statuses.find((item) => item.dot === 'bg-rose') ??
+                statuses.find((item) => item.dot !== 'bg-teal') ??
+                statuses[0];
               return (
                 <div key={server.serverId} className="flex flex-col pb-1">
                   <div className="flex h-8 items-center gap-2 px-2 text-13">
@@ -650,18 +514,31 @@ export function PlanInboundsSheet({
                   已选 {rules.length} 个入站
                   {invalid > 0 && <span className="text-rose"> · {invalid} 个配置有误</span>}
                 </span>
-                <Button size="xs" variant="ghost" className="text-fg-3" onClick={() => setRules([])}>
-                  清空
-                </Button>
+                <ConfirmPopover
+                  title="清空已选入站？"
+                  description="本次编辑的所有入站规则都会移除，保存后生效。"
+                  variant="destructive"
+                  confirmText="清空"
+                  onConfirm={() => {
+                    setError(null);
+                    setRules([]);
+                    setBulk(emptyBulk);
+                  }}
+                  trigger={
+                    <Button size="xs" variant="ghost" className="text-fg-3">
+                      清空
+                    </Button>
+                  }
+                />
               </div>
               {rules.length > 1 && (
                 <div className="rounded-card bg-raised px-3.5 py-2.5 shadow-[inset_0_0_0_1px_var(--line)]">
                   <BulkEditor
+                    bulk={bulk}
+                    setBulk={setBulk}
                     count={rules.length}
-                    plan={plan}
                     onApply={(patch) => {
                       setRules((current) => current.map((rule) => ({ ...rule, ...patch })));
-                      setVersion((value) => value + 1);
                       setError(null);
                     }}
                   />
@@ -673,10 +550,11 @@ export function PlanInboundsSheet({
                   rule={rule}
                   option={options.find((item) => item.key === rule.key)}
                   plan={plan}
-                  version={version}
                   relayOptions={relayOptions}
                   relayLoading={relayQuery.isPending}
+                  submitted={!!error}
                   relayError={relayQuery.isError}
+                  onRetry={() => void relayQuery.refetch()}
                   onChange={(patch) => change(rule.key, patch)}
                   onRemove={() => remove([rule.key])}
                 />

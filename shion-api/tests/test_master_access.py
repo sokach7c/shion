@@ -290,7 +290,6 @@ class ListenerTests(IsolatedAsyncioTestCase):
         self.probe.assert_awaited_once_with("127.0.0.1", 29880)
         self.assertEqual(len(self.listener.active), 1)
         self.assertEqual(self.listener.expected_count, 1)
-        self.assertFalse(hasattr(self.listener, "health_manifest"))
 
     async def test_tls_reuses_single_port_and_probes_tls(self):
         self.listener.tls_map = {"example.com": Mock()}

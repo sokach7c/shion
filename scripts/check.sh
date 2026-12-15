@@ -23,7 +23,7 @@ cleanup_compose=()
 cleanup() {
   local entry
   for entry in ${cleanup_compose[@]+"${cleanup_compose[@]}"}; do
-    (cd "$entry" && docker compose down --volumes --remove-orphans >/dev/null 2>&1) || true
+    (cd "$entry" && docker compose --project-name shion-check down --volumes --remove-orphans >/dev/null 2>&1) || true
   done
   for entry in ${cleanup_paths[@]+"${cleanup_paths[@]}"}; do
     rm -rf -- "$entry"
@@ -263,7 +263,7 @@ run_image() {
   fi
   prefix=$(sed -n 's/^SHION_ROUTE_PREFIX=\(.*\)$/\1/p' "$dir/.env")
   curl -fsS "http://127.0.0.1:$port/" >/dev/null || fail '伪装首页不可访问'
-  curl -fsS "http://127.0.0.1:$port/$prefix/api/v1/setup/status" | grep -q '"data"' || fail '主控 API 不可访问'
+  curl -fsS "http://127.0.0.1:$port/$prefix/api/v1/auth/login-options" | grep -q '"data"' || fail '主控 API 不可访问'
   status=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/_shion_health")
   [[ $status == 404 ]] || fail "外部访问 /_shion_health 应返回 404（实际 $status）"
 }

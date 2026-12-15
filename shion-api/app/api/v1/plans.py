@@ -1,5 +1,3 @@
-from typing import Annotated
-
 from fastapi import APIRouter, Depends, Query
 
 import app.services.plans.service as _plans_service
@@ -17,7 +15,6 @@ from app.schemas.ids import ID
 from app.schemas.plans import (
     Assignment,
     CredentialRotation,
-    DirectInbound,
     Enabled,
     PlanPatch,
     PlanPayload,
@@ -28,7 +25,7 @@ from app.schemas.plans import (
 )
 from app.schemas.response import ApiResponse
 from app.schemas.subscription import SubscriptionLinks
-from app.services.plans import direct, relays
+from app.services.plans import credentials, relays
 from app.services.subscription import personal
 
 router = APIRouter(route_class=AuditedRoute, prefix="/plans", tags=["plans"], dependencies=[Depends(require_admin)])
@@ -47,38 +44,17 @@ async def source_ips(
     key: dto.InboundKey,
     after: str = Query(default="", max_length=45),
 ):
-    return ok(await direct.source_bindings(database, xray, user_id, key, after=after))
+    return ok(await credentials.source_bindings(database, xray, user_id, key, after=after))
 
 
 @router.post("/users/{user_id}/source-ips/release", response_model=ApiResponse[dto.ReleasedBinding])
 async def release_source(user_id: ID, payload: ReleaseSource, database: DatabaseDep, xray: XrayStateDep):
-    return ok(await direct.source_bindings(database, xray, user_id, payload.key, binding=payload.binding))
-
-
-@router.get("/direct-bindings", response_model=ApiResponse[dto.DirectData])
-async def direct_bindings(database: DatabaseDep):
-    return ok(await direct.listing(database))
-
-
-@router.put("/users/{user_id}/inbounds", response_model=ApiResponse[dto.IDResult])
-async def bind_inbound(user_id: ID, payload: DirectInbound, plans: PlansResourcesDep):
-    return ok(await direct.save(plans, user_id, payload))
-
-
-@router.delete("/users/{user_id}/inbounds/{binding_id}", response_model=ApiResponse[None])
-async def unbind_inbound(
-    user_id: ID,
-    binding_id: ID,
-    database: DatabaseDep,
-    expected_updated_at: Annotated[str, Query(min_length=1, max_length=40)],
-):
-    await direct.remove(database, user_id, binding_id, expected_updated_at)
-    return ok(None)
+    return ok(await credentials.source_bindings(database, xray, user_id, payload.key, binding=payload.binding))
 
 
 @router.post("/users/{user_id}/rotate-credentials", response_model=ApiResponse[dto.CredentialResult])
-async def rotate_credentials(user_id: ID, payload: CredentialRotation, database: DatabaseDep):
-    return ok(await direct.rotate(database, user_id, payload.expected_version))
+async def rotate_credentials(user_id: ID, payload: CredentialRotation, plans: PlansResourcesDep):
+    return ok(await credentials.rotate(plans, user_id, payload.expected_version))
 
 
 @router.get("/users/{user_id}/subscription/links", response_model=ApiResponse[SubscriptionLinks])

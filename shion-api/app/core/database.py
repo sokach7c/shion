@@ -2,7 +2,7 @@
 
 import asyncio
 import hashlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
@@ -12,7 +12,6 @@ from loguru import logger
 from sqlalchemy import URL, Connection, Table, event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.common.errors import Unavailable
 from app.core.config import API_ROOT, ConfigError
 from app.core.database_errors import SchemaMismatchError, startup_error_reason
 from app.core.timezone import runtime_timezone
@@ -37,10 +36,7 @@ class Database:
         self.data_dir = (directory if directory.is_absolute() else API_ROOT / directory).resolve()
         self.sqlite_path: Path | None = None
         self._write_lock = asyncio.Lock()
-        self._owner: asyncio.Task | None = None
-        self._sessions = 0
-        self._drained = asyncio.Event()
-        self._drained.set()
+        self._write_observers: list[Callable] = []
         if config.type == "sqlite":
             path = Path(config.path).expanduser()
             self.sqlite_path = (path if path.is_absolute() else self.data_dir / path).resolve()
@@ -124,33 +120,9 @@ class Database:
             logger.opt(exception=True).error("数据库{}失败：原因={}", stage, reason)
             raise ConfigError(f"数据库{stage}失败，异常={type(error).__name__}，原因={reason}") from None
 
-    @property
-    def maintenance(self) -> bool:
-        return self._owner is not None
-
-    @asynccontextmanager
-    async def exclusive(self):
-        if self.maintenance:
-            raise Unavailable("数据库正在维护")
-        self._owner = asyncio.current_task()
-        try:
-            await self._drained.wait()
-            yield
-        finally:
-            self._owner = None
-
-    @asynccontextmanager
-    async def _admit(self):
-        if self.maintenance and self._owner is not asyncio.current_task():
-            raise Unavailable("数据库正在维护")
-        self._sessions += 1
-        self._drained.clear()
-        try:
-            yield
-        finally:
-            self._sessions -= 1
-            if not self._sessions:
-                self._drained.set()
+    def observe_writes(self, observer: Callable) -> None:
+        """Install transaction-local change tracking with callbacks invoked only after commit."""
+        self._write_observers.append(observer)
 
     @asynccontextmanager
     async def session(
@@ -163,7 +135,6 @@ class Database:
         keys = write_lock_keys(lock_key) if write else []
         sqlite = self.config.type == "sqlite"
         async with (
-            self._admit(),
             self.sqlite_writer() if sqlite and write else nullcontext(),
             self.engine.connect() as connection,
         ):
@@ -175,11 +146,17 @@ class Database:
                 for key in keys:
                     await connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
             async with AsyncSession(bind=connection, expire_on_commit=False, autoflush=write) as session:
+                after_commit: set[Callable] = set()
+                if write:
+                    for observer in self._write_observers:
+                        observer(session.sync_session, after_commit)
                 try:
                     yield session
                     if write:
                         await session.flush()
                         await connection.commit()
+                        for callback in after_commit:
+                            callback()
                     else:
                         await connection.rollback()
                 except BaseException:

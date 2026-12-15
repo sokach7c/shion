@@ -14,10 +14,11 @@ from test_probe_api import ProbeSocket
 from app.api import audit
 from app.api.exceptions import register_exception_handlers
 from app.api.v1 import clients as clients_api
-from app.api.v1 import deps
+from app.api.v1 import deps, master_migration
 from app.common.errors import Conflict, Forbidden, Invalid, NotFound
 from app.models import Client, Task
 from app.services.fleet import clients
+from app.services.fleet import master_migration as migration
 from app.services.fleet.transport import AgentRequestNotSent, MigrationRejected, PeerState
 
 
@@ -328,3 +329,27 @@ class SingleNodeTests(MemoryCase):
                 self.assertEqual(intent.call_args.kwargs["action"], "clients.token.rotate")
 
                 complete.assert_awaited_once()
+
+    async def test_master_probe_requires_enabled_bearer_and_matching_target(self):
+        app = FastAPI()
+        app.include_router(master_migration.remote_router, prefix="/api/v1")
+        app.dependency_overrides[deps.migration_state] = lambda: self.migration
+        register_exception_handlers(app)
+        self.migration.base_path = "/panel"
+        self.enterContext(patch.object(migration, "public_url", return_value="https://master.test/"))
+        payload = {"target_digest": migration.url_digest("https://master.test/panel")}
+        path = "/api/v1/remote/master-probe"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://master.test") as http:
+            for auth in ("", "Basic token", "Bearer bad", "Bearer old-token extra"):
+                response = await http.post(path, json=payload, headers={"Authorization": auth})
+                self.assertEqual(response.status_code, 401)
+            http.headers["Authorization"] = "Bearer old-token"
+            response = await http.post(path, json=payload)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"ok": True})
+            response = await http.post(path, json={"target_digest": "0" * 64})
+            self.assertEqual(response.status_code, 409)
+            with Session(self.engine) as session:
+                required_row(session, Client, "1").enabled = False
+                session.commit()
+            self.assertEqual((await http.post(path, json=payload)).status_code, 401)

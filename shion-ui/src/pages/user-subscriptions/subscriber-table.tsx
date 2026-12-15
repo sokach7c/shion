@@ -9,7 +9,6 @@ import {
   PauseIcon as Pause,
   PencilIcon as Pencil,
   PlayIcon as Play,
-  PlusIcon as Plus,
   Unlink01Icon as Unlink,
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
@@ -19,13 +18,7 @@ import type { DataColumn } from '@/components/table/hooks/use-data-view';
 import { IconButton } from '@/components/ui/button';
 import { MenuContent, MenuGroup, MenuItem, MenuRoot, MenuSeparator, MenuTrigger } from '@/components/ui/menu';
 import { cn } from '@/lib/utils';
-import {
-  type GrantSource,
-  grantSourceLabels,
-  type SubscriberRow,
-  type SubscriberStatus,
-  subscriberStatusMeta,
-} from '@/pages/user-subscriptions/model';
+import { type SubscriberRow, type SubscriberStatus, subscriberStatusMeta } from '@/pages/user-subscriptions/model';
 import { QuotaBar } from '@/pages/user-subscriptions/plans/user-plans';
 import { daysUntil, limitLabel, type ProxyPlan } from '@/services/plans/model';
 import { formatGiB } from '@/utils/format';
@@ -40,7 +33,6 @@ export type SubscriberActions = {
   onPlan: (row: SubscriberRow) => void;
   onRenew: (row: SubscriberRow) => void;
   onUsage: (row: SubscriberRow) => void;
-  onBind: (row: SubscriberRow) => void;
   onToggle: (row: SubscriberRow) => void;
   onUnassign: (row: SubscriberRow) => void;
 };
@@ -131,25 +123,9 @@ export function subscriberColumns(plans: ProxyPlan[]): DataColumn<SubscriberRow,
       id: 'grants',
       label: '入站授权',
       width: 136,
-      title: '套餐入站数 + 直绑入站数',
-      sortValue: (row) => (row.plan?.inbounds.length ?? 0) + row.bindings.length,
-      facet: {
-        value: (row) => row.source,
-        options: (Object.entries(grantSourceLabels) as [GrantSource, string][]).map(([value, label]) => ({
-          value,
-          label,
-        })),
-      },
-      cell: (row) => {
-        const planned = row.assignment ? (row.plan?.inbounds.length ?? 0) : 0;
-        if (!planned && !row.bindings.length) return <Dash />;
-        return (
-          <span className="flex min-w-0 items-center gap-1.5 text-12 tnum">
-            {row.assignment && <Tag>套餐 {planned}</Tag>}
-            {row.bindings.length > 0 && <Tag tint="violet">直绑 {row.bindings.length}</Tag>}
-          </span>
-        );
-      },
+      title: '套餐入站数',
+      sortValue: (row) => row.plan?.inbounds.length ?? 0,
+      cell: (row) => (row.plan?.inbounds.length ? <Tag>{row.plan.inbounds.length} 个入站</Tag> : <Dash />),
     },
     {
       id: 'usage',
@@ -190,13 +166,8 @@ export function subscriberColumns(plans: ProxyPlan[]): DataColumn<SubscriberRow,
       label: '凭据版本',
       width: 96,
       hidden: true,
-      sortValue: (row) => row.credentialVersion,
-      cell: (row) =>
-        row.credentialVersion === undefined ? (
-          <Dash />
-        ) : (
-          <span className="text-fg-2 tnum">v{row.credentialVersion}</span>
-        ),
+      sortValue: (row) => row.user.credential_version,
+      cell: (row) => <span className="text-fg-2 tnum">v{row.user.credential_version}</span>,
     },
     {
       id: 'uuid',
@@ -269,10 +240,6 @@ export function SubscriberRowActions({
                 </MenuItem>
               </>
             )}
-            <MenuItem disabled={disabled} onClick={() => actions.onBind(row)}>
-              <HugeiconsIcon aria-hidden="true" icon={Plus} strokeWidth={1.5} />
-              绑定入站
-            </MenuItem>
           </MenuGroup>
           {assignment && (
             <>

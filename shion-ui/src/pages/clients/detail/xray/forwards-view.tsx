@@ -219,6 +219,7 @@ function ForwardEditor({
 
   return (
     <EditorSheet
+      draft={draft}
       open
       onOpenChange={(open) => !open && onClose()}
       title={created ? '新建端口转发' : `编辑端口转发 ${initial.remark || initial.id}`}
@@ -320,7 +321,7 @@ function ForwardEditor({
         {draft.targetType === 'inbound' ? (
           <Row
             label="目标入站"
-            hint="仅列出其他已启用、已发布且有连接地址的客户端入站。配置后可在套餐或用户直绑中勾选此中转入口，订阅将同时生成直连与中转双节点。"
+            hint="仅列出其他已启用、已发布且有连接地址的客户端入站。配置后可在套餐中勾选此中转入口，订阅将同时生成直连与中转双节点。"
             error={fieldError('targetInbound')}
             stacked
           >
@@ -416,7 +417,7 @@ export function ForwardsView({ server }: { server: Server }) {
     const label = forward.remark || forward.id;
     const ok = await confirmDialog({
       title: `删除端口转发「${label}」？`,
-      description: '若此转发已被套餐或用户直绑选为中转入口，发布前需先在对应套餐或用户中取消勾选。',
+      description: '若此转发已被套餐选为中转入口，发布前需先在对应套餐中取消勾选。',
       confirmText: '删除转发',
       variant: 'destructive',
     });
@@ -464,7 +465,7 @@ export function ForwardsView({ server }: { server: Server }) {
         <EmptyState
           icon={ArrowDataTransferHorizontal}
           title="还没有端口转发"
-          description="将当前节点的端口流量透明转发到其他客户端入站或自定义地址。指向已有入站后，可在套餐或用户直绑中勾选，自动下发直连 + 中转双节点订阅。"
+          description="将当前节点的端口流量透明转发到其他客户端入站或自定义地址。指向已有入站后，可在套餐中勾选，自动下发直连 + 中转双节点订阅。"
           action={
             <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setEditing('new')}>
               <HugeiconsIcon aria-hidden="true" icon={Plus} />
@@ -577,7 +578,19 @@ export function ForwardsView({ server }: { server: Server }) {
                     <Switch
                       aria-label={`启用端口转发 ${forward.remark || forward.id}`}
                       checked={forward.enable}
-                      onChange={(value) => actions.saveForward({ ...forward, enable: value })}
+                      onChange={(enable) => {
+                        const next = { ...forward, enable };
+                        const invalid =
+                          enable &&
+                          validateForward(
+                            next,
+                            forwards.filter((item) => item.id !== forward.id),
+                            config.inbounds,
+                            server.id,
+                          );
+                        if (invalid) return toast.error(invalid.message);
+                        actions.saveForward(next);
+                      }}
                     />
                     <MenuRoot>
                       <MenuTrigger

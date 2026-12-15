@@ -28,10 +28,10 @@ from .plans import (
     PlanUsage,
     PortalCredential,
     UserCredential,
-    UserInbound,
     UserPlan,
     UserPlanOverride,
 )
+from .shared_files import SharedFile
 from .subscription_links import SubscriptionLink
 from .tools import ClientToolExecution
 from .users import User
@@ -77,9 +77,9 @@ __all__ = [
     "PlanUsage",
     "PortalCredential",
     "UserCredential",
-    "UserInbound",
     "UserPlan",
     "UserPlanOverride",
+    "SharedFile",
     "SubscriptionLink",
     "WarpAccount",
     "WarpOperation",

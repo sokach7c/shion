@@ -1,14 +1,9 @@
 import { RotateCwIcon as RotateCw, UserGroupIcon as UserGroup } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
-import {
-  type DirectBinding,
-  listDirectBindingsApi,
-  removeDirectBindingApi,
-  rotateUserCredentialsApi,
-} from '@/apis/plans';
+import { rotateUserCredentialsApi, setUserPlanEnabledApi, unassignUserPlanApi } from '@/apis/plans';
 import { Monogram } from '@/components/display/monogram';
 import { ConfirmPopover } from '@/components/feedback/confirm-popover';
 import { Notice } from '@/components/feedback/notice';
@@ -19,11 +14,9 @@ import { useTableHotkeys } from '@/components/table/hooks/use-table-hotkeys';
 import { DataViewToolbar, ManagementTable, type TableState } from '@/components/table/management-table';
 import { Button, ButtonLink, IconButton } from '@/components/ui/button';
 import { toast } from '@/components/ui/toast';
-import { useRetained } from '@/hooks/use-dialog-content';
 import { useDocumentTitle } from '@/hooks/use-document-title';
 import { PageContainer } from '@/layout/components/page-container';
 import { cn } from '@/lib/utils';
-import { DirectEditor } from '@/pages/user-subscriptions/direct-editor';
 import { type SubscriberRow, subscriberRow } from '@/pages/user-subscriptions/model';
 import { RenewDialog } from '@/pages/user-subscriptions/plans/renew-dialog';
 import { UserPlanDialog } from '@/pages/user-subscriptions/plans/user-plan-dialog';
@@ -37,7 +30,7 @@ import {
 } from '@/pages/user-subscriptions/subscriber-table';
 import { SubscriptionDialog } from '@/pages/user-subscriptions/subscription-dialog';
 import { UserTrafficDialog } from '@/pages/user-subscriptions/user-traffic-dialog';
-import { planActions, usePlans } from '@/services/plans/queries';
+import { refreshPlans, usePlans } from '@/services/plans/queries';
 import { queryKeys } from '@/services/query-keys';
 import { useManagedNodes } from '@/services/xray/queries';
 import { confirmDialog } from '@/stores/confirmation';
@@ -60,18 +53,13 @@ export default function UserSubscriptionsPage() {
   const {
     query,
     data: { plans, users, userPlans },
-  } = usePlans();
+  } = usePlans(30_000);
   const cache = useQueryClient();
-  const direct = useQuery({
-    queryKey: queryKeys.userSubscriptions.all,
-    queryFn: ({ signal }) => listDirectBindingsApi(signal),
-  });
   const managed = useManagedNodes(30_000);
   const searchRef = useRef<HTMLInputElement>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [planFor, setPlanFor] = useState<SubscriberRow | null>(null);
-  const [editing, setEditing] = useState<{ uid: string; binding: DirectBinding | 'new'; key: number } | null>(null);
-  const keptEditing = useRetained(editing);
+  const [formRevision, reloadForm] = useState(0);
+  const [planForUserId, setPlanForUserId] = useState<string | null>(null);
   const [usage, setUsage] = useState<UserPlanRow | null>(null);
   const [linksFor, setLinksFor] = useState<string | null>(null);
   const [portalFor, setPortalFor] = useState<string | null>(null);
@@ -91,10 +79,7 @@ export default function UserSubscriptionsPage() {
 
   const [refreshing, setRefreshing] = useState(false);
   const refresh = async () => {
-    await Promise.all([
-      cache.invalidateQueries({ queryKey: queryKeys.userSubscriptions.all }),
-      cache.invalidateQueries({ queryKey: queryKeys.plans.all }),
-    ]);
+    await Promise.all([cache.invalidateQueries({ queryKey: queryKeys.userSubscriptions.all }), refreshPlans()]);
   };
   const { mutateAsync: runAction, isPending: pending } = useMutation({
     mutationFn: async (action: () => Promise<unknown>) => {
@@ -113,8 +98,6 @@ export default function UserSubscriptionsPage() {
       user,
       assignment,
       plans.find((plan) => plan.id === assignment?.plan_id),
-      (direct.data?.bindings ?? []).filter((binding) => binding.user_id === user.id),
-      direct.data?.credentials.find((item) => item.user_id === user.id)?.version,
     );
   });
   const columns = subscriberColumns(plans);
@@ -124,39 +107,35 @@ export default function UserSubscriptionsPage() {
     storageKey: 'shion.user-subscriptions.columns',
     defaultSort: { key: 'user', dir: 'asc' },
     searchText: (row) =>
-      `${row.user.username} ${row.user.uuid} ${row.plan?.name ?? ''} ${row.bindings
+      `${row.user.username} ${row.user.uuid} ${row.plan?.name ?? ''} ${(row.plan?.inbounds ?? [])
         .map((binding) => managed.options.find((option) => option.key === binding.key)?.tag ?? '')
         .join(' ')}`,
   });
-  const rowIds = view.rows.map((row) => row.id);
+  const planFor = rows.find((row) => row.id === planForUserId);
+  const rowIds = view.flat.map((row) => row.id);
   const selection = useRowSelection(rowIds);
-  const panel = useDetailPanel(view.flat, (row) => row.id);
-  const current = panel.selected ? (rows.find((row) => row.id === panel.selected?.id) ?? panel.selected) : null;
+  const panel = useDetailPanel(view.flat, (row) => row.id, rows);
+  const current = panel.selected;
 
   const planRow = (row: SubscriberRow): UserPlanRow | null =>
     row.assignment ? { user: row.user, assignment: row.assignment, plan: row.plan } : null;
-  const occupiedFor = (row: SubscriberRow) =>
-    new Set([...(row.plan?.inbounds.map((rule) => rule.key) ?? []), ...row.bindings.map((binding) => binding.key)]);
-  const toggle = (row: SubscriberRow) =>
-    row.assignment
-      ? run(() => planActions.setEnabled(row.assignment?.id as string, !row.assignment?.enabled))
-      : Promise.resolve();
-  const unassign = (row: SubscriberRow) =>
-    row.assignment ? run(() => planActions.unassign(row.assignment?.id as string)) : Promise.resolve();
+  const toggle = ({ assignment }: SubscriberRow) =>
+    assignment ? run(() => setUserPlanEnabledApi(assignment.id, !assignment.enabled)) : Promise.resolve();
+  const unassign = ({ assignment }: SubscriberRow) =>
+    assignment ? run(() => unassignUserPlanApi(assignment.id)) : Promise.resolve();
 
   const rowActions: SubscriberActions = {
     onSubscription: (row) => setLinksFor(row.id),
     onTraffic: (row) => showTraffic(row.id),
     onPortal: (row) => setPortalFor(row.id),
-    onPlan: setPlanFor,
+    onPlan: (row) => setPlanForUserId(row.id),
     onRenew: (row) => setRenewing(planRow(row)),
     onUsage: (row) => setUsage(planRow(row)),
-    onBind: (row) => setEditing({ uid: row.id, binding: 'new', key: Date.now() }),
     onToggle: (row) => void toggle(row),
     onUnassign: async (row) => {
       const ok = await confirmDialog({
         title: `解除「${row.user.username}」的套餐关联？`,
-        description: '撤销套餐授权和旧订阅外链，直绑入站与历史用量保留。',
+        description: '撤销套餐授权和旧订阅外链，历史用量保留。',
         confirmText: '解除',
         variant: 'destructive',
       });
@@ -166,20 +145,35 @@ export default function UserSubscriptionsPage() {
 
   const bulk = (operation: BulkOperation) =>
     run(async () => {
-      for (const uid of selection.selectedIds) {
-        const assignment = userPlans.find((item) => item.user_id === uid);
-        if (!assignment) continue;
-        if (operation === 'remove') await planActions.unassign(assignment.id);
-        else await planActions.setEnabled(assignment.id, operation === 'enable');
+      const targets = userPlans.filter(
+        (item) =>
+          selection.isSelected(item.user_id) && (operation === 'remove' || item.enabled !== (operation === 'enable')),
+      );
+      if (!targets.length) {
+        toast.info('所选用户没有需要变更的套餐');
+        return;
       }
-      selection.clear();
+      const results = await Promise.allSettled(
+        targets.map((item) =>
+          operation === 'remove'
+            ? unassignUserPlanApi(item.id)
+            : setUserPlanEnabledApi(item.id, operation === 'enable'),
+        ),
+      );
+      const succeeded = targets.filter((_, index) => results[index].status === 'fulfilled').map((item) => item.user_id);
+      selection.deselect(succeeded);
+      const failed = targets.length - succeeded.length;
+      const summary = `${bulkLabels[operation].button}成功 ${succeeded.length} 位，失败 ${failed} 位`;
+      if (failed) toast.warning(summary);
+      else toast.success(summary);
     });
   const selectedWithPlan = selection.selectedIds.filter((uid) => userPlans.some((item) => item.user_id === uid)).length;
 
-  const dialogOpen = !!planFor || !!editing || !!usage || !!renewing || !!linksFor || !!trafficFor || !!portalFor;
+  const dialogOpen = !!planFor || !!usage || !!renewing || !!linksFor || !!trafficFor || !!portalFor;
   useTableHotkeys({
     rows: view.flat,
     rowId: (row) => row.id,
+    selection,
     activeId,
     setActiveId,
     onOpen: (row) => panel.open(row.id),
@@ -187,8 +181,8 @@ export default function UserSubscriptionsPage() {
     enabled: !panel.selected && !dialogOpen,
   });
 
-  const loading = query.isPending || direct.isPending;
-  const loadError = query.error ?? direct.error;
+  const loading = query.isPending;
+  const loadError = query.error;
   let state: TableState = { kind: 'ready' };
   if (loading) state = { kind: 'loading' };
   else if (loadError && !rows.length)
@@ -197,7 +191,6 @@ export default function UserSubscriptionsPage() {
       message: loadError.message,
       onRetry: () => {
         void query.refetch();
-        void direct.refetch();
       },
     };
 
@@ -206,11 +199,7 @@ export default function UserSubscriptionsPage() {
     expiring: rows.filter((row) => row.status === 'expiring').length,
     unassigned: rows.filter((row) => row.status === 'unassigned').length,
   };
-  const shownGrants = view.rows.reduce(
-    (sum, row) => sum + (row.assignment ? (row.plan?.inbounds.length ?? 0) : 0) + row.bindings.length,
-    0,
-  );
-  const editingRow = keptEditing ? rows.find((row) => row.id === keptEditing.uid) : undefined;
+  const shownGrants = view.rows.reduce((sum, row) => sum + (row.assignment ? (row.plan?.inbounds.length ?? 0) : 0), 0);
   const linksRow = linksFor ? rows.find((row) => row.id === linksFor) : undefined;
   const portalUser = portalFor ? users.find((user) => user.id === portalFor) : undefined;
 
@@ -220,15 +209,15 @@ export default function UserSubscriptionsPage() {
         title="用户订阅"
         crumbs={[{ label: '代理管理' }, { label: '用户订阅' }]}
         description={
-          query.data && direct.data ? (
+          query.data ? (
             <>
               <span className="text-fg tnum">{users.length}</span> 位用户，
               <span className="text-fg tnum">{counts.active}</span> 位授权生效
               {counts.expiring > 0 && <span className="text-amber">，{counts.expiring} 位 7 天内到期</span>}
-              {counts.unassigned > 0 && <>，{counts.unassigned} 位未授权</>}。套餐入站与直绑入站不可重复。
+              {counts.unassigned > 0 && <>，{counts.unassigned} 位未授权</>}。
             </>
           ) : (
-            '管理用户套餐、直绑入站、连接地址、订阅与连接凭据。套餐入站和直绑入站不可重复。'
+            '管理用户套餐、连接地址、订阅与连接凭据。'
           )
         }
       >
@@ -263,9 +252,9 @@ export default function UserSubscriptionsPage() {
             className="mx-6 mb-2 flex flex-wrap items-center gap-2 rounded-control bg-accent-soft px-3 py-1.5 text-12 max-md:mx-3"
           >
             <span className="text-fg-2">
-              已选 <span className="font-medium text-fg tnum">{selection.count}</span> 位用户
+              {pending && '处理中… '}已选 <span className="font-medium text-fg tnum">{selection.count}</span> 位用户
               {selectedWithPlan < selection.count && (
-                <span className="text-fg-3">（{selectedWithPlan} 位有套餐，仅处理套餐，直绑入站与已用量保留）</span>
+                <span className="text-fg-3">（{selectedWithPlan} 位有套餐，仅处理套餐，已用量保留）</span>
               )}
             </span>
             <span className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -274,7 +263,7 @@ export default function UserSubscriptionsPage() {
                   <ConfirmPopover
                     key={operation}
                     title={bulkLabels[operation].title}
-                    description="仅处理所选用户的套餐，直绑入站与已用量保留。"
+                    description="仅处理所选用户的套餐，已用量保留。"
                     confirmText={bulkLabels[operation].confirm}
                     variant="destructive"
                     onConfirm={() => bulk(operation)}
@@ -296,7 +285,7 @@ export default function UserSubscriptionsPage() {
                   </Button>
                 ),
               )}
-              <Button size="xs" variant="ghost" onClick={selection.clear}>
+              <Button size="xs" variant="ghost" disabled={pending} onClick={selection.clear}>
                 取消选择
               </Button>
             </span>
@@ -313,7 +302,6 @@ export default function UserSubscriptionsPage() {
                 variant="outline"
                 onClick={() => {
                   void query.refetch();
-                  void direct.refetch();
                 }}
               >
                 重试
@@ -355,7 +343,7 @@ export default function UserSubscriptionsPage() {
           empty={{
             icon: UserGroup,
             title: '暂无用户',
-            description: '请先在用户管理中创建账号，再分配套餐或绑定入站。',
+            description: '请先在用户管理中创建账号，再分配套餐。',
             action: (
               <ButtonLink to="/users" variant="outline">
                 前往用户管理
@@ -393,20 +381,16 @@ export default function UserSubscriptionsPage() {
           pending={pending}
           canAssign={plans.length > 0}
           actions={{
-            onPlan: () => setPlanFor(current),
+            onPlan: () => setPlanForUserId(current.id),
             onRenew: () => setRenewing(planRow(current)),
             onUsage: () => setUsage(planRow(current)),
             onToggle: () => toggle(current),
             onUnassign: () => unassign(current),
-            onBind: () => setEditing({ uid: current.id, binding: 'new', key: Date.now() }),
-            onEditBinding: (binding) => setEditing({ uid: current.id, binding, key: Date.now() }),
-            onRemoveBinding: (binding) => run(() => removeDirectBindingApi(current.id, binding)),
             onSubscription: () => setLinksFor(current.id),
             onTraffic: () => showTraffic(current.id),
             onPortal: () => setPortalFor(current.id),
             onRotate: () => {
-              const version = current.credentialVersion;
-              if (version === undefined) return Promise.resolve();
+              const version = current.user.credential_version;
               return run(async () => {
                 await rotateUserCredentialsApi(current.id, version);
                 toast.success('凭据轮转已保存，等待授权同步');
@@ -418,31 +402,21 @@ export default function UserSubscriptionsPage() {
 
       {planFor && (
         <UserPlanDialog
+          key={`${planFor.id}:${formRevision}`}
+          onReload={() => reloadForm(formRevision + 1)}
           user={planFor.user}
           assignment={planFor.assignment}
           plans={plans}
           users={users}
           userPlans={userPlans}
-          onClose={() => setPlanFor(null)}
-        />
-      )}
-      {keptEditing && editingRow && (
-        <DirectEditor
-          key={keptEditing.key}
-          open={!!editing}
-          uid={keptEditing.uid}
-          initial={keptEditing.binding === 'new' ? undefined : keptEditing.binding}
-          options={managed.options}
-          occupied={occupiedFor(editingRow)}
-          onClose={() => setEditing(null)}
-          onSaved={refresh}
+          onClose={() => setPlanForUserId(null)}
         />
       )}
       {linksRow && (
         <SubscriptionDialog
           key={linksRow.id}
           row={linksRow}
-          available={linksRow.user.enabled && occupiedFor(linksRow).size > 0 && !direct.error && !query.error}
+          available={linksRow.user.enabled && !!linksRow.plan?.inbounds.length}
           onClose={() => setLinksFor(null)}
         />
       )}

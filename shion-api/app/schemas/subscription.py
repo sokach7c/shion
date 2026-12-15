@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.links import SubscriptionFormat
-from app.schemas.plans import AssignmentView, DirectInbound, PlanView, UsageView
+from app.schemas.plans import AssignmentView, PlanView
 
 
 class SubscriptionNode(BaseModel):
@@ -28,7 +28,7 @@ class SubscriptionLinks(BaseModel):
 
 class SubscriptionTemplateSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    template: Literal["minimal", "standard", "full"] = "standard"
+    template: Literal["minimal", "standard", "personal", "full"] = "personal"
     node_name_template: str = Field(default="", max_length=4000)
     link_minutes: int = Field(default=30, ge=0, le=525600, strict=True)
 
@@ -63,16 +63,9 @@ class OverviewNode(BaseModel):
     connected: bool
 
 
-class PersonalDirectBinding(DirectInbound):
-    id: str
-    updated_at: str
-    usage: UsageView | None
-
-
 class SubscriptionOverview(SubscriptionLinks):
     plan: PlanView | None
     assignment: AssignmentView | None
-    direct_bindings: list[PersonalDirectBinding] = Field(default_factory=list)
     nodes: list[OverviewNode]
     warnings: list[str]
 

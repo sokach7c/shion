@@ -18,7 +18,11 @@ from app.parsers.yaml_io import (
     config_to_yaml,
     load_yaml,
 )
-from app.services.clash.builder.defaults import default_base_config_patch, default_user_config
+from app.services.clash.builder.defaults import (
+    DEFAULT_TEMPLATE_TYPE,
+    default_base_config_patch,
+    default_user_config,
+)
 from app.services.clash.builder.groups import (
     build_typed_proxy_group,
     generate_proxy_groups,
@@ -382,13 +386,16 @@ def generate_clash_config(options: Json, *, singbox_warnings: list[str] | None =
     """options: nodes, proxyProviders, template, userConfig, dialerProxyGroups, customProxyGroups, customRuleSets,
     proxyGroupAdvanced, builtinRuleEdits, proxyGroupNameOverrides, proxyGroupOrder, groupListeners。"""
     nodes: list[Json] = [n for n in options.get("nodes") or [] if is_record(n)]
-    template = options.get("template") or "standard"
+    template = options.get("template") or DEFAULT_TEMPLATE_TYPE
     user_config: Json = options.get("userConfig") or {}
     dialer_groups: list[Json] = copy.deepcopy(options.get("dialerProxyGroups") or [])
     custom_groups: list[Json] = copy.deepcopy(options.get("customProxyGroups") or [])
     advanced = copy.deepcopy(options.get("proxyGroupAdvanced") or {})
     overrides = options.get("proxyGroupNameOverrides")
-    config: Json = {**default_user_config(template), **{k: v for k, v in user_config.items() if v is not None}}
+    config: Json = {
+        **default_user_config(template, user_config.get("enabledGroups")),
+        **{k: v for k, v in user_config.items() if v is not None},
+    }
     explicit_base = isinstance(user_config.get("dnsYaml"), str)
 
     providers_in = options.get("proxyProviders")
@@ -493,7 +500,9 @@ def generate_clash_config(options: Json, *, singbox_warnings: list[str] | None =
         "customProxyGroups": custom_groups,
         "customRuleSets": options.get("customRuleSets") or [],
         "proxyGroupAdvanced": advanced,
-        "builtinRuleEdits": options.get("builtinRuleEdits"),
+        "builtinRuleEdits": options["builtinRuleEdits"]
+        if options.get("builtinRuleEdits") is not None
+        else config.get("builtinRuleEdits"),
         "cnIpNoResolve": config.get("cnIpNoResolve"),
         "experimentalCnUseCnRuleSet": config.get("experimentalCnUseCnRuleSet"),
         "proxyGroupNameOverrides": overrides,

@@ -1,13 +1,14 @@
 """系统设置页的专用接口模型，不开放任意 settings 键写入。"""
 
+from ipaddress import ip_address
 from typing import Literal
 from urllib.parse import urlsplit
 
+import idna
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.common.urls import http_url
 from app.schemas.ids import ID
-from app.schemas.setup import normalize_public_origin
 
 CDN_PRESETS: tuple[dict[str, str], ...] = (
     {"id": "gh-proxy-org", "label": "gh-proxy.org", "prefix": "https://gh-proxy.org/"},
@@ -98,6 +99,27 @@ class AgentUpdateSettings(StrictModel):
     interval_minutes: int = Field(default=30, ge=1, le=1440, strict=True)
 
 
+def normalize_public_origin(value: str) -> str:
+    cleaned = http_url(value, base=True)
+    if not cleaned:
+        return ""
+    parsed = urlsplit(cleaned)
+    if parsed.path or "?" in cleaned or "#" in cleaned or "\\" in cleaned:
+        raise ValueError("公共地址不能包含路径、查询参数或片段")
+    host = parsed.hostname or ""
+    try:
+        address = ip_address(host)
+    except ValueError:
+        try:
+            host = idna.encode(host, uts46=True).decode().rstrip(".")
+        except idna.IDNAError:
+            raise ValueError("公共地址域名无效") from None
+    else:
+        host = f"[{address}]" if address.version == 6 else str(address)
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{host}{port}"
+
+
 class AccessSettings(StrictModel):
     https_enabled: bool = False
     certificate_id: ID | None = None
@@ -111,7 +133,7 @@ class AccessSettings(StrictModel):
     @field_validator("public_url", "subscription_url")
     @classmethod
     def valid_url(cls, value):
-        return normalize_public_origin(value, allow_empty=True)
+        return normalize_public_origin(value)
 
 
 class TurnstileSettings(StrictModel):

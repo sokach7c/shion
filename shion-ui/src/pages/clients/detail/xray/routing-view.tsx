@@ -104,6 +104,7 @@ export function RuleEditor({
 
   return (
     <EditorSheet
+      draft={draft}
       open
       onOpenChange={(open) => !open && onClose()}
       title={created ? '新建路由规则' : `编辑规则${initial.name ? ` ${initial.name}` : ''}`}
@@ -403,7 +404,6 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
     });
     if (!ok) return;
     if (!(await actions.removeRule(rule))) return;
-    toast.success('已删除路由规则');
   }
 
   return (
@@ -582,7 +582,12 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
                     <Switch
                       aria-label={`${rule.enabled ? '停用' : '启用'}规则 ${rule.name}`}
                       checked={rule.enabled}
-                      onChange={(value) => actions.saveRule({ ...rule, enabled: value })}
+                      onChange={(enabled) => {
+                        const next = { ...rule, enabled };
+                        const invalid = enabled && validateRule(next, outboundTags);
+                        if (invalid) return toast.error(invalid.message);
+                        actions.saveRule(next);
+                      }}
                       className="mx-1"
                     />
                     <MenuRoot>
@@ -660,10 +665,9 @@ function RoutingPipeline({ server, settings }: { server: Server; settings: XrayS
           outbounds={config.outbounds}
           inboundTags={config.inbounds.map((item) => item.tag)}
           onClose={() => setEditing(null)}
-          onSave={async (rule, created, base) => {
+          onSave={async (rule, _created, base) => {
             if (!(await xrayActions(server.id, base).saveRule(rule))) return;
             setEditing(null);
-            toast.success(created ? '已创建路由规则' : '已保存路由规则');
           }}
         />
       )}

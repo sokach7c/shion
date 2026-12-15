@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 
-/** 入站授权表单的一行：左侧固定宽度标签，右侧控件；窄屏时上下排列。套餐与直绑共用。 */
+/** 入站授权表单的一行：左侧固定宽度标签，右侧控件；窄屏时上下排列。 */
 export function InboundFieldRow({
   label,
   children,

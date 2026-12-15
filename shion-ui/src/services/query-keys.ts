@@ -4,7 +4,6 @@
  * Xray、指标历史、日志等子查询。新增查询时在对应资源下登记。
  */
 export const queryKeys = {
-  setupStatus: ['setup-status'] as const,
   loginOptions: ['login-options'] as const,
   userSubscriptions: {
     all: ['user-subscriptions'] as const,
@@ -84,8 +83,14 @@ export const queryKeys = {
     executions: (certId: string, offset: number) => ['certificates', certId, 'executions', offset] as const,
   },
 
+  sharedFiles: {
+    all: ['shared-files'] as const,
+    list: ['shared-files', 'list'] as const,
+    detail: (id: string | null) => ['shared-files', 'detail', id] as const,
+  },
   plans: {
-    sourceIPs: (user: string, key: string, after: string) => ['plans', 'source-ips', user, key, after] as const,
+    sourceIPs: (user: string, key: string, after?: string) =>
+      ['plans', 'source-ips', user, key, ...(after === undefined ? [] : [after])] as const,
     all: ['plans'] as const,
     relayForwards: ['plans', 'relay-forwards'] as const,
     subscription: (assignmentId: string) => ['plans', 'subscription', assignmentId] as const,

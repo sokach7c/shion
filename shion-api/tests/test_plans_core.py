@@ -9,7 +9,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
-from urllib.parse import quote
 
 import pytest
 from pydantic import ValidationError
@@ -38,13 +37,13 @@ from app.models import (
 from app.models import plans as models
 from app.models.subscription_links import SubscriptionLink
 from app.schemas.config import DatabaseConfig
-from app.schemas.plans import Assignment, DirectInbound, PlanPatch, PlanPayload, ReleaseSource, Reset
+from app.schemas.plans import Assignment, PlanPatch, PlanPayload, ReleaseSource, Reset
 from app.schemas.subscription import SubscriptionTemplateSettings
 from app.schemas.users import UserUpdate
 from app.services.identity import auth, users
 from app.services.identity.auth import AuthState
 from app.services.identity.security import SecurityState
-from app.services.plans import direct, ledger, service
+from app.services.plans import credentials, ledger, service
 from app.services.plans.authorization import authorization, check_payloads, configuration
 from app.services.subscription import portal
 from app.services.subscription import short_links as link_origin
@@ -162,19 +161,13 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
                 with self.assertRaises(ServiceError):
                     await personal.export(runtime, "1")
 
-    async def test_mixed_grants_and_head(self):
+    async def test_plan_download_head(self):
         from app.services.subscription import personal
 
-        _, aid = await self.assigned()
-        await service.set_assignment_enabled(self.state, aid, False)
-        async with self.db.session(write=True) as session:
-            version = await session.get(XrayVersion, "20")
-            assert version
-            version.editor = {"inbounds": [INBOUND, {**INBOUND, "id": "direct", "tag": "direct", "port": 8443}]}
-        await direct.save(self.state, "1", DirectInbound.model_validate({"key": "10:direct", **period()}))
+        await self.assigned()
         runtime = personal.SubscriptionResources(self.db, self.state, self.clients)
         nodes = (await personal.export(runtime, "1"))["nodes"]
-        self.assertEqual([node["key"] for node in nodes], ["10:direct:trojan"])
+        self.assertEqual([node["key"] for node in nodes], ["10:in1:trojan"])
         for target in ("base64", "clash", "singbox"):
             content, _, _ = await personal.download_by_user(runtime, "1", target)
             body, _, headers = await personal.download_by_user(runtime, "1", target, head=True)
@@ -222,8 +215,6 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             with self.assertRaises(ValidationError):
                 model.model_validate({"key": key, **({"binding": "a" * 32} if model is ReleaseSource else {})})
         dates = {**period(), "starts_at": "2026-01-01T00:00:00.000100Z", "expires_at": "2026-01-01T00:00:00.000800Z"}
-        with self.assertRaises(ValidationError):
-            DirectInbound.model_validate({"key": "10:in1", **dates})
         with self.assertRaises(ValidationError):
             Assignment.model_validate({"plan_id": "1", **dates})
         _, aid = await self.assigned()
@@ -285,21 +276,11 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             client_traffic_days={day: {"rx": "11", "tx": "22"}},
             records=[{**record, "inbound_id": str(index)} for index in range(40, 101)],
         )
-        statements = []
-
-        def track(conn, cursor, sql, *args):
-            if sql.startswith("SELECT") and "plan_usage" in sql:
-                statements.append(sql)
-
-        event.listen(self.db.engine.sync_engine, "before_cursor_execute", track)
-        try:
-            await ledger.ingest(self.state, "10", data)
-        finally:
-            event.remove(self.db.engine.sync_engine, "before_cursor_execute", track)
-        self.assertEqual(len(statements), 1)
+        await ledger.ingest(self.state, "10", data)
         async with self.db.session() as session:
-            usage = await session.scalar(select(models.PlanUsage))
-            assert usage and usage.state == "storage_error" and usage.billed_bytes == 12
+            usages = list(await session.scalars(select(models.PlanUsage)))
+            self.assertEqual({row.inbound_id for row in usages}, {str(index) for index in range(40, 101)})
+            self.assertTrue(all(row.state == "storage_error" and row.billed_bytes == 12 for row in usages))
         await ledger.ingest(self.state, "10", {**data, "storage_error": False})
         async with self.db.session() as session:
             auth = await session.get(models.ClientAuthorization, "10")
@@ -489,6 +470,62 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
         )
         return pid, aid
 
+    async def test_three_layer_limits_and_monotonic_assignment_versions(self):
+        payload = PlanPayload.model_validate(
+            {
+                "name": "Defaults",
+                "traffic_limit_gb": "2.5",
+                "speed_limit_mbps": "12.5",
+                "connection_limit": 5,
+                "ip_limit": 3,
+                "multiplier": "1.25",
+                "traffic_direction": "upload",
+                "ip_filter": {"mode": "allow", "entries": ["192.0.2.1"]},
+                "inbounds": [{"key": "10:in1", "ip_limit": 0, "connection_limit": 8, "multiplier": "2.50"}],
+            }
+        )
+        pid = await service.save_plan(self.state, payload)
+        assignment = Assignment.model_validate(
+            {
+                "plan_id": pid,
+                **period(),
+                "limit_overrides": {"10:in1": {"connection_limit": 0, "traffic_direction": "download"}},
+            }
+        )
+        aid = await service.assign(self.state, "1", assignment)
+        data = await service.list_items(self.state)
+        rule = data["plans"][0]["inbounds"][0]
+        self.assertIsNone(rule["traffic_limit_gb"])
+        self.assertEqual(rule["ip_limit"], 0)
+        terms = (await authorization(self.state, "10"))["entries"][0]["policies"][0]
+        expected = {
+            "traffic_limit_bytes": str(5 * 1024**3 // 2),
+            "speed_limit_bytes": "1562500",
+            "ip_limit": "0",
+            "connection_limit": "0",
+            "ip_filter": {"mode": "allow", "entries": ["192.0.2.1/32"]},
+            "multiplier_units": "25000",
+            "traffic_direction": "download",
+        }
+        self.assertEqual({key: terms[key] for key in expected}, expected)
+        self.assertNotIn("billing_factor", terms)
+        stamp = data["plans"][0]["updated_at"]
+        await service.save_plan(
+            self.state,
+            PlanPatch.model_validate({"expected_updated_at": stamp, "speed_limit_mbps": 0}),
+            pid,
+            partial=True,
+        )
+        terms = (await authorization(self.state, "10"))["entries"][0]["policies"][0]
+        self.assertEqual(terms["speed_limit_bytes"], "0")
+        for change, arg in [(service.set_assignment_enabled, False), (service.renew_assignment, 5)]:
+            old = data["userPlans"][0]["updated_at"]
+            await change(self.state, aid, arg)
+            data = await service.list_items(self.state)
+            self.assertGreater(data["userPlans"][0]["updated_at"], old)
+            with self.assertRaises(Conflict):
+                await service.assign(self.state, "1", assignment.model_copy(update={"expected_updated_at": old}), aid)
+
     async def test_plan_wakes_affected_clients_after_commit(self):
         saved = []
 
@@ -534,7 +571,7 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             await session.execute(text("UPDATE plan_usage SET reset_sequence=123"))
         reset = await authorization(self.state, "10")
         self.assertEqual(reset["entries"][0]["policies"][0]["reset_sequence"], "123")
-        await direct.rotate(self.db, "1", 0)
+        await credentials.rotate(self.state, "1", 0)
         rotated = await authorization(self.state, "10")
         self.assertNotEqual(rotated["entries"][0]["clients"], first["entries"][0]["clients"])
         async with self.db.session(write=True) as session:
@@ -581,22 +618,16 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
         async with self.db.session() as session:
             self.assertIsNotNone(await session.scalar(select(models.PlanUsage)))
 
-    async def test_direct_binding_exclusivity_and_rotation(self):
-        _, aid = await self.assigned()
-        payload = DirectInbound.model_validate({"key": "10:in1", **period()})
+    async def test_rotation_wakes_clients_and_rejects_stale_versions(self):
+        await self.assigned()
+        wake = AsyncMock()
+        self.state.wake = wake
+        self.assertEqual((await credentials.rotate(self.state, "1", 0))["version"], 1)
         with self.assertRaises(Conflict):
-            await direct.save(self.state, "1", payload)
-        await service.remove_assignment(self.state, aid)
-        created = await direct.save(self.state, "1", payload)
-        row = (await direct.listing(self.db))["bindings"][0]
-        self.assertEqual(created["id"], row["id"])
-        self.assertEqual((await direct.rotate(self.db, "1", 0))["version"], 1)
-        with self.assertRaises(Conflict):
-            await direct.rotate(self.db, "1", 0)
-        with self.assertRaises(NotFound):
-            await direct.remove(self.db, "2", row["id"], row["updated_at"])
-        await direct.remove(self.db, "1", row["id"], row["updated_at"])
-        self.assertEqual((await direct.listing(self.db))["bindings"], [])
+            await credentials.rotate(self.state, "1", 0)
+        wake.assert_awaited_once_with("10")
+        users = (await service.list_items(self.state))["users"]
+        self.assertEqual(next(u for u in users if u["id"] == "1")["credential_version"], 1)
 
     async def test_portal_links_sessions_rotation_and_scope(self):
         with patch.object(link_origin, "subscription_origin", AsyncMock(return_value="https://shion.example.com")):
@@ -703,6 +734,17 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             "known_authorization_revision": initial["revision"],
         }
         await provider.ingest("10", report)
+
+        def heartbeat_cipher(purpose):
+            if purpose in {"plans.authorization", "xray_versions.editor"}:
+                raise AssertionError("unchanged heartbeat required encrypted authorization or editor data")
+            return vault.cipher(purpose)
+
+        with patch("app.models.storage_types.cipher", heartbeat_cipher):
+            await provider.ingest("10", report)
+            cached = await provider.compile("10")
+        self.assertEqual(cached["revision"], initial["revision"])
+        self.assertEqual(cached["entries"][0]["policies"][0]["baseline_billed_bytes"], "120")
         for monthly, day, aligned in (
             (True, 15, "2025-01-15T00:00:00.000Z"),
             (True, 20, "2025-01-20T00:00:00.000Z"),
@@ -787,6 +829,19 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
                 )
             )
             session.add(XrayPublication(id="31", client_id="11", version=1, status="applied", report={}))
+        authorization = await provider.compile("10")
+        self.assertIn("route_client", authorization["entries"][0])
+        await provider.compile("11")
+        self.assertEqual(await provider.compile("10"), authorization)
+        async with self.db.session(write=True) as session:
+            caller = await session.get(Client, "11")
+            assert caller
+            caller.enabled = False
+        self.assertNotIn("route_client", (await provider.compile("10"))["entries"][0])
+        async with self.db.session(write=True) as session:
+            caller = await session.get(Client, "11")
+            assert caller
+            caller.enabled = True
         authorization = await provider.compile("10")
         self.assertIn("route_client", authorization["entries"][0])
         async with self.db.session() as session:
@@ -1051,17 +1106,7 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             call("POST", "/api/v1/my/subscription/reset-link")
             self.assertEqual(client.get(path).status_code, 404)
             call("DELETE", f"/api/v1/plans/assignments/{aid}")
-            binding = call("PUT", "/api/v1/plans/users/1/inbounds", {"key": "10:in1", **period()})
-            direct_url = call("GET", "/api/v1/my/subscription")["formats"][0]["url"]
-            direct_response = client.get(direct_url.split("shion.example.com")[1])
-            self.assertEqual(direct_response.status_code, 200)
-            self.assertNotIn("subscription-userinfo", direct_response.headers)
-            row = call("GET", "/api/v1/plans/direct-bindings")["bindings"][0]
             call("POST", "/api/v1/plans/users/1/rotate-credentials", {"expected_version": 0})
-            call(
-                "DELETE",
-                f"/api/v1/plans/users/1/inbounds/{binding['id']}?expected_updated_at={quote(row['updated_at'])}",
-            )
             call("DELETE", "/api/v1/plans/" + pid)
 
     async def test_portal_http_cookie_csrf_and_session_isolation(self):
@@ -1130,7 +1175,7 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
 
         async def rotate_after_generation(*args, **kwargs):
             result = await original(*args, **kwargs)
-            await direct.rotate(self.db, "1", 0)
+            await credentials.rotate(self.state, "1", 0)
             return result
 
         with patch.object(personal, "generate_subscription", rotate_after_generation):

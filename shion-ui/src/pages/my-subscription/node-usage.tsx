@@ -10,6 +10,7 @@ import { cn } from '@/lib/utils';
 import {
   assignmentState,
   type InboundUsage,
+  limitFacts,
   type ProxyUser,
   type UsageSnapshot,
   type UserPlan,
@@ -33,16 +34,10 @@ const protocolNames: Record<string, string> = {
   mixed: 'Mixed',
 };
 
-const sourceMeta = {
-  plan: { label: '套餐', tint: 'sky', hint: '来自当前套餐的入站' },
-  direct: { label: '直绑', tint: 'orange', hint: '管理员单独绑定的入站，有效期独立于套餐' },
-} as const satisfies Record<string, { label: string; tint: Tint; hint: string }>;
-
 type Period = Pick<UserPlan, 'enabled' | 'starts_at' | 'expires_at' | 'is_reset'>;
 
 export type NodeRow = {
   id: string;
-  source: keyof typeof sourceMeta;
   node: SubscriptionNode;
   usage: InboundUsage;
   sample: UsageSnapshot | undefined;
@@ -57,34 +52,20 @@ export function periodStatus(period: Period) {
   return { label: '已生效', active: true };
 }
 
-/** 合并套餐入站与直绑入站，两者使用同一计费读数口径；套餐在前。 */
-export function nodeRows(data: SubscriptionOverview, owner: ProxyUser): NodeRow[] {
+export function nodeRows(data: SubscriptionOverview, owner: Pick<ProxyUser, 'enabled'>): NodeRow[] {
   const nodeOf = (key: string) => data.nodes.find((node) => node.key === key) ?? { key, name: key, protocol: '' };
   const { plan, assignment } = data;
   const planned: NodeRow[] =
     plan && assignment
       ? plan.inbounds.map((rule) => ({
           id: `plan:${rule.key}`,
-          source: 'plan',
           node: nodeOf(rule.key),
           usage: usageFor(owner, assignment, plan, rule),
           sample: assignment.usage?.[rule.key],
           period: assignment,
         }))
       : [];
-  const direct: NodeRow[] = (data.direct_bindings ?? []).map((binding) => {
-    const sample = binding.usage ?? undefined;
-    const ledger = { ...binding, usage: sample ? { [binding.key]: sample } : {}, limit_overrides: {} };
-    return {
-      id: `direct:${binding.id}`,
-      source: 'direct',
-      node: nodeOf(binding.key),
-      usage: usageFor(owner, ledger, { traffic_mode: binding.traffic_mode ?? 'oneway' }, binding),
-      sample,
-      period: binding,
-    };
-  });
-  return [...planned, ...direct];
+  return planned;
 }
 
 const toneVar = { teal: '--data-teal', amber: '--data-amber', rose: '--data-rose' } as const;
@@ -158,7 +139,7 @@ function UsageMeter({
 
 /** 实际上下行读数与占比条；没有上报时保持未知。 */
 function TrafficSplit({ sample }: { sample: UsageSnapshot | undefined }) {
-  const known = Boolean(sample?.reported_at);
+  const known = Boolean(sample?.fresh && sample.reported_at);
   const up = known ? (sample?.uplink ?? 0) : 0;
   const down = known ? (sample?.downlink ?? 0) : 0;
   const total = up + down;
@@ -203,7 +184,7 @@ function TrafficSplit({ sample }: { sample: UsageSnapshot | undefined }) {
 function nodeState(row: NodeRow) {
   const { node, usage, sample, period } = row;
   const active = periodStatus(period).active;
-  const hasSample = Boolean(sample?.reported_at);
+  const hasSample = Boolean(sample?.fresh && sample.reported_at);
   const label = !active
     ? periodStatus(period).label
     : node.enabled === false
@@ -225,7 +206,16 @@ function nodeState(row: NodeRow) {
   const ratio = billed !== null && usage.limit > 0 ? billed / usage.limit : null;
   const barTone: keyof typeof toneVar | null =
     !active || node.enabled === false ? null : ratio === null || ratio < 0.75 ? 'teal' : ratio < 0.9 ? 'amber' : 'rose';
-  return { active, hasSample, label, tint, billed, ratio, barTone, stale: hasSample && !usage.available };
+  return {
+    active,
+    hasSample,
+    label,
+    tint,
+    billed,
+    ratio,
+    barTone,
+    stale: Boolean(sample?.reported_at) && !usage.available,
+  };
 }
 
 function StatusLabel({ label, tint }: { label: string; tint: Tint | null }) {
@@ -243,33 +233,26 @@ function StatusLabel({ label, tint }: { label: string; tint: Tint | null }) {
 }
 
 /**
- * 节点用量卡：来源标识区分套餐与直绑；载入时错峰上浮、进度条滑入、数字滚动，
+ * 节点用量卡：载入时错峰上浮、进度条滑入、数字滚动，
  * 悬停轻微抬起并增强泛光。遵循系统「减少动态效果」设置。
  */
 export function NodeUsageCard({ row, index }: { row: NodeRow; index: number }) {
   const reduce = useReducedMotion();
-  const { node, usage, sample, period, source } = row;
-  const meta = sourceMeta[source];
+  const { node, usage, sample, period } = row;
   const { label, tint, billed, ratio, barTone, stale } = nodeState(row);
   const delay = Math.min(index, 8) * 0.05;
 
   return (
     <motion.article
-      aria-label={`${meta.label}入站 ${node.name}`}
+      aria-label={`套餐入站 ${node.name}`}
       initial={reduce ? false : { opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={reduce ? { duration: 0 } : { duration: 0.32, delay, ease: EASE_OUT }}
       className="group/card relative isolate flex min-w-0 flex-col overflow-hidden rounded-card bg-surface shadow-[inset_0_0_0_1px_var(--line)] transition-[translate,box-shadow] duration-200 ease-out hover:-translate-y-0.5 hover:shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_26%,var(--line)),0_12px_28px_-20px_rgb(0_0_0/0.35)] motion-reduce:transition-none motion-reduce:hover:translate-y-0"
     >
-      <TintGlow tint={tint ?? meta.tint} />
+      <TintGlow tint={tint ?? 'sky'} />
       <div className="flex flex-col gap-2 px-5 pt-5">
         <div className="flex flex-wrap items-center gap-1.5">
-          <Badge
-            title={meta.hint}
-            className={cn('shadow-none', tintClasses[meta.tint].soft, tintClasses[meta.tint].text)}
-          >
-            {meta.label}
-          </Badge>
           <Badge variant="secondary" className="font-mono uppercase">
             {protocolNames[node.protocol] ?? (node.protocol || '未知协议')}
           </Badge>
@@ -284,6 +267,7 @@ export function NodeUsageCard({ row, index }: { row: NodeRow; index: number }) {
       <div className="flex flex-col gap-3.5 px-5 pt-4 pb-4">
         <UsageMeter billed={billed} limit={usage.limit} ratio={ratio} tone={barTone} stale={stale} delay={delay} />
         <TrafficSplit sample={sample} />
+        <LimitDetails usage={usage} />
       </div>
       <dl className="mt-auto flex flex-col gap-1.5 border-t border-line-subtle px-5 py-3 text-12 tnum">
         <div className="flex items-center justify-between gap-3">
@@ -294,14 +278,24 @@ export function NodeUsageCard({ row, index }: { row: NodeRow; index: number }) {
           <dt className="text-fg-3">下次重置</dt>
           <dd className="text-fg-2">{period.is_reset ? dateTime(sample?.next_reset) : '不自动重置'}</dd>
         </div>
-        {source === 'direct' && (
-          <div className="flex items-center justify-between gap-3">
-            <dt className="text-fg-3">绑定到期</dt>
-            <dd className="text-fg-2">{dateTime(period.expires_at)}</dd>
-          </div>
-        )}
       </dl>
     </motion.article>
+  );
+}
+
+function LimitDetails({ usage }: { usage: InboundUsage }) {
+  return (
+    <details className="min-w-0 text-12 text-fg-3">
+      <summary className="cursor-pointer hover:text-fg">生效限额与计费</summary>
+      <dl className="mt-2 flex flex-col gap-1.5">
+        {limitFacts(usage, { showSource: false }).map(({ key, label, value }) => (
+          <div key={key} className="flex flex-wrap justify-between gap-x-2">
+            <dt>{label}</dt>
+            <dd className="break-all text-fg-2 tnum">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
   );
 }
 
@@ -310,21 +304,20 @@ const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'num
 /** 列表视图的一行：名称与协议 → 用量条与上下行 → 状态与周期；窄屏时纵向堆叠。 */
 export function NodeUsageRow({ row, index }: { row: NodeRow; index: number }) {
   const reduce = useReducedMotion();
-  const { node, usage, sample, period, source } = row;
-  const meta = sourceMeta[source];
+  const { node, usage, sample, period } = row;
   const { label, tint, billed, ratio, barTone, stale } = nodeState(row);
   const unlimited = usage.limit === 0;
   const color = barTone ? `var(${toneVar[barTone]})` : 'var(--fg-4)';
   const width = unlimited ? 100 : ratio === null ? 0 : Math.max(ratio > 0 ? 2 : 0, Math.min(1, ratio) * 100);
-  const known = Boolean(sample?.reported_at);
+  const known = Boolean(sample?.fresh && sample.reported_at);
   const status = <StatusLabel label={label} tint={tint} />;
   return (
     <motion.li
-      aria-label={`${meta.label}入站 ${node.name}`}
+      aria-label={`套餐入站 ${node.name}`}
       initial={reduce ? false : { opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
       transition={reduce ? { duration: 0 } : { duration: 0.26, delay: Math.min(index, 8) * 0.04, ease: EASE_OUT }}
-      className="grid gap-3 px-4 py-3.5 transition-colors hover:bg-hover/40 sm:px-5 md:grid-cols-[minmax(0,15rem)_minmax(0,1fr)_9rem] md:items-center md:gap-8"
+      className="grid gap-3 px-4 py-3.5 transition-colors hover:bg-hover/40 sm:px-5 md:grid-cols-[minmax(0,15rem)_minmax(0,1fr)_9rem] md:items-start md:gap-8"
     >
       <div className="flex min-w-0 items-start justify-between gap-3">
         <div className="min-w-0">
@@ -332,18 +325,13 @@ export function NodeUsageRow({ row, index }: { row: NodeRow; index: number }) {
             {node.name}
           </p>
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            <Badge
-              title={meta.hint}
-              className={cn('shadow-none', tintClasses[meta.tint].soft, tintClasses[meta.tint].text)}
-            >
-              {meta.label}
-            </Badge>
             <Badge variant="secondary" className="font-mono uppercase">
               {protocolNames[node.protocol] ?? (node.protocol || '未知协议')}
             </Badge>
             {usage.rule.multiplier !== 1 && <Badge className="font-normal tnum">×{usage.rule.multiplier}</Badge>}
             <span className="truncate text-12 text-fg-3">{node.region || '节点信息待上报'}</span>
           </div>
+          <LimitDetails usage={usage} />
         </div>
         <div className="shrink-0 md:hidden">{status}</div>
       </div>
@@ -406,13 +394,11 @@ export function NodeUsageRow({ row, index }: { row: NodeRow; index: number }) {
       <div className="hidden flex-col items-end gap-1 text-right md:flex">
         {status}
         <span className="text-11 text-fg-3 tnum">
-          {source === 'direct'
-            ? `绑定至 ${dateTime(period.expires_at, shortDate)}`
-            : period.is_reset
-              ? sample?.next_reset
-                ? `${dateTime(sample.next_reset, shortDate)} 重置`
-                : '按周期重置'
-              : '不自动重置'}
+          {period.is_reset
+            ? sample?.next_reset
+              ? `${dateTime(sample.next_reset, shortDate)} 重置`
+              : '按周期重置'
+            : '不自动重置'}
         </span>
       </div>
     </motion.li>

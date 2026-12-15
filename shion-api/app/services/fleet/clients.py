@@ -7,7 +7,7 @@ import hashlib
 import secrets
 import time
 from collections.abc import Awaitable, Callable
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from weakref import WeakValueDictionary
@@ -145,6 +145,9 @@ def public(state: ClientState, row):
             value = value.isoformat()
         result[name] = value
     online = is_online(state, row)
+    if online and (seen := state.seen.get(row.id)) is not None:
+        active_at = datetime.now(UTC) - timedelta(seconds=max(0, time.monotonic() - seen))
+        result["last_seen_at"] = max(result["last_seen_at"] or "", utc_timestamp(active_at))
     result["online"] = online
     result["status"] = (
         "disabled"
@@ -304,6 +307,7 @@ LAST_SEEN_PERSIST_SECONDS = 60
 
 
 async def ingest(state: ClientState, client_id, kind, payload):
+    clock = time.monotonic()
     if not isinstance(payload, dict):
         raise ValueError("上报内容必须为对象")  # noqa: TRY004 - 协议错误统一处理
     # 仅映射 Agent 上报的机器信息；指标消息不持久化，也不创建采集配置。
@@ -333,7 +337,6 @@ async def ingest(state: ClientState, client_id, kind, payload):
         # File access stays outside the global database write transaction.
         location = await _geodata_service.client_location(state.geodata, ipv4, ipv6)
     now = utc_now()
-    clock = time.monotonic()
     async with state.database.session(
         write=True, lock_key=f"client:{client_id}" if client_id else "default"
     ) as session:
@@ -363,7 +366,9 @@ async def ingest(state: ClientState, client_id, kind, payload):
         if kind in {"system", "heartbeat"} and "agent_version" in source:
             for listener in state.version_listeners:
                 await listener(session, client_id, info.get("agent_version"), now)
-    state.seen[client_id] = clock
+    # Only the socket can establish presence. A late RPC must not undo disconnect.
+    if client_id in state.seen:
+        state.seen[client_id] = max(clock, state.seen[client_id])
     if row.last_seen_at == now:
         state.persisted[client_id] = clock
 

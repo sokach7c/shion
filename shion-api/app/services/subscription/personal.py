@@ -33,20 +33,11 @@ from app.services.fleet.clients import ClientState
 from app.services.plans.access import grants as access_grants
 from app.services.plans.access import has_access
 from app.services.plans.service import ASSIGN_FIELDS, PlanResources, fields
+from app.services.plans.usage import fresh
 from app.services.subscription import delivery, short_links
 from app.services.subscription.delivery import generate as generate_subscription
 from app.services.subscription.names import compact
 from app.services.subscription.settings import BUILTIN_TEMPLATES, apply_clash_template, apply_singbox_template
-
-
-def fresh(value):
-    if not value:
-        return False
-    try:
-        age = (datetime.now(UTC) - datetime.fromisoformat(value)).total_seconds()
-        return 0 <= age <= 30
-    except (ValueError, TypeError):
-        return False
 
 
 def credential(row):
@@ -180,7 +171,6 @@ async def snapshot(runtime_state: SubscriptionResources, uid):
         }
         if plan:
             result["plan"] = await _plans_service.serialize_plan(session, plan, identities)
-        result["direct_bindings"] = []
         usage_data, override_data = {}, {}
         grants = {}
         for cid, auth in auths.items():
@@ -236,22 +226,12 @@ async def snapshot(runtime_state: SubscriptionResources, uid):
             if usage:
                 usage_data[key] = _plans_service.usage_fields(usage)
                 if not confirmed or not connected:
+                    usage_data[key]["fresh"] = False
                     usage_data[key]["reported_at"] = None
-            if access_grant.direct:
-                result["direct_bindings"].append(
-                    {
-                        **fields(
-                            access_grant.period,
-                            ("id", "enabled", "updated_at", *ASSIGN_FIELDS, *_plans_service.RULE_FIELDS),
-                        ),
-                        "key": key,
-                        "usage": usage_data.get(key),
-                    }
-                )
             if access_grant.override:
                 override_data[key] = fields(
                     access_grant.override,
-                    ("traffic_limit_gb", "speed_limit_mbps", "connection_limit", "ip_limit", "ip_filter"),
+                    _plans_service.LIMIT_FIELDS,
                 )
             if not client or not inbound:
                 result["warnings"].append(f"{name}：缺少已发布的节点配置，无法导出。")
@@ -286,7 +266,7 @@ async def overview(runtime_state: SubscriptionResources, uid):
     await ensure_link(runtime_state, uid)
     result, value = await snapshot(runtime_state, uid)
     result.update(link_fields(value, await short_links.public_origin(runtime_state.db)))
-    if not value and (result["assignment"] or result.get("direct_bindings")):
+    if not value and result["assignment"]:
         result["warnings"].append("订阅地址尚不可用，请手动刷新外链。")
     return result
 
@@ -413,13 +393,8 @@ async def download_by_user(
 async def download_info(session, uid, assignment):
     info = {}
     if assignment and assignment.enabled and assignment.starts_at <= utc_now() < assignment.expires_at:
-        grants = [g for g in await access_grants(session, uid) if not g.direct]
-        limits = [
-            g.override.traffic_limit_bytes
-            if g.override and g.override.traffic_limit_bytes is not None
-            else g.limits.traffic_limit_bytes
-            for g in grants
-        ]
+        grants = await access_grants(session, uid)
+        limits = [_plans_service.effective(g, "traffic_limit_bytes") for g in grants]
         used = await session.scalar(
             select(func.sum(PlanUsage.billed_bytes)).where(
                 PlanUsage.user_id == uid, PlanUsage.inbound_id.in_([g.inbound_id for g in grants])

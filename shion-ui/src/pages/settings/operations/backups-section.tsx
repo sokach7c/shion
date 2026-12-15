@@ -135,15 +135,11 @@ function BackupList({ rows }: { rows: Backup[] }) {
 
 function RestoreGuide() {
   return (
-    <Disclosure title="如何恢复备份" summary="初始化页上传或离线解压">
+    <Disclosure title="如何恢复备份" summary="停服后离线恢复到新目录">
       <ol className="flex list-decimal flex-col gap-2 pl-5 text-12 text-pretty text-fg-3 marker:text-fg-4">
         <li>
-          全新 SQLite 部署首次启动时，打开控制台会自动进入初始化页面，切换到「从备份恢复」直接上传下载的{' '}
-          <code className="font-mono text-fg-2">.shionbak</code> 加密归档，并输入引导 Token 和备份口令。
-        </li>
-        <li>
-          如需离线解压到新目录迁移，可在停止主控服务后于 <code className="font-mono text-fg-2">shion-api</code>{' '}
-          目录运行：
+          停止主控服务，在 <code className="font-mono text-fg-2">shion-api</code>{' '}
+          目录运行以下命令，按提示输入备份口令。目标目录必须尚未创建。
           <div className="mt-1.5 flex min-w-0 items-start gap-1 rounded-control bg-inset py-1.5 pr-1 pl-3 shadow-[inset_0_0_0_1px_var(--line-subtle)]">
             <code className="min-w-0 flex-1 py-0.5 font-mono text-12 break-all text-fg">{restoreCommand}</code>
             <IconButton
@@ -157,9 +153,13 @@ function RestoreGuide() {
           </div>
         </li>
         <li>
-          离线恢复 PostgreSQL 时，需另行使用 <code className="font-mono text-fg-2">pg_restore</code> 将{' '}
-          <code className="font-mono text-fg-2">postgresql.dump</code> 导入空库并核对{' '}
-          <code className="font-mono text-fg-2">.env</code> 后再启动。
+          SQLite 使用解压得到的 <code className="font-mono text-fg-2">shion.db</code> 和数据目录。PostgreSQL 需使用{' '}
+          <code className="font-mono text-fg-2">pg_restore</code> 将{' '}
+          <code className="font-mono text-fg-2">postgresql.dump</code> 导入空库并配置连接密码。
+        </li>
+        <li>
+          核对恢复目录中的 <code className="font-mono text-fg-2">.env</code>
+          ，确认密钥、数据库及数据目录正确后再启动主控。
         </li>
       </ol>
     </Disclosure>
@@ -205,7 +205,7 @@ export function BackupsSection() {
       id="backups"
       icon={Archive}
       title="系统备份"
-      description="将系统设置、业务数据（不含监控指标历史）、运行配置（含认证密钥）、伪装站点与 ACME 账户打包为 .shionbak 加密归档，SQLite 可在线恢复，PostgreSQL 须离线恢复。"
+      description="将系统设置、业务数据（不含监控指标历史）、运行配置（含认证密钥）、伪装站点与 ACME 账户打包为 .shionbak 加密归档，SQLite 与 PostgreSQL 均通过命令行离线恢复。"
       status={
         count === undefined ? undefined : (
           <SettingsStatus tone={count ? 'ok' : 'idle'}>{count ? `${count} 份备份` : '暂无备份'}</SettingsStatus>

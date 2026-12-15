@@ -1,6 +1,6 @@
 import type { Dto } from '@/apis/dto';
 import type {
-  PlanInbound,
+  LimitOverrides,
   PlanPayload,
   ProxyPlan,
   ProxyUser,
@@ -40,42 +40,42 @@ export function usageFromDto(usage: UsageDto): UsageSnapshot {
 }
 
 // The UI edits bounded quantities as numbers; the API transports exact decimal strings.
-const inboundToDto = (rule: PlanInbound) => ({
-  ...rule,
-  relay_forwards: rule.relay_forwards ?? [],
-  traffic_limit_gb: String(rule.traffic_limit_gb),
-  speed_limit_mbps: String(rule.speed_limit_mbps),
-  multiplier: String(rule.multiplier),
+const decimal = (value: number | null | undefined) => (value == null ? value : String(value));
+const toDto = (limits: Partial<LimitOverrides>) => ({
+  ...limits,
+  traffic_limit_gb: decimal(limits.traffic_limit_gb),
+  speed_limit_mbps: decimal(limits.speed_limit_mbps),
+  multiplier: decimal(limits.multiplier),
 });
-const inboundFromDto = (rule: PlanInbound): PlanInbound => ({
-  ...rule,
-  relay_forwards: rule.relay_forwards ?? [],
-  traffic_limit_gb: Number(rule.traffic_limit_gb),
-  speed_limit_mbps: Number(rule.speed_limit_mbps),
-  multiplier: Number(rule.multiplier),
-});
+function planToDto(payload: Partial<PlanPayload>) {
+  return { ...toDto(payload), inbounds: payload.inbounds?.map(toDto) };
+}
+function fromDto<T extends LimitOverrides>(limits: T): T {
+  const number = (value: number | null) => (value == null ? null : Number(value));
+  return {
+    ...limits,
+    traffic_limit_gb: number(limits.traffic_limit_gb),
+    speed_limit_mbps: number(limits.speed_limit_mbps),
+    multiplier: number(limits.multiplier),
+  };
+}
+export function planFromDto(plan: ProxyPlan) {
+  return { ...fromDto(plan), inbounds: plan.inbounds.map(fromDto) };
+}
+export function assignmentFromDto(assignment: UserPlan) {
+  return {
+    ...assignment,
+    limit_overrides: Object.fromEntries(
+      Object.entries(assignment.limit_overrides ?? {}).map(([key, limits]) => [key, fromDto(limits)]),
+    ),
+    usage: Object.fromEntries(Object.entries(assignment.usage ?? {}).map(([key, usage]) => [key, usageFromDto(usage)])),
+  };
+}
 function display(data: PlanData): PlanData {
   return {
     ...data,
-    plans: data.plans.map((plan) => ({ ...plan, inbounds: plan.inbounds.map(inboundFromDto) })),
-    userPlans: data.userPlans.map((assignment) => ({
-      ...assignment,
-      limit_overrides:
-        assignment.limit_overrides &&
-        Object.fromEntries(
-          Object.entries(assignment.limit_overrides).map(([key, limits]) => [
-            key,
-            {
-              ...limits,
-              traffic_limit_gb: limits.traffic_limit_gb === null ? null : Number(limits.traffic_limit_gb),
-              speed_limit_mbps: limits.speed_limit_mbps === null ? null : Number(limits.speed_limit_mbps),
-            },
-          ]),
-        ),
-      usage:
-        assignment.usage &&
-        Object.fromEntries(Object.entries(assignment.usage).map(([key, usage]) => [key, usageFromDto(usage)])),
-    })),
+    plans: data.plans.map(planFromDto),
+    userPlans: data.userPlans.map(assignmentFromDto),
   };
 }
 export function listPlansApi(signal?: AbortSignal) {
@@ -90,12 +90,12 @@ export function listRelayForwardsApi(signal?: AbortSignal) {
 
 export function savePlanApi(id: string | null, payload: PlanPayload & { expected_updated_at?: string }) {
   return id
-    ? requestClient.put<{ id: string }>(`/plans/${id}`, { ...payload, inbounds: payload.inbounds?.map(inboundToDto) })
-    : requestClient.post<{ id: string }>('/plans', { ...payload, inbounds: payload.inbounds?.map(inboundToDto) });
+    ? requestClient.put<{ id: string }>(`/plans/${id}`, planToDto(payload))
+    : requestClient.post<{ id: string }>('/plans', planToDto(payload));
 }
 
 export function updatePlanApi(id: string, payload: Partial<PlanPayload> & { expected_updated_at: string }) {
-  return requestClient.patch(`/plans/${id}`, { ...payload, inbounds: payload.inbounds?.map(inboundToDto) });
+  return requestClient.patch(`/plans/${id}`, planToDto(payload));
 }
 
 export function deletePlanApi(id: string) {
@@ -107,16 +107,7 @@ export function assignUserPlanApi(userId: string, payload: UserPlanPayload, assi
     ...payload,
     limit_overrides:
       payload.limit_overrides &&
-      Object.fromEntries(
-        Object.entries(payload.limit_overrides).map(([key, limits]) => [
-          key,
-          {
-            ...limits,
-            traffic_limit_gb: limits.traffic_limit_gb === null ? null : String(limits.traffic_limit_gb),
-            speed_limit_mbps: limits.speed_limit_mbps === null ? null : String(limits.speed_limit_mbps),
-          },
-        ]),
-      ),
+      Object.fromEntries(Object.entries(payload.limit_overrides).map(([key, limits]) => [key, toDto(limits)])),
   });
 }
 
@@ -144,51 +135,6 @@ export function releaseSourceIPApi(user: string, key: string, binding: string) {
   return requestClient.post(`/plans/users/${user}/source-ips/release`, { key, binding });
 }
 
-export type DirectBinding = PlanInbound & {
-  id: string;
-  user_id: string;
-  updated_at: string;
-  enabled: boolean;
-  starts_at: string;
-  expires_at: string;
-  is_reset: boolean;
-  reset_day: number;
-  usage: Partial<UsageSnapshot> | null;
-};
-export type DirectInput = Omit<DirectBinding, 'id' | 'user_id' | 'updated_at' | 'usage'> & {
-  expected_updated_at?: string;
-};
-export function listDirectBindingsApi(signal?: AbortSignal) {
-  return requestClient
-    .get<{
-      bindings: (Omit<DirectBinding, 'usage'> & { usage: UsageDto | null })[];
-      credentials: { user_id: string; version: number }[];
-    }>('/plans/direct-bindings', undefined, { signal })
-    .then((data) => {
-      return {
-        ...data,
-        bindings: data.bindings.map((binding) => ({
-          ...binding,
-          ...inboundFromDto(binding),
-          usage: binding.usage === null ? null : usageFromDto(binding.usage),
-        })),
-      };
-    });
-}
-export function saveDirectBindingApi(uid: string, data: DirectInput) {
-  return requestClient.put(`/plans/users/${uid}/inbounds`, {
-    ...data,
-    relay_forwards: data.relay_forwards ?? [],
-    traffic_limit_gb: String(data.traffic_limit_gb),
-    speed_limit_mbps: String(data.speed_limit_mbps),
-    multiplier: String(data.multiplier),
-  });
-}
-export function removeDirectBindingApi(uid: string, row: DirectBinding) {
-  return requestClient.del(`/plans/users/${uid}/inbounds/${row.id}`, undefined, {
-    params: { expected_updated_at: row.updated_at },
-  });
-}
 export function rotateUserCredentialsApi(uid: string, version: number) {
   return requestClient.post(`/plans/users/${uid}/rotate-credentials`, { expected_version: version });
 }

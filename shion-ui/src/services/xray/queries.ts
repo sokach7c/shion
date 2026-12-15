@@ -1,4 +1,5 @@
 import { type QueryClient, queryOptions, useQueries, useQuery } from '@tanstack/react-query';
+import { useRef } from 'react';
 import { getXrayResourceChoicesApi, getXrayVersionStateApi } from '@/apis/xray';
 import { isReporting } from '@/services/clients/display';
 import type { Client as Server } from '@/services/clients/model';
@@ -21,27 +22,37 @@ export async function invalidateXrayViews(cache: QueryClient, ids?: string[]) {
 export function xrayQueryOptions(id: string) {
   return queryOptions({
     queryKey: queryKeys.clients.xray(id),
+    staleTime: 2000,
     queryFn: ({ signal }) => getXrayVersionStateApi(id, signal),
   });
 }
 
-/** Polls the client's version state while busy or publishing; otherwise stays idle until invalidated. */
-export function useXrayQuery(serverId: string) {
+/** Polls the client's version state until runtime arrives, then keeps it fresh while online. */
+export function useXrayQuery(serverId: string, poll = false) {
+  const awaitingRuntime = useRef<number | null>(null);
   return useQuery({
     ...xrayQueryOptions(serverId),
+    enabled: poll,
     refetchInterval: (query) => {
+      if (!poll) return false;
+      if (query.state.error) return 30_000;
       const data = query.state.data;
+      if (data?.online && !data.runtime) {
+        awaitingRuntime.current ??= Date.now();
+        return Date.now() - awaitingRuntime.current < 60_000 ? 3000 : 15_000;
+      }
+      awaitingRuntime.current = null;
       const active = Boolean(
         data?.busy || (data?.publication && ['pending', 'applying'].includes(data.publication.status)),
       );
-      return active ? 3000 : false;
+      if (active) return 3000;
+      return data?.online ? 15_000 : false;
     },
     refetchIntervalInBackground: false,
   });
 }
 
 export function useXrayConfig(serverId: string) {
-  useXrayQuery(serverId);
   return useXrayEditorConfig(serverId);
 }
 

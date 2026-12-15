@@ -7,13 +7,21 @@ import { isEditableTarget } from '@/utils/dom';
  * follows data refreshes) and, while open, J / K or ↓ / ↑ step through `rows`
  * in display order and Esc closes. Pause the table's own hotkeys while it's open.
  */
-export function useDetailPanel<T>(rows: readonly T[], rowId: (row: T) => string) {
+export function useDetailPanel<T>(rows: readonly T[], rowId: (row: T) => string, allRows?: readonly T[]) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const index = selectedId === null ? -1 : rows.findIndex((row) => rowId(row) === selectedId);
   const matched = index >= 0 && selectedId !== null ? { id: selectedId, row: rows[index] } : null;
   const kept = useRetained(matched);
   // A row hidden by search or a collapsed group stays open with its last data.
-  const selected = matched ? matched.row : kept && kept.id === selectedId ? kept.row : null;
+  const existing = allRows?.find((row) => rowId(row) === selectedId);
+  if (selectedId !== null && allRows && !existing) setSelectedId(null);
+  const selected = allRows
+    ? (existing ?? null)
+    : matched
+      ? matched.row
+      : kept && kept.id === selectedId
+        ? kept.row
+        : null;
   const isOpen = selected !== null;
   const open = (id: string) => setSelectedId(id);
   const close = () => setSelectedId(null);
@@ -43,8 +51,8 @@ export function useDetailPanel<T>(rows: readonly T[], rowId: (row: T) => string)
   return {
     selectedId: selected ? selectedId : null,
     selected,
-    index: Math.max(index, 0),
-    total: Math.max(rows.length, 1),
+    index,
+    total: rows.length,
     open,
     close,
     move,

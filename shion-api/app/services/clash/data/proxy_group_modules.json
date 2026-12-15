@@ -149,6 +149,54 @@
   ]
  },
  {
+  "id": "anthropic",
+  "name": "🔶 Anthropic",
+  "emoji": "🔶",
+  "category": "service",
+  "description": "Anthropic / Claude",
+  "groupType": "select",
+  "rules": [
+   {
+    "id": "anthropic",
+    "name": "Anthropic (Claude)",
+    "behavior": "domain",
+    "path": "geosite/anthropic.mrs"
+   }
+  ]
+ },
+ {
+  "id": "chatgpt",
+  "name": "🧠 ChatGPT",
+  "emoji": "🧠",
+  "category": "service",
+  "description": "OpenAI / ChatGPT",
+  "groupType": "select",
+  "rules": [
+   {
+    "id": "openai",
+    "name": "OpenAI",
+    "behavior": "domain",
+    "path": "geosite/openai.mrs"
+   }
+  ]
+ },
+ {
+  "id": "grok",
+  "name": "🛸 Grok",
+  "emoji": "🛸",
+  "category": "service",
+  "description": "xAI / Grok",
+  "groupType": "select",
+  "rules": [
+   {
+    "id": "xai",
+    "name": "xAI (Grok)",
+    "behavior": "domain",
+    "path": "geosite/xai.mrs"
+   }
+  ]
+ },
+ {
   "id": "youtube",
   "name": "📹 油管视频",
   "emoji": "📹",

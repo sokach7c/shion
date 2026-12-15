@@ -16,7 +16,7 @@ import { addTileClass } from '@/components/feedback/notice';
 import { Button } from '@/components/ui/button';
 import { MenuContent, MenuGroup, MenuItem, MenuRoot, MenuSeparator, MenuTrigger } from '@/components/ui/menu';
 import { cn } from '@/lib/utils';
-import { modeFactor, type ProxyPlan } from '@/services/plans/model';
+import { billingLabel, limitRange, type ProxyPlan, resolveLimits } from '@/services/plans/model';
 import type { InboundOption } from '@/services/xray/generate';
 import { protocolLabels } from '@/services/xray/model';
 import { formatGiB } from '@/utils/format';
@@ -40,11 +40,13 @@ export function planSync(plan: ProxyPlan, options: InboundOption[]) {
   return { total: linked.length, applied, blocked };
 }
 
-/** Headline quota of a plan: the sum of per-inbound quotas, unlimited when any inbound is. */
+/** 各入站独立计额，混合套餐单独标出不限额入站。 */
 export function planQuota(plan: ProxyPlan) {
   if (!plan.inbounds.length) return null;
-  if (plan.inbounds.some((rule) => rule.traffic_limit_gb === 0)) return { value: '不限', unit: '流量' };
-  const [value, unit] = formatGiB(plan.inbounds.reduce((sum, rule) => sum + rule.traffic_limit_gb, 0)).split(' ');
+  const quotas = plan.inbounds.map((rule) => rule.traffic_limit_gb ?? plan.traffic_limit_gb);
+  if (quotas.every((value) => value === 0)) return { value: '不限', unit: '流量' };
+  if (quotas.includes(0)) return { value: '部分不限', unit: '' };
+  const [value, unit] = formatGiB(quotas.reduce((sum, quota) => sum + quota, 0)).split(' ');
   return { value, unit };
 }
 
@@ -57,21 +59,36 @@ function cycleLabel(days: number) {
 
 /** Plan-wide limits, read across the inbound rules. */
 function limitFeatures(plan: ProxyPlan) {
-  const speeds = plan.inbounds.map((rule) => rule.speed_limit_mbps);
-  const connections = plan.inbounds.map((rule) => rule.connection_limit);
-  const speed =
-    !speeds.length || speeds.some((value) => value === 0)
-      ? '不限速'
-      : `限速 ${Math.max(...speeds)} Mbps${new Set(speeds).size > 1 ? ' 起' : ''}`;
-  const connection =
-    !connections.length || connections.some((value) => value === 0)
-      ? '不限并发连接'
-      : `每入站最多 ${Math.max(...connections)} 个连接`;
+  const rules = plan.inbounds.length ? plan.inbounds.map((rule) => resolveLimits(plan, rule)) : [plan];
+  const speed = limitRange(
+    rules.map((rule) => rule.speed_limit_mbps),
+    'Mbps',
+    '不限速',
+  );
+  const connection = limitRange(
+    rules.map((rule) => rule.connection_limit),
+    '个连接',
+    '不限并发连接',
+  );
+  const filters = new Set(rules.map((rule) => rule.ip_filter.mode));
+  const billing = new Set(rules.map(billingLabel));
   return [
-    { key: 'mode', label: `${plan.traffic_mode === 'twoway' ? '双向' : '单向'}计费 ×${modeFactor(plan.traffic_mode)}` },
+    { key: 'billing', label: billing.size === 1 ? billingLabel(rules[0]) : '按入站分别计费' },
     { key: 'reset', label: plan.is_reset ? `每月 ${plan.reset_day} 日重置流量` : '周期内不重置流量' },
     { key: 'speed', label: speed },
     { key: 'conn', label: connection },
+    {
+      key: 'ip',
+      label: `历史 IP 上限 · ${limitRange(
+        rules.map((rule) => rule.ip_limit),
+        '个',
+        '不限',
+      )}`,
+    },
+    {
+      key: 'filter',
+      label: `来源名单 · ${filters.size > 1 ? '按入站设置' : { off: '关闭', allow: '白名单', deny: '黑名单' }[rules[0].ip_filter.mode]}`,
+    },
   ];
 }
 
@@ -126,7 +143,7 @@ function PlanCard({
         )}
       />
 
-      <header className="relative flex items-start gap-2 px-5 pt-5">
+      <header className="flex items-start gap-2 px-5 pt-5">
         <div className="min-w-0 flex-1">
           <p className="flex h-5 items-center gap-2">
             <span className="truncate mono-label text-fg-3">{plan.group_name || '未分组'}</span>
@@ -150,7 +167,7 @@ function PlanCard({
             <button
               type="button"
               onClick={() => actions.onEdit(plan)}
-              className="outline-none after:absolute after:inset-0 after:rounded-panel focus-visible:after:ring-2 focus-visible:after:ring-accent"
+              className="outline-none after:absolute after:inset-0 after:z-[1] after:rounded-panel focus-visible:after:ring-2 focus-visible:after:ring-accent"
             >
               {plan.name}
             </button>
@@ -224,7 +241,7 @@ function PlanCard({
         ) : (
           <span className="text-[34px] leading-none font-semibold tracking-tight text-fg-4">—</span>
         )}
-        <span className="ml-0.5 text-13 text-fg-3">/ {cycleLabel(plan.cycle_days)}</span>
+        <span className="ml-0.5 text-13 text-fg-3">/ {plan.is_reset ? '月' : cycleLabel(plan.cycle_days)}</span>
       </div>
       <p className="relative mx-5 mt-2 text-12 text-fg-3 tnum">
         {quota
@@ -279,8 +296,12 @@ function PlanCard({
                       )}
                     </span>
                     <span className="shrink-0 text-12 text-fg-3 tnum">
-                      {rule.traffic_limit_gb === 0 ? '不限' : formatGiB(rule.traffic_limit_gb)}
-                      {rule.multiplier !== 1 && <span className="ml-1 text-amber">×{rule.multiplier}</span>}
+                      {(rule.traffic_limit_gb ?? plan.traffic_limit_gb) === 0
+                        ? '不限'
+                        : formatGiB(rule.traffic_limit_gb ?? plan.traffic_limit_gb)}
+                      {(rule.multiplier ?? plan.multiplier) !== 1 && (
+                        <span className="ml-1 text-amber">×{rule.multiplier ?? plan.multiplier}</span>
+                      )}
                     </span>
                   </li>
                 );

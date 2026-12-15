@@ -41,6 +41,11 @@ const templateInfo: Record<string, { label: string; detail: string; scope: strin
     detail: '在精简基础上增加 AI、YouTube、Google、Microsoft、Apple、GitHub、Telegram 等常用服务。',
     scope: '14 个分组',
   },
+  personal: {
+    label: '个人',
+    detail: '在标准版基础上增加 Gemini、Anthropic、ChatGPT、Grok 独立分组，并启用推特、云服务、支付平台与加密货币。',
+    scope: '22 个分组',
+  },
   full: {
     label: '完整',
     detail: '启用全部常规服务分组，覆盖流媒体、游戏、社交、开发与支付等，配置体积最大。',
@@ -249,7 +254,7 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
           onValueChange={(value) => setTemplate(value as string)}
           disabled={save.isPending}
           aria-label="用户默认订阅模板"
-          className="grid gap-2 sm:grid-cols-3"
+          className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4"
         >
           {settings.templates.map((name) => (
             <TemplateOption key={name} name={name} checked={template === name} current={settings.template === name} />

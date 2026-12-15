@@ -85,15 +85,18 @@ async def monthly_totals(session: AsyncSession, clients):
         if reported_at < start:
             continue
         first_day, last_day = int(start.timestamp()) // 86400, int(today.timestamp()) // 86400
-        total = cycle_usage(
-            merge_days(report.get("client_traffic_days", {}), {}), first_day, last_day, clients[cid].traffic_count_mode
-        )
+        days = merge_days(report.get("client_traffic_days", {}), {})
+        total = cycle_usage(days, first_day, last_day, clients[cid].traffic_count_mode)
+        since = datetime.fromisoformat(report["client_traffic_since"])
+        active_day = max(first_day, int(since.timestamp()) // 86400)
+        # Only expect full ledger days since enrollment. Today's first sample can arrive after midnight.
+        missing_days = any(str(day) not in days for day in range(active_day, last_day))
         totals[cid] = (
             str(total),
             (
                 bool(report.get("client_traffic_sample_error") or report.get("ledger_error"))
                 or now - reported_at > timedelta(seconds=90)
-                or datetime.fromisoformat(report["client_traffic_since"]) > start
+                or missing_days
             ),
         )
     return totals
@@ -181,7 +184,11 @@ async def ingest(state: PlanResources, cid: str, data: dict) -> None:
     except (Conflict, Invalid) as error:
         # 记录真实失败状态，不把失败事务里的计数提交为成功快照。
         async with state.db.session(write=True, lock_key=("plans", f"client:{cid}")) as session:
-            auth = await session.scalar(select(ClientAuthorization).where(ClientAuthorization.client_id == cid))
+            auth = await session.scalar(
+                select(ClientAuthorization)
+                .options(defer(ClientAuthorization.payload))
+                .where(ClientAuthorization.client_id == cid)
+            )
             if auth is not None:
                 auth.report = {
                     **auth.report,
@@ -194,8 +201,7 @@ async def ingest(state: PlanResources, cid: str, data: dict) -> None:
 
 async def ingest_in_session(session: AsyncSession, cid: str, data: dict) -> None:
     query = select(ClientAuthorization).where(ClientAuthorization.client_id == cid)
-    if not data["records"]:
-        query = query.options(defer(ClientAuthorization.payload))
+    query = query.options(defer(ClientAuthorization.payload))
     auth = await session.scalar(query)
     if auth is None:
         if await session.get(Client, cid) is None:
@@ -215,11 +221,7 @@ async def ingest_in_session(session: AsyncSession, cid: str, data: dict) -> None
                 select(PlanUsage).where(PlanUsage.inbound_id.in_(identities), PlanUsage.user_id.in_(users.values()))
             )
         }
-        policies = {
-            (policy["user_id"], policy["inbound_id"]): policy
-            for entry in auth.payload.get("entries", [])
-            for policy in entry["policies"]
-        }
+        policies = None
         for row in data["records"]:
             uid, iid = users.get(row["user_uuid"]), row["inbound_id"]
             if iid not in identities:
@@ -232,7 +234,27 @@ async def ingest_in_session(session: AsyncSession, cid: str, data: dict) -> None
                     continue
                 usage = new_usage(uid, iid)
                 session.add(usage)
-            apply_usage(usage, row, data["storage_error"], policies.get((uid, iid)))
+            # Only a changed schedule or a period advance needs the encrypted grant.
+            next_reset = datetime.fromisoformat(row["next_reset"])
+            schedule = None if next_reset == ZERO_TIME else utc_timestamp(next_reset)
+            if (
+                policies is None
+                and row["reset_sequence"] == (usage.reset_sequence or "0")
+                and (
+                    (usage.period_start and utc_timestamp(row["period_start"]) > usage.period_start)
+                    or schedule != usage.next_reset
+                    or (schedule is not None and data.get("authorization_revision") != auth.revision)
+                )
+            ):
+                payload = await session.scalar(
+                    select(ClientAuthorization.payload).where(ClientAuthorization.client_id == cid)
+                )
+                policies = {
+                    (policy["user_id"], policy["inbound_id"]): policy
+                    for entry in (payload or {}).get("entries", [])
+                    for policy in entry["policies"]
+                }
+            apply_usage(usage, row, data["storage_error"], (policies or {}).get((uid, iid)))
     days = merge_days(previous.get("client_traffic_days", {}), data.get("client_traffic_days", {}))
     applied = data.get("authorization_revision", "")
     now = utc_now()

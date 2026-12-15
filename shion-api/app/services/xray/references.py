@@ -7,8 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.errors import Conflict, Invalid, NotFound
 from app.core.database import Database
-from app.models import Client, ExternalInbound, InboundIdentity, XrayPublication, XrayVersion
-from app.models.plans import UserInbound
+from app.models import Client, ExternalInbound, XrayPublication, XrayVersion
 from app.services.plans import relays
 from app.services.plans.grants import inbound_plan_usages
 from app.services.xray import queries
@@ -122,13 +121,6 @@ async def validate_drafts(db: AsyncSession, replacements, *, previous=None, publ
             if scope == "inbounds" and removed:
                 plans = await inbound_plan_usages(db, cid, removed)
                 problems.extend(f"套餐 {plan['name']}" for plan in plans)
-                users = await db.scalars(
-                    select(UserInbound.user_id)
-                    .join(InboundIdentity, InboundIdentity.id == UserInbound.inbound_id)
-                    .where(InboundIdentity.client_id == cid, InboundIdentity.editor_id.in_(removed))
-                    .distinct()
-                )
-                problems.extend(f"用户 {uid} 的直绑入站" for uid in users)
             if removed and scope in {"inbounds", "outbounds"}:
                 removed_tags = {item["tag"] for item in before.get(scope, []) if item["id"] in removed}
                 for owner, _, target_scope, tag in local_references(editor):

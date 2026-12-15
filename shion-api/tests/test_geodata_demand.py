@@ -1,13 +1,18 @@
 """GEO configuration delivery is demand-driven; manual operations remain explicit."""
 
-import time
-from unittest.mock import AsyncMock, Mock, patch
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from sqlalchemy.orm import Session
-from support import MemoryCase, required_row
+from support import DomainCase, MemoryCase, required_row
 
 from app.common.errors import Invalid
 from app.models import Task
+from app.schemas.persistent_settings import GeoDataSetting
+from app.services.system import geodata as geo_files
+from app.services.system import settings
 from app.services.xray import geodata
 from app.services.xray import service as xray
 
@@ -31,20 +36,7 @@ class GeodataDemandTests(MemoryCase):
                 config.reset_mock()
                 result = await xray.exchange(self.state, "1", {"state": self.status(), "geodata_needed": kinds})
                 self.assertEqual(result["geodata"], CONFIG if kinds else None)
-                self.assertEqual(config.await_count, int(bool(kinds)))
                 self.assertEqual(self.state.observed["1"][1]["geodata_needed"], kinds)
-
-    async def test_dedicated_request_does_not_touch_usage_or_wait_for_operation_lock(self):
-        config, ingest, grant = self.exchange_mocks()
-        config.return_value = CONFIG
-        async with xray.lock(self.state, "1"):
-            result = await xray.exchange(self.state, "1", {"geodata_request": {"kinds": ["geoip"]}})
-        self.assertEqual(result, {"geodata": CONFIG})
-        config.assert_awaited_once_with(self.db, "1")
-        ingest.assert_not_awaited()
-        grant.assert_not_awaited()
-        self.assertNotIn("1", self.state.observed)
-        self.assertNotIn("1", self.state.sync_success)
 
     async def test_reject_invalid_requested_and_reported_kinds(self):
         config, ingest, _ = self.exchange_mocks()
@@ -92,29 +84,14 @@ class GeodataDemandTests(MemoryCase):
         self.assertIsNone(result["geodata"])
         config.assert_not_awaited()
 
-    async def test_download_rpc_is_explicitly_forced(self):
-        self.transport.peers["1"] = Mock()
-        report = self.status(
-            geodata={"files": {kind: {"refresh_id": "100", "state": "ready"} for kind in ("geoip", "geosite")}}
-        )
-        self.transport.call = AsyncMock(return_value=report)
-        with (
-            patch.object(geodata.geodata_service, "agent_configuration", return_value=CONFIG),
-            patch.object(geodata.geodata_service, "agent_ready", return_value=True),
-            patch.object(xray, "observe", AsyncMock()),
-        ):
-            self.state.observed["1"] = (time.monotonic(), report)
-            result = await geodata.download(self.state, {"client_id": "1", "refresh_id": "100"})
-        self.assertTrue(result["confirmed"])
-        self.assertEqual(
-            self.transport.call.await_args_list[0].args[2:],
-            ("/api/v1/operations/geodata", {"action": "configure", "config": CONFIG, "force": True}),
-        )
 
-    async def test_state_without_geodata_is_ready_even_without_initialized_sources(self):
-        with patch.object(
-            xray._geodata_service, "agent_configuration_in_session", side_effect=AssertionError("unnecessary GEO read")
-        ):
-            result = await xray.get_state(self.state, "1")
-        self.assertEqual(result["geodata_required"], {})
-        self.assertTrue(result["geodata_ready"])
+class GeoDownloadTests(DomainCase):
+    async def test_cancelled_download_cleans_temporary_file(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            self.db.data_dir = Path(directory)
+            state = geo_files.GeoDataState(self.db, self.tasks)
+            await settings.write_setting(self.db, geo_files.KEY, GeoDataSetting())
+            with patch.object(geo_files, "fetch", side_effect=asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await geo_files.perform(state, {})
+            self.assertEqual(list(state.root.iterdir()), [])

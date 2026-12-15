@@ -251,7 +251,7 @@ class ApplyTemplateResult(BaseModel):
 class TemplateConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
     schema_: str = Field(alias="schema")
-    template: Literal["minimal", "standard", "full"]
+    template: Literal["minimal", "standard", "personal", "full"]
     enabledProxyGroups: list[str]
     hiddenProxyGroups: list[str]
     customProxyGroups: list[dict[str, Any]]
@@ -370,6 +370,7 @@ class ClashMeta(BaseModel):
     modules: list[dict[str, Any]]
     customRuleTypes: dict[str, dict[str, Any]]
     templates: list[dict[str, Any]]
+    templateRuleEdits: dict[str, dict[str, dict[str, bool]]]
     templateDefaults: dict[str, list[str]]
     defaults: dict[str, Any]
     templateSchema: str

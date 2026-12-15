@@ -24,7 +24,6 @@ import { MenuContent, MenuGroup, MenuItem, MenuRoot, MenuSeparator, MenuTrigger 
 import { SegmentFilter } from '@/components/ui/segmented';
 import { DragHandle, SortableList } from '@/components/ui/sortable-list';
 import { Switch } from '@/components/ui/switch';
-import { toast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
 import { OutboundConnectionFields } from '@/pages/clients/detail/xray/outbounds/outbound-connection-fields';
 import { OutboundLinkInput } from '@/pages/clients/detail/xray/outbounds/outbound-link-input';
@@ -98,6 +97,7 @@ export function OutboundEditor({
 
   return (
     <EditorSheet
+      draft={draft}
       open
       onOpenChange={(open) => !open && onClose()}
       title={created ? '新建出站' : `编辑出站 ${initial.tag}`}
@@ -207,7 +207,7 @@ export function OutboundEditor({
 
       <OutboundConnectionFields draft={draft} onChange={set} fieldError={fieldError} />
 
-      {(protocol === 'vless' || protocol === 'vmess' || draft.mux.enabled) && (
+      {!draft.target && (protocol === 'vless' || protocol === 'vmess' || draft.mux.enabled) && (
         <SettingsCard
           title="多路复用"
           icon={Shuffle}
@@ -216,9 +216,14 @@ export function OutboundEditor({
           <SwitchRow
             label="启用 Mux"
             checked={draft.mux.enabled}
-            disabled={Boolean(draft.flow)}
+            disabled={Boolean(draft.flow) && !draft.mux.enabled}
             onCheckedChange={(value) => set({ mux: { ...draft.mux, enabled: value } })}
           />
+          {fieldError('mux') && (
+            <p role="alert" className="px-4 py-2 text-12 text-rose">
+              {fieldError('mux')}
+            </p>
+          )}
           {draft.mux.enabled && (
             <Row label="并发数" hint="单条连接承载的最大子连接数，1–1024。">
               <NumberInput
@@ -292,7 +297,6 @@ export function OutboundsView({ server }: { server: Server }) {
     });
     if (!ok) return;
     if (!(await actions.removeOutbound(outbound))) return;
-    toast.success(`已删除出站 ${outbound.tag}`);
   }
 
   return (
@@ -479,10 +483,9 @@ export function OutboundsView({ server }: { server: Server }) {
           initial={editing === 'new' ? null : editing}
           others={config.outbounds.filter((item) => editing === 'new' || item.id !== editing.id)}
           onClose={() => setEditing(null)}
-          onSave={async (outbound, created, base) => {
+          onSave={async (outbound, _created, base) => {
             if (!(await xrayActions(server.id, base).saveOutbound(outbound))) return;
             setEditing(null);
-            toast.success(created ? `已创建出站 ${outbound.tag}` : `已保存出站 ${outbound.tag}`);
           }}
         />
       )}

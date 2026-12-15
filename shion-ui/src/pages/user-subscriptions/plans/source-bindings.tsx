@@ -4,7 +4,7 @@ import {
   RefreshCwIcon as RefreshCw,
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useId, useState } from 'react';
 import { listSourceIPsApi, releaseSourceIPApi } from '@/apis/plans';
 import { ConfirmPopover } from '@/components/feedback/confirm-popover';
@@ -12,6 +12,7 @@ import { HelpPopover } from '@/components/feedback/help-popover';
 import { LoadingText } from '@/components/feedback/loading';
 import { EmptyState, Notice } from '@/components/feedback/notice';
 import { Button } from '@/components/ui/button';
+import { toast } from '@/components/ui/toast';
 import { type Tint, tintClasses } from '@/constants/tint';
 import { cn } from '@/lib/utils';
 import type { IPFilter } from '@/services/plans/model';
@@ -39,11 +40,17 @@ export function SourceBindings({
     enabled: open,
     retry: false,
   });
+  const cache = useQueryClient();
   const release = useMutation({
+    meta: { inlineError: true },
     mutationFn: (binding: string) => releaseSourceIPApi(user, inbound, binding),
-    onSuccess: () => query.refetch(),
+    onSuccess: async () => {
+      toast.success('已解除来源 IP 绑定');
+      await cache.invalidateQueries({ queryKey: queryKeys.plans.sourceIPs(user, inbound) });
+    },
   });
   const data = query.data;
+  if (after && data && !data.items.length && !query.isFetching) setAfter('');
   const applied =
     data?.confirmed &&
     data.ip_limit === limit &&
@@ -68,7 +75,8 @@ export function SourceBindings({
       <dt id={headingId} className="col-start-1 row-start-1 flex items-center gap-0.5 pt-2 pl-3 text-11 text-fg-3">
         已绑定 IP
         <HelpPopover label="已绑定 IP 说明" align="end">
-          每个用户在每个入站分别登记历史来源，断开连接仍占名额。解绑后释放名额，该地址再次连接时需要重新登记。
+          按用户和入站分别登记，断开连接后仍占名额。限额缩小时按列表顺序保留前几个地址，超额地址暂停使用。设为 0
+          后保留历史记录，暂停登记新地址。
         </HelpPopover>
       </dt>
       <dd className="col-start-1 row-start-2 flex min-w-0 items-center gap-2 pb-2 pl-3 text-12 text-fg-2 tnum">
@@ -150,12 +158,6 @@ export function SourceBindings({
                       <span className="font-medium text-fg">{data.count}</span> 个绑定
                       {limit > 0 ? ` · 剩余 ${Math.max(0, limit - data.count)} 个名额` : ' · 不限数量'}
                     </span>
-                    {status && (
-                      <span className={cn('inline-flex shrink-0 items-center gap-1.5', status.text)}>
-                        <span aria-hidden="true" className={cn('size-1.5 rounded-full', status.dot)} />
-                        {status.label}
-                      </span>
-                    )}
                   </div>
                   {limit > 0 && (
                     <div
@@ -191,7 +193,11 @@ export function SourceBindings({
                         </span>
                         <ConfirmPopover
                           title={`解绑 ${item.address}？`}
-                          description="释放名额后，该地址再次连接时需要重新登记。"
+                          description={
+                            limit
+                              ? '解绑将断开该地址的连接。若有暂停使用的历史地址，将按顺序递补。'
+                              : '从该入站的历史记录中移除此地址。'
+                          }
                           confirmText="解绑"
                           trigger={
                             <Button
@@ -203,7 +209,9 @@ export function SourceBindings({
                               解绑
                             </Button>
                           }
-                          onConfirm={() => release.mutateAsync(item.binding)}
+                          onConfirm={async () => {
+                            await release.mutateAsync(item.binding).catch(() => undefined);
+                          }}
                         />
                       </li>
                     ))}

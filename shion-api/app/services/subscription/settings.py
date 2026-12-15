@@ -7,7 +7,7 @@ import app.services.system.settings as _system_settings
 from app.core.database import Database
 from app.models import Client, XrayPublication, XrayVersion
 from app.schemas.subscription import SubscriptionTemplateSettings
-from app.services.clash.builder.defaults import default_user_config
+from app.services.clash.builder.defaults import TEMPLATE_TYPES, default_user_config
 from app.services.clash.builder.names import PROXY_GROUP_MODULES
 from app.services.clash.publishing import render_singbox, render_yaml
 from app.services.subscription.links import export_protocols
@@ -20,7 +20,7 @@ from app.services.subscription.names import (
     unique_name,
 )
 
-BUILTIN_TEMPLATES = ("minimal", "standard", "full")
+BUILTIN_TEMPLATES = TEMPLATE_TYPES
 TEMPLATE_DATA = {"modules": PROXY_GROUP_MODULES}
 
 

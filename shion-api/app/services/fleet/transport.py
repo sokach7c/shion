@@ -112,6 +112,21 @@ class PeerState:
                 raise ConnectionError("Agent 消息发送中断，请核对远端状态") from exc
 
 
+async def send_backpressure(peer: PeerState, kind: str, payload: dict) -> None:
+    request_id = payload.get("request_id")
+    if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+        return
+    if kind == "xray_sync":
+        reply_kind = "xray_sync_reply"
+        result = {"request_id": request_id, "status": 503, "code": "xray_sync_backpressure"}
+    else:
+        _, reply_kind = PROBE_FRAMES[kind]
+        result = {"request_id": request_id, "version": 5, "result": "backpressure"}
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(0.1):
+            await peer.send(reply_kind, result)
+
+
 class TransportState:
     def __init__(self, service: ClientState):
         self.service = service
@@ -205,12 +220,15 @@ class TransportState:
                             )
                         await self._disconnect(server_id)
                     await _clients_service.ingest(self.service, server_id, "heartbeat", payload)
+                    self.service.seen[server_id] = time.monotonic()
                     self.peers[server_id] = peer
                     await peer.send("auth_result", {"success": True, "message": "ok"})
                     authenticated = True
-            queue: asyncio.Queue = asyncio.Queue(maxsize=8)
+            xray_queue: asyncio.Queue = asyncio.Queue(maxsize=64)
+            probe_queue: asyncio.Queue = asyncio.Queue(maxsize=64)
+            last_overflow_warning = -float("inf")
 
-            async def exchange_worker():
+            async def exchange_worker(queue: asyncio.Queue):
                 while True:
                     frame, data = await queue.get()
                     if frame == "xray_sync":
@@ -219,7 +237,7 @@ class TransportState:
                         await self.exchange_probe(peer, server_id, frame, data)
 
             async with asyncio.TaskGroup() as group:
-                peer.workers = [group.create_task(exchange_worker()) for _ in range(2)]
+                peer.workers = [group.create_task(exchange_worker(queue)) for queue in (xray_queue, probe_queue)]
                 try:
                     while self.peers.get(server_id) is peer:
                         async with asyncio.timeout(90):
@@ -227,6 +245,8 @@ class TransportState:
                         if self.peers.get(server_id) is not peer:
                             break
                         kind, payload = message.get("type"), message.get("payload", {})
+                        if kind in PROBE_FRAMES or kind in {"xray_sync", "rpc_reply", "rpc_stream_data", "heartbeat"}:
+                            self.service.seen[server_id] = time.monotonic()
                         if kind == "rpc_reply":
                             future = peer.pending.get(payload.get("request_id"))
                             if future and not future.done():
@@ -237,7 +257,15 @@ class TransportState:
                                 collector.feed(payload.get("data", ""))
                         elif kind == "xray_sync" or kind in PROBE_FRAMES:
                             # Bound both running handlers and queued frames without blocking RPC replies.
-                            queue.put_nowait((kind, payload))
+                            queue = xray_queue if kind == "xray_sync" else probe_queue
+                            if queue.full():
+                                now = time.monotonic()
+                                if now - last_overflow_warning >= 30:
+                                    logger.warning("Agent 同步队列已满，通知退避 client_id={} type={}", server_id, kind)
+                                    last_overflow_warning = now
+                                await send_backpressure(peer, kind, payload)
+                            else:
+                                queue.put_nowait((kind, payload))
                         elif kind == "heartbeat":
                             async with self.connect_locks.setdefault(server_id, asyncio.Lock()):
                                 if self.peers.get(server_id) is not peer:

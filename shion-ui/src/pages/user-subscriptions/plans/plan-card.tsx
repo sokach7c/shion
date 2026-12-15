@@ -18,8 +18,8 @@ import type { GrantEntry } from '@/pages/user-subscriptions/plans/grant-card';
 import type { SubscriberPanelActions } from '@/pages/user-subscriptions/subscriber-panel';
 import {
   assignmentState,
+  billingLabel,
   daysUntil,
-  modeLabel,
   type ProxyPlan,
   stateMeta,
   type UserPlan,
@@ -77,7 +77,7 @@ export function PlanCard({
 }: {
   assignment: UserPlan;
   plan: ProxyPlan | undefined;
-  /** 此套餐带来的入站授权（不含直绑）。 */
+  /** 此套餐带来的入站授权。 */
   grants: GrantEntry[];
   pending: boolean;
   actions: SubscriberPanelActions;
@@ -112,8 +112,8 @@ export function PlanCard({
       value: plan ? String(plan.inbounds.length) : '—',
     },
     {
-      label: '计费',
-      value: plan ? modeLabel(plan.traffic_mode) : '—',
+      label: '默认计费',
+      value: plan ? billingLabel(plan) : '—',
     },
     {
       label: '下次重置',
@@ -217,7 +217,7 @@ export function PlanCard({
         </Button>
         <span className="flex-1" />
         <HelpPopover label="暂停与解绑说明" align="end">
-          暂停与解绑只影响套餐，直绑入站与已用量保留。
+          暂停与解绑只影响套餐，已用量保留。
         </HelpPopover>
         <Button
           variant="ghost"
@@ -231,7 +231,7 @@ export function PlanCard({
         </Button>
         <ConfirmPopover
           title="解除套餐关联？"
-          description="撤销套餐授权和旧订阅外链，直绑入站与历史用量保留。"
+          description="撤销套餐授权和旧订阅外链，历史用量保留。"
           confirmText="解除"
           variant="destructive"
           onConfirm={actions.onUnassign}

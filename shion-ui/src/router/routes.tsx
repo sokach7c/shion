@@ -1,6 +1,7 @@
 import {
   BellIcon as Bell,
   ChartLineData01Icon as ChartLine,
+  FolderTreeIcon as FolderTree,
   GlobeIcon as Globe,
   LayoutDashboardIcon as LayoutDashboard,
   NetworkIcon as Network,
@@ -86,7 +87,7 @@ const routes: RouteObject[] = [
           menu: {
             icon: UserCog,
             description: '用户套餐、入站授权、出口与凭据',
-            keywords: 'user subscriptions traffic 用户订阅 直绑 凭据 用户流量',
+            keywords: 'user subscriptions traffic 用户订阅 套餐 凭据 用户流量',
           },
         },
       },
@@ -158,6 +159,18 @@ const routes: RouteObject[] = [
         handle: {
           title: '模板管理',
           menu: { icon: Shapes, description: 'Clash 配置模板', keywords: 'clash templates 模板' },
+        },
+      },
+      {
+        path: '/shared-files',
+        element: lazyLoad(lazy(() => import('@/pages/shared-files'))),
+        handle: {
+          title: '共享配置',
+          menu: {
+            icon: FolderTree,
+            description: '多级目录托管与分享纯文本配置文件',
+            keywords: 'shared files config rules 共享 配置 文件 目录',
+          },
         },
       },
     ],

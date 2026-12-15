@@ -66,6 +66,10 @@ export default defineConfig(({ command, mode }) => {
           target: backendOrigin,
           changeOrigin: false,
         },
+        '/f/': {
+          target: backendOrigin,
+          changeOrigin: false,
+        },
         '/s/': {
           target: backendOrigin,
           changeOrigin: false,

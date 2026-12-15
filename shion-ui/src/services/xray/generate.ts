@@ -38,6 +38,7 @@ export type InboundOption = {
   online: boolean | null;
   /** 不支持按用户授权的原因，空字符串表示可用 */
   authError: string;
+  syncReason?: string;
   sync: 'applied' | 'pending' | 'blocked';
 };
 

@@ -17,7 +17,8 @@ import { InboundRow, rowGrid } from '@/pages/clients/detail/xray/inbounds/inboun
 import { useXrayMetricSummary } from '@/pages/clients/detail/xray/inbounds/metrics-panel';
 import { PageBar } from '@/pages/clients/detail/xray/shared';
 import { clientLinkHost, type Client as Server } from '@/services/clients/model';
-import { protocolLabels } from '@/services/xray/model';
+import { listenerConflict } from '@/services/xray/diff';
+import { protocolLabels, validateInbound } from '@/services/xray/model';
 import { useXrayConfig } from '@/services/xray/queries';
 import { xrayActions } from '@/services/xray/store';
 import type { XrayInbound } from '@/services/xray/types';
@@ -46,9 +47,7 @@ export function InboundsView({ server }: { server: Server }) {
         )),
   );
   const narrowed = visible.length !== config.inbounds.length;
-  const portUse = new Map<number | null, number>();
-  for (const item of config.inbounds) if (item.enable) portUse.set(item.port, (portUse.get(item.port) ?? 0) + 1);
-  for (const item of config.forwards ?? []) if (item.enable) portUse.set(item.port, (portUse.get(item.port) ?? 0) + 1);
+  const listeners = [...config.inbounds, ...(config.forwards ?? [])];
 
   async function remove(inbound: XrayInbound) {
     const ok = await confirmDialog({
@@ -59,7 +58,6 @@ export function InboundsView({ server }: { server: Server }) {
     });
     if (!ok) return;
     if (!(await actions.removeInbound(inbound))) return;
-    toast.success(`已删除入站 ${inbound.tag}`);
   }
 
   const toggle = (id: string) =>
@@ -152,11 +150,27 @@ export function InboundsView({ server }: { server: Server }) {
                 serverId={server.id}
                 inbound={inbound}
                 host={host}
-                conflict={inbound.enable && (portUse.get(inbound.port) ?? 0) > 1}
+                conflict={
+                  inbound.enable &&
+                  !!listenerConflict(
+                    inbound,
+                    listeners.filter((item) => item !== inbound),
+                  )
+                }
                 expanded={expanded.includes(inbound.id)}
                 onExpand={() => toggle(inbound.id)}
                 onEdit={() => setEditing(inbound)}
-                onChange={(next) => actions.saveInbound(next)}
+                onChange={(next) => {
+                  const invalid =
+                    next.enable &&
+                    validateInbound(
+                      next,
+                      config.inbounds.filter((item) => item.id !== next.id),
+                      config.forwards,
+                    );
+                  if (invalid) return toast.error(invalid.message);
+                  actions.saveInbound(next);
+                }}
                 onDelete={() => void remove(inbound)}
               />
             )}
@@ -179,12 +193,9 @@ export function InboundsView({ server }: { server: Server }) {
           forwards={config.forwards}
           sniffDefault={config.settings.sniffingDefault}
           onClose={() => setEditing(null)}
-          onSave={async (inbound, created, base) => {
+          onSave={async (inbound, _created, base) => {
             if (!(await xrayActions(server.id, base).saveInbound(inbound))) return;
             setEditing(null);
-            toast.success(created ? `已创建入站 ${inbound.tag}` : `已保存入站 ${inbound.tag}`, {
-              description: '已生成新修订，发布后生效。',
-            });
           }}
         />
       )}

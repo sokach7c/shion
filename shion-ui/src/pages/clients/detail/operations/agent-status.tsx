@@ -128,7 +128,7 @@ export function AgentStatusBadge({ server }: { server: Client }) {
     },
   });
   const releases = useAgentReleases();
-  const upgrade = useAgentUpgrade(server.id, open);
+  const upgrade = useAgentUpgrade(server.id, server.online && server.enabled);
   const data = upgrade.data;
   const current = data?.current ?? server.agentVersion;
   const latest = data?.latest ?? releases.data?.latest_version ?? null;

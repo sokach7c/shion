@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal
 
 from sqlalchemy import select
@@ -10,33 +11,22 @@ from app.common.errors import NotFound
 from app.models import InboundIdentity
 from app.models.plans import (
     PlanUsage,
-    TrafficMode,
 )
 from app.schemas.plans import bytes_to_gib, gib_to_bytes
 from app.services.plans.access import Grant
 
 PROTOCOLS = {"vless", "vmess", "trojan", "hysteria", "shadowsocks", "mixed", "http"}
-PLAN_FIELDS = (
-    "name",
-    "description",
-    "group_name",
-    "is_favorite",
-    "cycle_days",
-    "is_reset",
-    "reset_day",
-    "traffic_mode",
-)
-RULE_FIELDS = (
-    "relay_forwards",
+LIMIT_FIELDS = (
     "traffic_limit_gb",
     "speed_limit_mbps",
     "connection_limit",
     "ip_limit",
     "ip_filter",
     "multiplier",
-    "traffic_mode",
     "traffic_direction",
 )
+PLAN_FIELDS = ("name", "description", "group_name", "is_favorite", "cycle_days", "is_reset", "reset_day", *LIMIT_FIELDS)
+RULE_FIELDS = ("relay_forwards", *LIMIT_FIELDS)
 ASSIGN_FIELDS = ("starts_at", "expires_at", "is_reset", "reset_day")
 USAGE_FIELDS = (
     "uplink",
@@ -76,8 +66,22 @@ def limit_columns(values: dict) -> dict:
     return result
 
 
+def fresh(value):
+    if not value:
+        return False
+    try:
+        age = (datetime.now(UTC) - datetime.fromisoformat(value)).total_seconds()
+        return 0 <= age <= 30
+    except (ValueError, TypeError):
+        return False
+
+
 def usage_fields(usage) -> dict:
-    return {**fields(usage, USAGE_FIELDS), "reset_sequence": usage.reset_sequence or "0"}
+    return {
+        **fields(usage, USAGE_FIELDS),
+        "fresh": fresh(usage.reported_at),
+        "reset_sequence": usage.reset_sequence or "0",
+    }
 
 
 def new_usage(uid, iid) -> PlanUsage:
@@ -96,10 +100,12 @@ def new_usage(uid, iid) -> PlanUsage:
     )
 
 
-def effective(rule, override, key):
-    """个人覆盖 null 继承套餐/直绑规则，0 表示不限。"""
-    value = getattr(override, key) if override else None
-    return value if value is not None else getattr(rule, key)
+def effective(grant: Grant, key: str):
+    for layer in (grant.override, grant.limits):
+        value = getattr(layer, key) if layer is not None else None
+        if value is not None:
+            return value
+    return getattr(grant.plan, key)
 
 
 def usage_baseline(usage) -> dict:
@@ -114,21 +120,20 @@ def usage_baseline(usage) -> dict:
 
 def policy_terms(grant: Grant, usage, *, include_baseline=True) -> dict:
     """下发 Agent 的单用户入站策略条款；订阅页按同一口径核对授权是否已确认。"""
-    rule, override, period = grant.limits, grant.override, grant.period
-    speed = effective(rule, override, "speed_limit_mbps")
+    period = grant.period
+    speed = effective(grant, "speed_limit_mbps")
     return {
         **(usage_baseline(usage) if include_baseline else {}),
         "credential_version": str(grant.credential_version),
         "starts_at": period.starts_at,
         "expires_at": period.expires_at,
-        "traffic_limit_bytes": str(effective(rule, override, "traffic_limit_bytes")),
+        "traffic_limit_bytes": str(effective(grant, "traffic_limit_bytes")),
         "speed_limit_bytes": str(int((speed * 125000).to_integral_value(rounding=ROUND_CEILING))),
-        "ip_limit": str(effective(rule, override, "ip_limit")),
-        "ip_filter": effective(rule, override, "ip_filter"),
-        "connection_limit": str(effective(rule, override, "connection_limit")),
-        "multiplier_units": str(int(rule.multiplier * 10000)),
-        "billing_factor": str(2 if grant.traffic_mode == TrafficMode.TWOWAY else 1),
-        "traffic_direction": rule.traffic_direction,
+        "ip_limit": str(effective(grant, "ip_limit")),
+        "ip_filter": effective(grant, "ip_filter"),
+        "connection_limit": str(effective(grant, "connection_limit")),
+        "multiplier_units": str(int(effective(grant, "multiplier") * 10000)),
+        "traffic_direction": effective(grant, "traffic_direction"),
         "monthly_reset": period.is_reset,
         "reset_day": period.reset_day,
         "reset_sequence": (usage.reset_sequence or "0") if usage else "0",

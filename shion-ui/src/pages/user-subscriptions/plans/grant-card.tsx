@@ -1,53 +1,31 @@
-import {
-  ArrowRight01Icon as ArrowRight,
-  PencilIcon as Pencil,
-  Unlink01Icon as Unlink,
-} from '@hugeicons/core-free-icons';
+import { ArrowRight01Icon as ArrowRight } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { type ReactNode, useId } from 'react';
-import type { DirectBinding } from '@/apis/plans';
 import { Tag } from '@/components/display/cells';
 import { CountryFlag } from '@/components/display/country-flag';
-import { ConfirmPopover } from '@/components/feedback/confirm-popover';
 import { Button, ButtonLink } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import { SourceBindings } from '@/pages/user-subscriptions/plans/source-bindings';
 import { QuotaBar } from '@/pages/user-subscriptions/plans/user-plans';
-import type { SubscriberPanelActions } from '@/pages/user-subscriptions/subscriber-panel';
-import { type InboundUsage, limitLabel, modeLabel, type PlanInbound, type TrafficMode } from '@/services/plans/model';
+import { type InboundUsage, limitFacts, limitLabel } from '@/services/plans/model';
 import type { InboundOption } from '@/services/xray/generate';
 import { protocolLabels } from '@/services/xray/model';
 import { formatDate, formatGiB } from '@/utils/format';
 
 export type GrantEntry = {
-  /** 同一入站不会同时来自套餐和直绑，来源前缀只用于稳定 key。 */
   id: string;
   key: string;
   option: InboundOption | undefined;
-  binding: DirectBinding | null;
-  /** 授权来源名称：套餐名或「直绑」。 */
   source: string;
-  usage: Pick<InboundUsage, 'available' | 'billed' | 'limit' | 'ratio' | 'up' | 'down' | 'connections' | 'nextReset'>;
-  /** 生效规则：套餐入站已合并用户覆盖。 */
-  rule: PlanInbound;
-  mode: TrafficMode;
+  usage: InboundUsage;
+  rule: InboundUsage['rule'];
   period: {
     enabled: boolean;
     expires_at: string;
     is_reset: boolean;
     reset_day: number;
   };
-};
-const directionLabels = {
-  total: '上传 + 下载',
-  upload: '仅上传',
-  download: '仅下载',
-};
-const filterLabels = {
-  off: '关闭',
-  allow: '白名单',
-  deny: '黑名单',
 };
 const longDate = (value: string | number) =>
   formatDate(value, {
@@ -80,7 +58,7 @@ function FlagWell({ option, size = 'md' }: { option: InboundOption | undefined; 
 /** 入站授权卡片：只保留服务器、入站、来源和用量；整张卡片打开详情。 */
 export function GrantCard({ entry, onOpen }: { entry: GrantEntry; onOpen: () => void }) {
   const titleId = useId();
-  const { key, option, binding, usage, period } = entry;
+  const { key, option, usage, period } = entry;
   const name = option ? `${option.serverName} / ${option.tag}` : key;
   return (
     <article
@@ -110,7 +88,6 @@ export function GrantCard({ entry, onOpen }: { entry: GrantEntry; onOpen: () => 
           </p>
         </div>
         {!period.enabled && <Tag>已暂停</Tag>}
-        {binding ? <Tag tint="violet">直绑</Tag> : <Tag>套餐</Tag>}
         <HugeiconsIcon
           icon={ArrowRight}
           className="size-3.5 shrink-0 text-fg-4 transition-transform duration-150 group-hover/grant:translate-x-0.5 group-hover/grant:text-fg-2 motion-reduce:transition-none"
@@ -149,29 +126,20 @@ function Fact({ label, value, wide, action }: { label: string; value: string; wi
   );
 }
 
-/**
- * 入站授权详情：用量 → 信息列表（来源与操作、有效期、规则、来源名单、已绑定 IP）；
- * 直绑的编辑 / 解除与套餐入站的管理入口都在「授权来源」一行，底部只有关闭。
- */
 export function GrantDialog({
   open,
   entry,
   userId,
-  pending,
-  actions,
   onClose,
 }: {
   open: boolean;
   entry: GrantEntry;
   userId: string;
-  pending: boolean;
-  actions: SubscriberPanelActions;
   onClose: () => void;
 }) {
-  const { key, option, binding, usage, rule, mode, period } = entry;
+  const { key, option, usage, rule, period } = entry;
   const name = option ? `${option.serverName} / ${option.tag}` : key;
   const filter = rule.ip_filter;
-  const entries = filter.entries.filter(Boolean);
   const reset = period.is_reset
     ? `每月 ${period.reset_day} 日${usage.nextReset ? ` · 下次 ${monthDay(usage.nextReset)}` : ''}`
     : '不重置';
@@ -242,65 +210,18 @@ export function GrantDialog({
         <Fact
           wide
           label="授权来源"
-          value={binding ? '直绑入站' : `套餐 · ${entry.source}`}
+          value={entry.source}
           action={
-            binding ? (
-              <>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  className="text-fg-2"
-                  disabled={pending}
-                  onClick={() => {
-                    onClose();
-                    actions.onEditBinding(binding);
-                  }}
-                >
-                  <HugeiconsIcon aria-hidden="true" icon={Pencil} />
-                  编辑
-                </Button>
-                <ConfirmPopover
-                  title="解除直绑入站？"
-                  description="撤销此入站授权和旧外链，保留历史计费。"
-                  confirmText="解除"
-                  variant="destructive"
-                  onConfirm={() => actions.onRemoveBinding(binding)}
-                  trigger={
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      className="text-fg-2 hover:bg-rose/10 hover:text-rose"
-                      disabled={pending}
-                    >
-                      <HugeiconsIcon aria-hidden="true" icon={Unlink} />
-                      解除
-                    </Button>
-                  }
-                />
-              </>
-            ) : (
-              <ButtonLink to="/plans" variant="ghost" size="xs" className="text-fg-2" onClick={onClose}>
-                管理套餐入站
-              </ButtonLink>
-            )
+            <ButtonLink to="/plans" variant="ghost" size="xs" className="text-fg-2" onClick={onClose}>
+              管理套餐入站
+            </ButtonLink>
           }
         />
         <Fact label="有效期至" value={`${longDate(period.expires_at)}${period.enabled ? '' : ' · 已暂停'}`} />
         <Fact label="流量重置" value={reset} />
-        <Fact label="限速" value={rule.speed_limit_mbps ? `${rule.speed_limit_mbps} Mbps` : '不限'} />
-        <Fact
-          label="计费方式"
-          value={`${directionLabels[rule.traffic_direction ?? 'total']} · ${modeLabel(mode)} · ×${rule.multiplier}`}
-        />
-        <Fact
-          wide
-          label="来源名单"
-          value={
-            filter.mode === 'off'
-              ? filterLabels.off
-              : `${filterLabels[filter.mode]} · ${entries.join('、') || '无条目'}`
-          }
-        />
+        {limitFacts(usage).map(({ key, label, value }) => (
+          <Fact key={key} label={label} value={value} wide={key === 'ip_filter'} />
+        ))}
         {option ? (
           <SourceBindings user={userId} inbound={key} limit={rule.ip_limit} filter={filter} />
         ) : (

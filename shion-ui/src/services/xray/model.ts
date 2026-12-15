@@ -182,7 +182,7 @@ export function supportsFlow(protocol: InboundProtocol | OutboundProtocol, netwo
 }
 
 export function clientSecretLabel(protocol: InboundProtocol | OutboundProtocol) {
-  if (protocol === 'trojan' || protocol === 'shadowsocks') return '密码';
+  if (['trojan', 'shadowsocks', 'socks', 'http'].includes(protocol)) return '密码';
   if (protocol === 'hysteria') return '认证密码';
   return 'UUID';
 }

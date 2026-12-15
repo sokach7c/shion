@@ -5,8 +5,6 @@
 export const actionLabels: Record<string, string> = {
   'auth.login': '登录账号',
   'auth.logout': '退出登录',
-  'setup.initialize': '初始化系统',
-  'setup.restore': '从备份恢复系统',
 
   'profile.update': '修改个人资料',
   'profile.password.update': '修改本人密码',
@@ -72,6 +70,10 @@ export const actionLabels: Record<string, string> = {
   'certificates.providers.update': '修改 DNS 凭据',
   'certificates.providers.delete': '删除 DNS 凭据',
 
+  'shared_files.create': '创建共享配置文件',
+  'shared_files.update': '修改共享配置文件',
+  'shared_files.delete': '删除共享配置文件',
+  'shared_files.directory.update': '批量切换共享目录可见性',
   'plans.create': '创建套餐',
   'plans.update': '修改套餐',
   'plans.patch': '更新套餐标记',
@@ -81,8 +83,6 @@ export const actionLabels: Record<string, string> = {
   'plans.assignments.renew': '续期用户套餐',
   'plans.assignments.usage.reset': '重置套餐用量',
   'plans.assignments.delete': '移除用户套餐',
-  'plans.users.inbounds.update': '配置用户直绑入站',
-  'plans.users.inbounds.remove': '移除用户直绑入站',
   'plans.users.credentials.rotate': '轮转用户代理凭据',
   'plans.users.source_ips.release': '解绑用户来源 IP',
   'plans.users.subscription.reset_link': '重置用户订阅链接',
@@ -156,13 +156,13 @@ export function actionLabel(action: string, details?: Record<string, unknown> | 
 }
 
 export const resourceLabels: Record<string, string> = {
-  setup: '系统初始化',
   sessions: '认证会话',
   users: '账号',
   clients: '客户端',
   'fake-sites': '伪装网站',
   'external-nodes': '外部入站',
   certificates: '证书',
+  'shared-files': '共享配置',
   plans: '套餐与订阅',
   my: '个人订阅',
   clash: 'Clash 配置',
@@ -195,6 +195,7 @@ const actionGroupLabels: Record<string, string> = {
   fake_sites: '伪装网站',
   external_nodes: '外部入站',
   certificates: '证书管理',
+  shared_files: '共享配置',
   plans: '套餐与用户订阅',
   my_subscription: '个人订阅',
   clash: 'Clash 配置',

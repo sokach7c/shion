@@ -65,6 +65,16 @@ export function useClientActions({
   }
 
   async function toggleEnabled(server: Client) {
+    if (
+      server.enabled &&
+      !(await confirmDialog({
+        title: `停用 ${server.name} 的接入？`,
+        description: '停用后，Agent 将断开与主控的连接，无法上报状态或接收操作。',
+        confirmText: '停用接入',
+        variant: 'destructive',
+      }))
+    )
+      return;
     await clientActions.setEnabled(server.id, !server.enabled);
     toast.success(server.enabled ? '已停用接入' : '已启用接入');
   }

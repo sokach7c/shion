@@ -8,7 +8,7 @@ import type { RouteObject } from '@/types/router';
 import { consoleBase } from '@/utils/base-path';
 import { CheckingSession, LayoutErrorBoundary, lazyLoad, RootErrorBoundary, SessionGate } from './components';
 import type { GuardFallback } from './loaders';
-import { authLoader, guestLoader, permissionLoader, setupLoader } from './loaders';
+import { authLoader, guestLoader, permissionLoader } from './loaders';
 import routes, { userRoutes } from './routes';
 
 /**
@@ -28,16 +28,6 @@ function withPermissionLoaders(list: RouteObject[], fallback: GuardFallback = 'f
 }
 
 const tree: RouteObject[] = [
-  {
-    path: '/setup',
-    loader: setupLoader,
-    hydrateFallbackElement: <CheckingSession />,
-    errorElement: <RootErrorBoundary />,
-    element: lazyLoad(
-      lazy(() => import('@/pages/setup')),
-      'screen',
-    ),
-  },
   {
     path: '/login',
     loader: guestLoader,

@@ -34,7 +34,7 @@ from app.services.plans.authorization import PlansAuthorizationProvider
 from app.services.plans.service import PlanResources
 from app.services.subscription.personal import SubscriptionResources
 from app.services.subscription.short_links import require_origin as link_origin
-from app.services.system import access, history, initialization, notifications, setup
+from app.services.system import access, history, initialization, notifications
 from app.services.system import backups as backup_service
 from app.services.system import geodata as geodata_service
 from app.services.system.access import AccessState
@@ -84,10 +84,9 @@ class RuntimeState:
     plans: PlanResources
     subscription: SubscriptionResources
     clash: ClashState
-    setup_lock: asyncio.Lock
 
 
-def build_resources(config: AppConfig, database: Database, *, configured_secret_key: str | None = None) -> RuntimeState:
+def build_resources(config: AppConfig, database: Database) -> RuntimeState:
     tasks = TaskState(database)
     security = SecurityState(database)
     listener = ListenerState(config)
@@ -152,27 +151,18 @@ def build_resources(config: AppConfig, database: Database, *, configured_secret_
         sites,
         WarpState(database, clients, tasks, xray),
         ToolState(database, clients, xray),
-        BackupState(
-            database,
-            config,
-            tasks,
-            sites.repo_lock,
-            configured_secret_key=configured_secret_key or config.auth.secret_key,
-        ),
+        BackupState(database, config, tasks, sites.repo_lock),
         plans,
         subscription,
         clash,
-        asyncio.Lock(),
     )
 
 
-async def start_resources(state: RuntimeState) -> bool:
+async def start_resources(state: RuntimeState) -> None:
     await initialization.initialize(state.database, port=state.listener.config.server.port)
     await turnstile.initialize(state.database)
     await state.security.initialize()
     await auth_service.initialize(state.auth)
-    initialized = await auth_service.is_initialized(state.database)
-    setup.prepare_token(state.database.data_dir, initialized)
     await access.restore(state.access)
     await state.tasks.recover()
     await certificate_service.recover(state.certificates)
@@ -200,7 +190,6 @@ async def start_resources(state: RuntimeState) -> bool:
     state.scheduler.every(evaluate_alerts, 15, "alerts.evaluate")
     await state.transport.start()
     state.scheduler.start()
-    return initialized
 
 
 async def close_resources(state: RuntimeState) -> None:

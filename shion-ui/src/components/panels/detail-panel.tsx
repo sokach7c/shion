@@ -41,14 +41,14 @@ export function DetailPanel({
       className="sheet-in fixed inset-y-0 right-0 z-40 flex w-full flex-col overflow-hidden bg-overlay shadow-modal sm:inset-y-2 sm:right-2 sm:w-[480px] sm:rounded-card"
     >
       <div className="flex h-12 shrink-0 items-center gap-1 px-3 shadow-[inset_0_-1px_0_var(--line-subtle)]">
-        <IconButton label="上一条" title="上一条 (K)" onClick={onPrev} disabled={index <= 0}>
+        <IconButton label="上一条" title="上一条 (K)" onClick={onPrev} disabled={index === 0 || !total}>
           <HugeiconsIcon aria-hidden="true" icon={ChevronUp} strokeWidth={1.5} />
         </IconButton>
         <IconButton label="下一条" title="下一条 (J)" onClick={onNext} disabled={index >= total - 1}>
           <HugeiconsIcon aria-hidden="true" icon={ChevronDown} strokeWidth={1.5} />
         </IconButton>
         <span className="ml-1 text-13 text-fg-3 tnum">
-          {index + 1} / {total}
+          {index < 0 ? '—' : index + 1} / {total}
         </span>
         <div className="ml-auto flex items-center gap-1">
           {actions}

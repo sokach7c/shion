@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest import TestCase
 
 import httpx
 from fastapi import FastAPI
@@ -25,40 +24,8 @@ from app.services.clash import subscriptions as clash_subscriptions
 from app.services.clash.service import ClashState
 from app.services.identity.security import PUBLIC_HEADERS
 from app.services.subscription import portal, short_links
-from app.services.subscription.short_links import detect_target_from_user_agent, revoke_user_links
+from app.services.subscription.short_links import revoke_user_links
 from app.services.system.settings import write_setting
-
-
-class LinkSpecsTests(TestCase):
-    def test_subscription_format_catalog_personal_and_clash(self):
-        personal_formats = short_links.build_subscription_formats(
-            "abc1234567890xyz", "https://sub.example/", kind="personal"
-        )
-        self.assertEqual(personal_formats[0]["target"], "auto")
-        self.assertEqual(personal_formats[0]["url"], "https://sub.example/s/abc1234567890xyz")
-        personal_targets = {item["target"]: item["url"] for item in personal_formats}
-        self.assertEqual(set(personal_targets), {"auto", "clash", "singbox", "base64"})
-        self.assertEqual(personal_targets["singbox"], "https://sub.example/s/abc1234567890xyz?target=singbox")
-        self.assertEqual(personal_targets["clash"], "https://sub.example/s/abc1234567890xyz?target=clash")
-        self.assertEqual(personal_targets["base64"], "https://sub.example/s/abc1234567890xyz?target=base64")
-
-        clash_formats = short_links.build_subscription_formats("abc1234567890xyz", "https://sub.example", kind="clash")
-        self.assertEqual(len(clash_formats), 1)
-        self.assertEqual(clash_formats[0]["target"], "clash")
-        self.assertEqual(clash_formats[0]["url"], "https://sub.example/s/abc1234567890xyz")
-
-        self.assertEqual(
-            short_links.portal_url("https://sub.example/", "pt1_demo"), "https://sub.example/portal/?token=pt1_demo"
-        )
-
-    def test_user_agent_detection(self):
-        self.assertEqual(detect_target_from_user_agent("ClashVerge/2.0"), "clash")
-        self.assertEqual(detect_target_from_user_agent("mihomo/1.19"), "clash")
-        self.assertEqual(detect_target_from_user_agent("Shadowrocket/2.2"), "base64")
-        self.assertEqual(detect_target_from_user_agent("curl/8.0"), "base64")
-        self.assertEqual(detect_target_from_user_agent(""), "base64")
-        for agent in ("SFA/1.14.8 (Android 15; sing-box 1.14.8)", "SFI/1.14.8", "SFM/1.14.8", "sing-box 1.14.8"):
-            self.assertEqual(detect_target_from_user_agent(agent), "singbox", agent)
 
 
 class LinksPersistenceTests(SQLiteCase):

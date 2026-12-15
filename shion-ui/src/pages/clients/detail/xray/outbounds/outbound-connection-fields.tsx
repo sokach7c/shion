@@ -84,7 +84,9 @@ export function OutboundConnectionFields({
             <Row label="流控">
               <SelectMenu
                 value={draft.flow || 'none'}
-                onChange={(value) => set({ flow: value === 'none' ? '' : (value as Flow) })}
+                onChange={(value) =>
+                  set(value === 'none' ? { flow: '' } : { flow: value as Flow, mux: { ...draft.mux, enabled: false } })
+                }
                 options={[
                   { value: 'none', label: '无流控' },
                   { value: 'xtls-rprx-vision', label: 'Vision' },

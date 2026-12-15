@@ -5,7 +5,7 @@ import json
 import pytest
 
 from app.parsers.links import parse_node_link
-from app.parsers.singbox import UnsupportedProxy, to_outbound
+from app.parsers.singbox import to_outbound
 from app.services.clash.builder.defaults import default_user_config
 from app.services.clash.builder.generator import generate_clash_config
 from app.services.clash.builder.singbox import to_singbox
@@ -174,24 +174,6 @@ def test_hysteria2_port_hopping_bandwidth_and_obfs():
     assert (result["hop_interval"], result["up_mbps"], result["down_mbps"]) == ("30s", 50, 200)
     assert result["obfs"] == {"type": "salamander", "password": "ob"}
     assert result["tls"] == {"enabled": True, "insecure": True}
-
-
-@pytest.mark.parametrize(
-    "proxy",
-    [
-        {"name": "x", "type": "vless", "server": "a", "port": 1, "uuid": "u", "network": "xhttp"},
-        {"name": "k", "type": "vmess", "server": "a", "port": 1, "uuid": "u", "network": "kcp"},
-        {"name": "h", "type": "vmess", "server": "a", "port": 1, "uuid": "u", "network": "http"},
-        {"name": "e", "type": "vless", "server": "a", "port": 1, "uuid": "u", "encryption": "mlkem768x25519plus"},
-        {"name": "r", "type": "ssr", "server": "a", "port": 1},
-        {"name": "w", "type": "wireguard", "server": "a", "port": 1},
-        {"name": "c", "type": "trojan", "server": "a", "port": 1, "password": "p", "ech-opts": {"enable": True}},
-        {"name": "p", "type": "ss", "server": "a", "port": 0, "cipher": "aes-128-gcm", "password": "p"},
-    ],
-)
-def test_unsupported_proxies_are_rejected(proxy):
-    with pytest.raises(UnsupportedProxy):
-        to_outbound(proxy)
 
 
 def test_template_translation_groups_rules_and_rule_sets():

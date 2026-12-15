@@ -21,6 +21,7 @@ export function RelayForwardsField({
   options,
   loading = false,
   error = false,
+  onRetry,
   value,
   ipLimit,
   ipFilter,
@@ -30,6 +31,7 @@ export function RelayForwardsField({
   options: RelayForwardOption[];
   loading?: boolean;
   error?: boolean;
+  onRetry: () => void;
   value: RelayForwardRef[];
   ipLimit?: number | null;
   ipFilter?: IPFilter | null;
@@ -41,7 +43,7 @@ export function RelayForwardsField({
   const unresolved = value.filter((ref) => !availableKeys.has(refKey(ref)));
   const stale = loading || error ? [] : unresolved;
 
-  if (!available.length && !unresolved.length) return null;
+  if (!error && !available.length && !unresolved.length) return null;
 
   const toggle = (ref: RelayForwardRef) => {
     const key = refKey(ref);
@@ -123,7 +125,12 @@ export function RelayForwardsField({
           })}
         </div>
         {error ? (
-          <p className="text-11 text-amber">中转入口目录加载失败，当前保留已选引用；刷新后可继续调整。</p>
+          <p className="text-11 text-amber">
+            中转入口目录加载失败，当前保留已选引用；刷新后可继续调整。
+            <button type="button" className="ml-2 underline" onClick={onRetry}>
+              重试
+            </button>
+          </p>
         ) : (
           <p className="text-11 text-fg-3">
             {value.length > 0

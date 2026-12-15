@@ -33,7 +33,7 @@ import { useClientActions } from '@/pages/clients/use-client-actions';
 import type { AlertEvent } from '@/services/alerts/model';
 import { firingAlertsQuery } from '@/services/alerts/queries';
 import { bestPing, daysLeft, isReporting, monthlyUsd, statusMeta, usageRatio } from '@/services/clients/display';
-import { type Client, type ClientStatus, groupsOf } from '@/services/clients/model';
+import { type Client, type ClientAsset, type ClientStatus, groupsOf } from '@/services/clients/model';
 import { useLiveClientsState } from '@/services/clients/queries';
 import { queryKeys } from '@/services/query-keys';
 import { formatGiB } from '@/utils/format';
@@ -105,42 +105,44 @@ export default function ClientManagementPage() {
   const [group, setGroup] = useState<GroupFilter>(null);
   const [sort, setSort] = useState<SortKey>('default');
 
+  const [favorites, setFavorites] = useState(false);
   const needle = query.trim().toLowerCase();
-  const rows = sortClients(
-    list.filter(
-      (server) =>
-        (status === 'all' || server.status === status) &&
-        (group === null || server.group === group) &&
-        (!needle ||
-          [
-            server.name,
-            server.group,
-            server.hostname,
-            server.ip,
-            server.showIpv6 ? server.ipv6 : '',
-            server.provider,
-            server.city,
-            server.os,
-            server.country,
-            server.city,
-            server.routeInfo,
-            server.notes,
-            ...server.tags,
-          ]
-            .join(' ')
-            .toLowerCase()
-            .includes(needle)),
-    ),
-    sort,
-  );
+  const matches = (server: ClientAsset) =>
+    (!favorites || server.isFavorite) &&
+    (status === 'all' || server.status === status) &&
+    (group === null || server.group === group) &&
+    (!needle ||
+      [
+        server.name,
+        server.group,
+        server.hostname,
+        server.ip,
+        server.showIpv6 ? server.ipv6 : '',
+        server.provider,
+        server.city,
+        server.os,
+        server.country,
+        server.routeInfo,
+        server.notes,
+        ...server.tags,
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(needle));
+  const rows = sortClients(list.filter(matches), sort);
   const latestAgent = useAgentReleases().data?.latest_version ?? null;
   const upgradableCount = latestAgent
     ? list.filter((server) => agentUpgradable(server.agentVersion, latestAgent)).length
     : 0;
   const panel = useDetailPanel(rows, (server: Client) => server.id);
   // 批量升级只作用于当前筛选后的客户端。
-  const batch = useBatchUpgrade(rows, latestAgent);
-  const actions = useClientActions({ onCreated: panel.open });
+  const batch = useBatchUpgrade(rows, list, latestAgent);
+  const actions = useClientActions({
+    onCreated: (id) => {
+      const created = queryClient.getQueryData<ClientAsset[]>(queryKeys.clients.all)?.find((row) => row.id === id);
+      if (created && matches(created)) panel.open(id);
+    },
+  });
   // 进行中的监控告警按客户端归组，卡片据此显示告警状态；读取失败时不显示，不当作无告警处理。
   const firing = useQuery({ ...firingAlertsQuery(), refetchInterval: 30_000 });
   const alertsByClient = new Map<string, AlertEvent[]>();
@@ -173,7 +175,7 @@ export default function ClientManagementPage() {
       ? [{ key: UNGROUPED, label: '未分组', count: list.filter((server) => !server.group).length }]
       : []),
   ];
-  const filtered = status !== 'all' || group !== null || Boolean(needle);
+  const filtered = favorites || status !== 'all' || group !== null || Boolean(needle);
   const notices = [
     expiring > 0 && `${expiring} 台 30 天内到期`,
     offline > 0 && `${offline} 台离线或停用`,
@@ -225,6 +227,7 @@ export default function ClientManagementPage() {
     })),
   ];
   const clearFilters = () => {
+    setFavorites(false);
     setQuery('');
     setStatus('all');
     setGroup(null);
@@ -240,7 +243,7 @@ export default function ClientManagementPage() {
           <Button
             variant="outline"
             className="pl-2"
-            disabled={batch.active || !rows.length}
+            disabled={batch.active || !batch.eligible}
             onClick={batch.start}
             title={latestAgent ? '勾选客户端后批量升级 Agent' : '尚未取得已验证的 Agent 版本'}
           >
@@ -305,7 +308,15 @@ export default function ClientManagementPage() {
       }
     >
       <div className="mt-1 flex flex-col gap-4">
-        {!batch.active && <AgentUpdateNotice clients={list} onBatch={batch.start} />}
+        {!batch.active && (
+          <AgentUpdateNotice
+            clients={list}
+            onBatch={() => {
+              clearFilters();
+              batch.start();
+            }}
+          />
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <TableSearch
             value={query}
@@ -314,6 +325,14 @@ export default function ClientManagementPage() {
             placeholder="搜索名称、IP、地区…"
             clearLabel="清除搜索"
           />
+          <button
+            type="button"
+            className={cn(toolbarChipClass, favorites && 'bg-selected text-accent-text')}
+            aria-pressed={favorites}
+            onClick={() => setFavorites(!favorites)}
+          >
+            仅看收藏
+          </button>
           <Menu
             entries={statusEntries}
             width={184}

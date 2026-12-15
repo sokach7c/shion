@@ -13,7 +13,7 @@ from typing import Any
 
 from loguru import logger
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import func, select, update
+from sqlalchemy import func, inspect, select, update
 
 from app.common.errors import Conflict, Forbidden, ServiceError, Unauthorized
 from app.common.permissions import permissions_for
@@ -23,11 +23,9 @@ from app.core.passwords import hash_password, verify_password
 from app.models import AuthSession, User
 from app.models.base import utc_now
 from app.schemas.config import AuthConfig
-from app.schemas.persistent_settings import AccessSetting
 from app.services.identity import turnstile
 from app.services.identity.security import SecurityState
 from app.services.identity.users import public_user
-from app.services.system import access, settings
 from app.services.system.tasks import TaskState
 
 
@@ -55,73 +53,45 @@ async def cleanup_sessions(state: AuthState, payload):
     return {"message": "过期会话已清理"}
 
 
-async def is_initialized(db: Database) -> bool:
-    async with db.session() as session:
-        return await session.scalar(select(User.id).where(User.builtin.is_(True))) is not None
-
-
 async def initialize(state: AuthState) -> None:
     state.dummy_hash = await asyncio.to_thread(hash_password, secrets.token_urlsafe(24))
-
-
-async def create_builtin_admin(
-    state: AuthState,
-    *,
-    username: str = "admin",
-    password: str,
-    initial_access: AccessSetting | None = None,
-    nickname: str = "超级管理员",
-    email: str = "",
-    phone: str = "",
-) -> tuple[str, dict[str, Any]]:
-    hashed = await asyncio.to_thread(hash_password, password)
-    now = time.time()
-    expires = int(now + state.config.token_ttl.total_seconds())
-    session_token = "ss1_" + secrets.token_urlsafe(32)
-    async with state.database.session(write=True, lock_key=("setup", "default")) as session:
+    # Serialize first boot with user writes, including across database connections.
+    async with state.database.session(write=True) as session:
         if await session.scalar(select(User.id).where(User.builtin.is_(True))) is not None:
-            raise Conflict("系统已完成初始化，请直接登录", code="already_initialized")
-        if initial_access is not None:
-            await settings.write_in_session(session, access.KEY, initial_access)
-        user = User(
-            username=username,
-            nickname=nickname or username,
-            email=email,
-            phone=phone,
-            password_hash=hashed,
-            role="admin",
-            builtin=True,
-            enabled=True,
-            login_enabled=True,
-            last_login_at=utc_now(),
+            return
+        if await session.scalar(select(User.id).where(func.lower(User.username) == "admin")) is not None:
+            raise ConfigError("用户名 admin 已被其他账号占用，无法自动创建内置管理员")
+        password = strong_password()
+        session.add(
+            User(
+                username="admin",
+                nickname="超级管理员",
+                password_hash=await asyncio.to_thread(hash_password, password),
+                role="admin",
+                builtin=True,
+                enabled=True,
+                login_enabled=True,
+            )
         )
-        session.add(user)
-        await session.flush()
-        login_session = AuthSession(token=session_token, user_id=user.id, expires_at=expires, scope="console")
-        session.add(login_session)
-        await session.flush()
-        await session.refresh(user)
-        data = public_user(user).model_dump(mode="json")
-    return session_token, {
-        "session_id": login_session.id,
-        "csrf_token": csrf_token(state, session_token),
-        "expires_at": datetime.fromtimestamp(expires, UTC).isoformat(),
-        "user": data,
-        "permissions": permissions_for(data["role"]),
-    }
+    logger.bind(credential="initial_admin").info("已创建内置管理员，登录账号：admin，初始密码：{}", password)
 
 
 async def reset_admin(db: Database) -> None:
-    password = strong_password()
-    hashed = await asyncio.to_thread(hash_password, password)
+    missing = "未找到内置管理员，请先启动主控以自动创建管理员账号"
+    if db.sqlite_path is not None and not db.sqlite_path.is_file():
+        raise ConfigError(missing)
     async with db.session(write=True, lock_key=("default", "portal")) as session:
+        if not await session.run_sync(lambda sync: inspect(sync.connection()).has_table("users")):
+            raise ConfigError(missing)
         user = await session.scalar(select(User).where(User.builtin.is_(True)))
         if user is None:
-            raise ConfigError("管理员账号尚未初始化，请先访问初始化页面完成配置")
+            raise ConfigError(missing)
+        password = strong_password()
+        hashed = await asyncio.to_thread(hash_password, password)
         user.password_hash = hashed
         username = user.username
         await session.execute(sql_delete(AuthSession).where(AuthSession.user_id == user.id))
-    logger.bind(credential=True).info("已重置管理员账号 {}，密码：{}", username, password)
+    logger.bind(credential="reset_admin").info("已重置管理员账号 {}，密码：{}", username, password)
 
 
 async def login(
@@ -198,8 +168,6 @@ async def _login(state: AuthState, username: str, password: str, now: float, pre
 async def verify(state: AuthState, token: str, scope: str = "console") -> dict[str, Any]:
     """校验 Cookie 中的随机凭据；数据库只存摘要，权限始终读取当前账号。"""
     if not re.fullmatch(r"ss1_[A-Za-z0-9_-]{43}", token):
-        if scope == "console" and not await is_initialized(state.database):
-            raise Unauthorized("系统尚未初始化", code="setup_required")
         raise Unauthorized("请先登录")
     async with state.database.session() as session:
         row = (
@@ -210,8 +178,6 @@ async def verify(state: AuthState, token: str, scope: str = "console") -> dict[s
             )
         ).one_or_none()
         if row is None:
-            if scope == "console" and await session.scalar(select(User.id).where(User.builtin.is_(True))) is None:
-                raise Unauthorized("系统尚未初始化", code="setup_required")
             raise Unauthorized("请先登录")
         login_session, user = row
         if login_session.scope != scope or (

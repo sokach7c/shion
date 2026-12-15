@@ -53,6 +53,7 @@ import type { Client } from '@/services/clients/model';
 import { segmentAverages } from '@/services/clients/monitoring';
 import { useClientHistory } from '@/services/clients/queries';
 import { formatDuration } from '@/services/tasks/model';
+import { useXrayStore } from '@/services/xray/store';
 import { copyText } from '@/utils/clipboard';
 import { formatBitRate, formatDate, formatGiB } from '@/utils/format';
 
@@ -228,6 +229,7 @@ export function ClientCard({
   const days = daysLeft(server.expiresAt);
   const expiry = expiryTint(days);
   const upgradable = agentUpgradable(server.agentVersion, latestAgent);
+  const hasDraft = useXrayStore((state) => !!state.drafts[server.id]);
   const [upgrading, setUpgrading] = useState(false);
   return (
     <article
@@ -285,6 +287,7 @@ export function ClientCard({
             </h2>
             {/* 收藏、状态与操作按钮同一行垂直居中；负外边距保持名称行高度不变。 */}
             <div className="-my-1.5 -mr-1 ml-auto flex shrink-0 items-center gap-0.5">
+              {hasDraft && <span className="text-11 text-amber">有草稿</span>}
               {selection ? <SelectionNote selection={selection} /> : <ClientFavorite client={server} />}
               <span className="px-1.5">
                 <ClientStatusLabel status={server.status} />
@@ -403,7 +406,14 @@ export function ClientCard({
         </div>
       </header>
       {alerts.length > 0 && <AlertStrip alerts={alerts} />}
-      {upgrading && <AgentUpgradeDialog id={server.id} name={server.name} onClose={() => setUpgrading(false)} />}
+      {upgrading && (
+        <AgentUpgradeDialog
+          online={server.online && server.enabled}
+          id={server.id}
+          name={server.name}
+          onClose={() => setUpgrading(false)}
+        />
+      )}
 
       <div className={cn('mt-3 transition-opacity', (offline || !server.enabled) && 'opacity-55')}>
         <ServerMetrics server={server} />

@@ -8,8 +8,6 @@ import {
   renewUserPlanApi,
   resetUserPlanUsageApi,
   savePlanApi,
-  setUserPlanEnabledApi,
-  unassignUserPlanApi,
   updatePlanApi,
 } from '@/apis/plans';
 import { queryClient } from '@/lib/query-client';
@@ -35,45 +33,48 @@ export function useRelayForwards(enabled = true) {
 
 /** 套餐、用户、关联与授权状态。页面入口传 `poll` 轮询，子组件只订阅缓存。 */
 export function usePlans(poll?: number) {
-  const query = useQuery({ ...plansQuery, refetchInterval: poll ?? false });
+  const query = useQuery({
+    ...plansQuery,
+    refetchInterval: () => {
+      if (!poll) return false;
+      return Date.now() < confirmUntil ? 2500 : poll;
+    },
+    refetchIntervalInBackground: false,
+  });
   return { query, data: query.data ?? empty };
 }
 
-const refresh = () => queryClient.invalidateQueries({ queryKey: queryKeys.plans.all });
+let confirmUntil = 0;
+export function refreshPlans() {
+  confirmUntil = Date.now() + 10_000;
+  return queryClient.invalidateQueries({ queryKey: queryKeys.plans.all, exact: true });
+}
 
 /** 套餐与用户关联写操作：调用接口后刷新套餐查询缓存。 */
 export const planActions: PlanActions = {
   savePlan: async (id, payload, expectedUpdatedAt) => {
     const result = await savePlanApi(id, id ? { ...payload, expected_updated_at: expectedUpdatedAt } : payload);
-    await refresh();
+    await refreshPlans();
     return result.id;
   },
   patchPlan: async (id, payload, expectedUpdatedAt) => {
     await updatePlanApi(id, { ...payload, expected_updated_at: expectedUpdatedAt });
-    await refresh();
+    await refreshPlans();
   },
   removePlan: async (id) => {
     await deletePlanApi(id);
-    await refresh();
+    await refreshPlans();
   },
   assign: async (userId, payload, id) => {
     await assignUserPlanApi(userId, payload, id);
-    await refresh();
-  },
-  setEnabled: async (id, enabled) => {
-    await setUserPlanEnabledApi(id, enabled);
-    await refresh();
+    await refreshPlans();
   },
   renew: async (id, days) => {
     await renewUserPlanApi(id, days);
-    await refresh();
-  },
-  unassign: async (id) => {
-    await unassignUserPlanApi(id);
-    await refresh();
+    await refreshPlans();
   },
   resetUsage: async (id, key) => {
     await resetUserPlanUsageApi(id, key);
-    await refresh();
+    await refreshPlans();
   },
 };

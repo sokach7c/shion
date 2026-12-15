@@ -37,18 +37,63 @@ normalize_route_prefix() {
   printf '%s' "${value%/}"
 }
 
+valid_ipv4() {
+  local IFS=. part
+  local -a parts=()
+  [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  read -r -a parts <<< "$1"
+  ((${#parts[@]} == 4)) || return 1
+  for part in "${parts[@]}"; do
+    ((10#$part >= 0 && 10#$part <= 255)) || return 1
+  done
+}
+
+valid_ipv6() {
+  [[ $1 == *:* && $1 =~ ^[0-9A-Fa-f:]+$ && ${#1} -le 45 ]]
+}
+
+valid_ip() {
+  valid_ipv4 "$1" || valid_ipv6 "$1"
+}
+
+detect_public_ip() {
+  local url raw=''
+  for url in \
+    'https://api4.ipify.org' \
+    'https://ipv4.icanhazip.com' \
+    'https://ifconfig.me/ip' \
+    'https://api64.ipify.org'; do
+    if command -v curl >/dev/null 2>&1; then
+      raw=$(curl -fsS --connect-timeout 2 --max-time 3 "$url" 2>/dev/null || true)
+    elif command -v wget >/dev/null 2>&1; then
+      raw=$(wget -qO- --timeout=3 --tries=1 "$url" 2>/dev/null || true)
+    else
+      return 1
+    fi
+    raw=$(printf '%s' "$raw" | tr -d '[:space:]')
+    if valid_ip "$raw"; then
+      printf '%s' "$raw"
+      return 0
+    fi
+  done
+  return 1
+}
+
 detect_origin() {
-  local port=$1 local_address=''
-  local_address=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
-  if [[ -z $local_address ]] && command -v ipconfig >/dev/null 2>&1; then
-    local_address=$(ipconfig getifaddr en0 2>/dev/null || true)
+  local port=$1 host_address=''
+  host_address=$(detect_public_ip || true)
+  if [[ -z $host_address ]]; then
+    host_address=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
   fi
-  local_address=${local_address:-localhost}
-  [[ $local_address != *:* ]] || local_address="[$local_address]"
+  if [[ -z $host_address ]] && command -v ipconfig >/dev/null 2>&1; then
+    host_address=$(ipconfig getifaddr en0 2>/dev/null || true)
+  fi
+  host_address=${host_address:-localhost}
+  [[ $host_address != *:* ]] || host_address="[$host_address]"
   if [[ $port == 80 ]]; then
-    printf 'http://%s' "$local_address"
+    printf 'http://%s' "$host_address"
   else
-    printf 'http://%s:%s' "$local_address" "$port"
+    printf 'http://%s:%s' "$host_address" "$port"
   fi
 }
 

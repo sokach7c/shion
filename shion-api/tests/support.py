@@ -1,17 +1,13 @@
 """Shared offline fixtures: in-memory ORM sessions and isolated domain states."""
 
 import itertools
-import json
-import subprocess
-import sys
 from contextlib import asynccontextmanager
-from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch
 
-from sqlalchemy import Table, create_engine, event
+from sqlalchemy import Table, create_engine
 from sqlalchemy.orm import Session
 
 from app.core import ids, vault
@@ -102,7 +98,6 @@ class MemoryCase(IsolatedAsyncioTestCase):
             table = model.__table__
             assert isinstance(table, Table)
             table.create(self.engine)
-        self.sessions = []
         self.fail_commit = False
         self.db = Mock(spec=Database)
         self.db.session = self.session
@@ -141,7 +136,6 @@ class MemoryCase(IsolatedAsyncioTestCase):
 
     @asynccontextmanager
     async def session(self, *, write=False, lock_key=None):
-        self.sessions.append((write, lock_key))
         with Session(self.engine, expire_on_commit=False) as session:
             try:
                 yield AsyncSessionAdapter(session)
@@ -198,41 +192,6 @@ class SQLiteCase(IsolatedAsyncioTestCase):
     async def seed_setting(self):
         async with self.db.session(write=True) as session:
             session.add(Setting(key="test", value={"count": 0}))
-
-    def trace(self):
-        statements = []
-
-        def record(conn, cursor, statement, parameters, context, executemany):
-            statements.append(statement)
-
-        event.listen(self.db.engine.sync_engine, "before_cursor_execute", record)
-        self.addCleanup(event.remove, self.db.engine.sync_engine, "before_cursor_execute", record)
-        return statements
-
-
-@cache
-def application_table_names() -> frozenset[str]:
-    """Inspect the real application import graph, independent of test collection.
-
-    Isolated, unmounted domains may define ORM classes in their own tests. They
-    must not change which tables application startup is required to migrate.
-    Importing main in a fresh interpreter also catches models used by registered
-    routes/lifecycle even if somebody forgot to export them from models.__init__.
-    """
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-c",
-            "import json; import app.main; from app.models import Base; print(json.dumps(sorted(Base.metadata.tables)))",
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=20,
-    )
-    return frozenset(json.loads(result.stdout))
 
 
 def production_authorization(case):

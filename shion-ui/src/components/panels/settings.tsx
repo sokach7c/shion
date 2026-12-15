@@ -4,6 +4,7 @@ import { ComposeForm, SubmitKbd } from '@/components/form/compose';
 import { Button } from '@/components/ui/button';
 import { Drawer } from '@/components/ui/drawer';
 import { Switch } from '@/components/ui/switch';
+import { useFormClose } from '@/hooks/use-form-close';
 import { cn } from '@/lib/utils';
 
 /**
@@ -136,6 +137,7 @@ export function SwitchRow({
  * Create / assign / import flows use compose-style dialogs instead (see plan-forms.tsx, import-dialog.tsx).
  */
 export function EditorSheet({
+  draft,
   open,
   wide,
   onOpenChange,
@@ -156,13 +158,12 @@ export function EditorSheet({
   submitLabel: string;
   onSubmit: () => void | Promise<void>;
   children: ReactNode;
+  draft?: unknown;
   /** Wide drawer for two-column editors. */
   wide?: boolean;
 }) {
   const [saving, setSaving] = useState(false);
-  const close = () => {
-    if (!saving) onOpenChange(false);
-  };
+  const close = useFormClose(draft, saving, () => onOpenChange(false));
   const form = (
     <ComposeForm
       onSubmit={async (event) => {
@@ -188,7 +189,7 @@ export function EditorSheet({
             取消
           </Button>
           <Button type="submit" variant="primary" disabled={saving}>
-            {submitLabel}
+            {saving ? '保存中…' : submitLabel}
             <SubmitKbd />
           </Button>
         </div>

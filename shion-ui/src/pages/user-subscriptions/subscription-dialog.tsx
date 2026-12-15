@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
 import { SubscriptionLinkPanel } from '@/features/subscription/links';
 import { type SubscriberRow, subscriberStatusMeta } from '@/pages/user-subscriptions/model';
+import { usePlans } from '@/services/plans/queries';
 import { queryKeys } from '@/services/query-keys';
 import { hueOf, initialsOf } from '@/utils/avatar';
 
@@ -28,36 +29,39 @@ function UserLinks({ uid, available }: { uid: string; available: boolean }) {
       </Notice>
     );
   if (q.isPending) return <LoadingBlock label="正在读取订阅…" className="min-h-40" />;
-  if (q.error)
-    return (
-      <Notice
-        tone="error"
-        title="读取订阅失败"
-        action={
-          <Button size="xs" variant="outline" onClick={() => void q.refetch()}>
-            重试
-          </Button>
-        }
-      >
-        {q.error.message}
-      </Notice>
-    );
   return (
-    <SubscriptionLinkPanel
-      formats={q.data.formats}
-      expiresAt={q.data.links_expires_at}
-      publicUrlConfigured={q.data.public_url_configured}
-      hasPlan={available}
-      readVersion={q.dataUpdatedAt}
-      onRotate={async () => {
-        await resetUserSubscriptionLinkApi(uid);
-        await q.refetch();
-      }}
-      onRenew={async () => {
-        await renewUserSubscriptionLinkApi(uid);
-        await q.refetch();
-      }}
-    />
+    <>
+      {q.error && (
+        <Notice
+          tone="error"
+          title="读取订阅失败"
+          action={
+            <Button size="xs" variant="outline" onClick={() => void q.refetch()}>
+              重试
+            </Button>
+          }
+        >
+          {q.error.message}
+        </Notice>
+      )}
+      {q.data && (
+        <SubscriptionLinkPanel
+          formats={q.data.formats}
+          expiresAt={q.data.links_expires_at}
+          publicUrlConfigured={q.data.public_url_configured}
+          hasPlan={available}
+          readVersion={q.dataUpdatedAt}
+          onRotate={async () => {
+            await resetUserSubscriptionLinkApi(uid);
+            await q.refetch({ throwOnError: true });
+          }}
+          onRenew={async () => {
+            await renewUserSubscriptionLinkApi(uid);
+            await q.refetch({ throwOnError: true });
+          }}
+        />
+      )}
+    </>
   );
 }
 
@@ -74,6 +78,7 @@ export function SubscriptionDialog({
   available: boolean;
   onClose: () => void;
 }) {
+  const { query } = usePlans();
   const { user } = row;
   const status = subscriberStatusMeta[row.status];
   const planned = row.assignment ? (row.plan?.inbounds.length ?? 0) : 0;
@@ -111,11 +116,23 @@ export function SubscriptionDialog({
           </p>
         </div>
         <div className="shrink-0 text-right">
-          <p className="text-20 leading-7 font-semibold tnum">{planned + row.bindings.length}</p>
+          <p className="text-20 leading-7 font-semibold tnum">{planned}</p>
           <p className="text-11 text-fg-3">个授权入站</p>
         </div>
       </div>
-      <UserLinks key={user.id} uid={user.id} available={available} />
+      {query.error && (
+        <Notice
+          tone="error"
+          action={
+            <Button size="xs" variant="outline" onClick={() => void query.refetch()}>
+              重试
+            </Button>
+          }
+        >
+          套餐刷新失败，正在展示上次读取的订阅信息。
+        </Notice>
+      )}
+      {(available || !query.error) && <UserLinks key={user.id} uid={user.id} available={available} />}
     </Dialog>
   );
 }

@@ -198,7 +198,7 @@ export function SubscriptionLinkPanel({
         </div>
 
         {!hasPlan ? (
-          <p className="text-12 text-fg-3">分配套餐或绑定入站后可获取订阅地址。</p>
+          <p className="text-12 text-fg-3">分配套餐后可获取订阅地址。</p>
         ) : (
           expiryText && <p className={expired ? 'text-12 text-rose' : 'text-12 text-fg-3'}>{expiryText}</p>
         )}

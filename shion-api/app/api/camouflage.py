@@ -120,7 +120,7 @@ def _is_root_subscription_path(scope: dict[str, Any], path: str) -> bool:
         return False
     method = scope.get("method", "")
     if method in {"GET", "HEAD"}:
-        if path.startswith("/s/") and len(path.split("/")) == 3:
+        if path.startswith("/f/") or (path.startswith("/s/") and len(path.split("/")) == 3):
             return True
         if path in {"/portal", "/portal/", "/portal/favicon.svg"} or path.startswith("/portal/assets/"):
             return True
@@ -207,7 +207,7 @@ class CamouflageMiddleware:
             if (
                 inner_path == "/_shion_health"
                 or inner_path in {"/portal", "/portal/"}
-                or inner_path.startswith(("/portal/", "/s/"))
+                or inner_path.startswith(("/portal/", "/s/", "/f/"))
             ):
                 await send_not_found(scoped, send)
                 return
@@ -235,7 +235,7 @@ class CamouflageMiddleware:
             await send_not_found(scoped, send)
             return
 
-        # Root subscription short links and anti-probe passwordless portal.
+        # Root subscription short links, shared files and anti-probe passwordless portal.
         if _is_root_subscription_path(scoped, path):
             await serve_masked_public(self.app, scoped, receive, send)
             return

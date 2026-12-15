@@ -102,27 +102,27 @@ export type TargetOption = { value: string; label: string };
 
 export function enabledModules(config: ClashConfig, meta: ClashMeta | undefined): string[] {
   if (Array.isArray(config.enabledGroups)) return config.enabledGroups;
-  return meta?.templateDefaults[config.template ?? 'minimal'] ?? [];
+  return meta?.templateDefaults[config.template ?? 'personal'] ?? [];
 }
 
 /** 新建配置的初始草稿 */
 export function initialConfig(meta: ClashMeta): ClashConfig {
   return {
-    template: 'minimal',
-    appliedTemplateId: 'builtin-minimal',
+    template: 'personal',
+    appliedTemplateId: 'builtin-personal',
     smartNodeMatchingEnabled: true,
     nodeNameFilter: { enabled: false, excludeRegexes: [] },
     sources: [],
     deletedNodeNames: [],
     deletedNodes: [],
-    enabledGroups: meta.templateDefaults.minimal,
-    enabledRules: meta.templateDefaults.minimal,
+    enabledGroups: meta.templateDefaults.personal ?? [],
+    enabledRules: meta.templateDefaults.personal ?? [],
     hiddenProxyGroups: [],
     customRules: [],
     ruleOrder: [],
     customProxyGroups: [],
     customRuleSets: [],
-    builtinRuleEdits: {},
+    builtinRuleEdits: structuredClone(meta.templateRuleEdits.personal ?? {}),
     proxyGroupAdvanced: {},
     proxyGroupAdvancedModeEnabled: false,
     dialerProxyGroups: [],

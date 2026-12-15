@@ -464,6 +464,7 @@ export function FakeSiteBadge({ server }: { server: Client }) {
     refetchInterval: (query) => {
       if (!server.online) return false;
       const current = query.state.data?.site;
+      if (query.state.error) return 30_000;
       const active = Boolean(
         taskRunning || (current && (current.syncing || current.status === 'pending' || current.status === 'running')),
       );
@@ -486,7 +487,9 @@ export function FakeSiteBadge({ server }: { server: Client }) {
         if (!settled) return 1500;
         confirmUntilRef.current = 0;
       }
-      return open ? 10_000 : false;
+      if (open && current && (current.live.status !== 'confirmed' || (current.live.enabled && !current.live.running)))
+        return 5000;
+      return open ? 10_000 : current ? 30_000 : false;
     },
     refetchIntervalInBackground: false,
   });
@@ -697,7 +700,7 @@ export function FakeSiteBadge({ server }: { server: Client }) {
                 ) : (
                   <span className="text-fg-3">
                     {chosen
-                      ? `${chosen.name} · ${access.https ? 'HTTPS' : 'HTTP'} ${listenAddress || '-'}:${Number.isNaN(listenPort) ? '-' : listenPort}`
+                      ? `${chosen.name} · ${access.https ? 'HTTPS' : 'HTTP'} ${listenAddress || '-'}:${listenPort == null || Number.isNaN(listenPort) ? '-' : listenPort}`
                       : (instance?.result.site_name ?? '尚未选择网站')}
                   </span>
                 )}
@@ -870,7 +873,15 @@ export function FakeSiteBadge({ server }: { server: Client }) {
             </section>
 
             {access.https ? (
-              <WebsiteHttpsFields value={access} onChange={setAccess} disabled={blocked} enabled={open && editing} />
+              <WebsiteHttpsFields
+                value={access}
+                onChange={(next) => {
+                  setAccess(next);
+                  setFormError(null);
+                }}
+                disabled={blocked}
+                enabled={open && editing}
+              />
             ) : (
               <section className="flex flex-col gap-2">
                 <label htmlFor={`${formId}-address`} className="text-13 font-medium text-fg">

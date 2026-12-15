@@ -13,7 +13,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
 import { useRetained } from '@/hooks/use-dialog-content';
 import { cn } from '@/lib/utils';
-import { useLiveClients } from '@/services/clients/queries';
+import { useClientList } from '@/services/clients/queries';
 import { copyText } from '@/utils/clipboard';
 
 export type InstallationCommandState = {
@@ -47,7 +47,7 @@ function InlineCode({ children, copy }: { children: string; copy?: boolean }) {
 
 /** 首次接入状态：从客户端列表快照读取，列表刷新后自动更新。 */
 function ConnectionStatus({ id }: { id: string }) {
-  const client = useLiveClients(false).find((row) => row.id === id);
+  const client = useClientList().data?.find((row) => row.id === id);
   if (!client) return null;
   const waiting = client.status === 'pending';
   return (

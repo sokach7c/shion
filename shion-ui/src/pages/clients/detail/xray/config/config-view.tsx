@@ -21,7 +21,7 @@ import { SyncStatus, toolButtonClass } from '@/pages/clients/detail/xray/shared'
 import type { Client as Server } from '@/services/clients/model';
 import { diffLines } from '@/services/xray/diff';
 import { useXrayStatus } from '@/services/xray/queries';
-import { useXrayStore, useXraySync } from '@/services/xray/store';
+import { useXrayDraft, useXrayStore, useXraySync } from '@/services/xray/store';
 import { confirmDialog } from '@/stores/confirmation';
 import { copyText } from '@/utils/clipboard';
 import { downloadBlob } from '@/utils/download';
@@ -31,8 +31,9 @@ type View = 'current' | 'diff';
 
 /** 配置预览：同步状态与操作工具栏 · 检查提示 · 带结构目录的 config.json / 与最新发布目标的差异。 */
 export function ConfigView({ server }: { server: Server }) {
-  const { generated, snapshot } = useGeneratedConfig(server.id);
+  const { generated, snapshot, dirty } = useGeneratedConfig(server.id);
   const { pending } = useXrayStatus(server);
+  const conflict = useXrayDraft(server.id)?.conflict;
   const reset = useXrayStore((store) => store.reset);
   const revision = useXraySync(server.id).desired;
   const validation = useMutation({
@@ -44,7 +45,7 @@ export function ConfigView({ server }: { server: Server }) {
   });
   const validating = validation.isPending;
   function validateRemote() {
-    if (validating || !revision) return;
+    if (dirty || validating || !revision) return;
     validation.mutate(revision);
   }
   const [view, setView] = useState<View>(() => (pending > 0 && snapshot ? 'diff' : 'current'));
@@ -116,10 +117,10 @@ export function ConfigView({ server }: { server: Server }) {
             </MenuTrigger>
             <MenuContent align="end" className="min-w-40">
               <MenuGroup>
-                <MenuItem disabled={!revision || validating} onClick={validateRemote}>
-                  Agent 配置校验
+                <MenuItem disabled={dirty || !revision || validating} onClick={validateRemote}>
+                  {dirty ? 'Agent 配置校验（请先发布草稿）' : 'Agent 配置校验'}
                 </MenuItem>
-                <MenuItem variant="destructive" onClick={() => void confirmReset()}>
+                <MenuItem variant="destructive" disabled={conflict} onClick={() => void confirmReset()}>
                   <HugeiconsIcon aria-hidden="true" icon={RotateCcw} />
                   重置为默认配置
                 </MenuItem>

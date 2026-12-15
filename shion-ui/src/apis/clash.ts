@@ -10,7 +10,7 @@ export type RuleBehavior = 'domain' | 'ipcidr' | 'classical';
 
 export type RuleFormat = 'mrs' | 'yaml' | 'text';
 
-export type TemplateType = 'minimal' | 'standard' | 'full';
+export type TemplateType = 'minimal' | 'standard' | 'personal' | 'full';
 
 export type SourceType = 'url' | 'yaml' | 'nodes';
 
@@ -196,6 +196,7 @@ export type ClashMeta = {
     { label: string; shortLabel?: string; example?: string; hint?: string; noResolve?: boolean; commaPayload?: boolean }
   >;
   templates: { id: TemplateType; name: string; description: string; groupCount: number; ruleCount: number }[];
+  templateRuleEdits: Record<TemplateType, Record<string, BuiltinRuleEdit>>;
   templateDefaults: Record<TemplateType, string[]>;
   defaults: {
     testUrl: string;

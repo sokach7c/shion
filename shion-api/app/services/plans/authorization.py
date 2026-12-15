@@ -1,4 +1,4 @@
-"""编译用户套餐与直绑授权，实现 Xray 的独立授权 Provider。"""
+"""编译用户套餐授权，实现 Xray 的独立授权 Provider。"""
 
 from __future__ import annotations
 
@@ -68,6 +68,7 @@ async def authorization(runtime_state: PlanResources, cid):
 
 async def _compile(runtime_state: PlanResources, cid, *, write: bool):
     db = runtime_state.db
+    generation = runtime_state.route_generation
     transaction = db.session(write=True, lock_key=("plans", f"client:{cid}")) if write else db.session()
     async with transaction as session:
         settings = await read_in_session(session, "xray.lease", LeaseSettings)
@@ -85,14 +86,17 @@ async def _compile(runtime_state: PlanResources, cid, *, write: bool):
         report = state.report
         days = merge_days(report.get("client_traffic_days", {}), {})
         publication = await latest(session, XrayPublication, cid)
-        editor = {}
+        # Only read the local immutable version stamp on a warm heartbeat.
+        version = None
         if publication:
-            editor = await session.scalar(
-                select(XrayVersion.editor).where(
-                    XrayVersion.client_id == cid, XrayVersion.version == publication.version
+            version = (
+                await session.execute(
+                    select(XrayVersion.id, XrayVersion.updated_at, XrayVersion.digest).where(
+                        XrayVersion.client_id == cid, XrayVersion.version == publication.version
+                    )
                 )
-            )
-            if editor is None:
+            ).one_or_none()
+            if version is None:
                 raise Conflict("授权引用的配置版本不存在", code="authorization_version_missing")
         identities = {
             i.id: i for i in await session.scalars(select(InboundIdentity).where(InboundIdentity.client_id == cid))
@@ -115,7 +119,7 @@ async def _compile(runtime_state: PlanResources, cid, *, write: bool):
             )
         }
         missing = {(g.user.id, g.inbound_id) for g in active if (g.user.id, g.inbound_id) not in usages}
-        routes = await route_targets(session, {cid}) if client.enabled and publication else {}
+        routes = await cached_routes(runtime_state, session, generation) if client.enabled and publication else {}
         route_inbounds = routes.get(cid, set())
         # Compare values, including in-place edits that leave IDs and timestamps
         # intact. Heartbeats and counters do not change the grant.
@@ -128,7 +132,8 @@ async def _compile(runtime_state: PlanResources, cid, *, write: bool):
             client.traffic_reset_day,
             client.traffic_count_mode,
             settings,
-            editor.get("inbounds", []),
+            version,
+            generation,
             {iid: identity.editor_id for iid, identity in identities.items()},
             route_inbounds,
             {
@@ -152,6 +157,9 @@ async def _compile(runtime_state: PlanResources, cid, *, write: bool):
 
         for uid, iid in missing:
             session.add(new_usage(uid, iid))
+        editor = await session.scalar(select(XrayVersion.editor).where(XrayVersion.id == version.id)) if version else {}
+        if editor is None:
+            raise Conflict("授权引用的配置版本不存在", code="authorization_version_missing")
         entries = configuration(
             cid,
             editor,
@@ -195,12 +203,23 @@ def check_size(size, entries):
         raise Conflict("客户端授权载荷超过 2 MiB，请减少授权或 IP 名单", code="authorization_payload_limit")
 
 
+async def cached_routes(state: PlanResources, session, generation):
+    async with state.route_lock:
+        if state.routes is not None and generation == state.route_generation:
+            return state.routes
+        routes = await route_targets(session, None)
+        # A concurrent commit invalidates this transaction's snapshot.
+        if generation == state.route_generation:
+            state.routes = routes
+        return routes
+
+
 async def route_targets(session, client_ids):
     # A relay must keep serving callers still using their previous publication.
     callers = {
         (row.client_id, row.version)
         for row in await protected_publications(session)
-        if (len(client_ids) > 1 or row.client_id not in client_ids)
+        if (client_ids is None or len(client_ids) > 1 or row.client_id not in client_ids)
         and row.status not in {"failed", "recovery_failed"}
         and not row.report.get("delivery_retired")
     }
@@ -214,7 +233,7 @@ async def route_targets(session, client_ids):
     ):
         for mode, ref in requested(editor):
             target = ref.get("clientId")
-            if mode == "proxy" and target in client_ids and target != caller:
+            if mode == "proxy" and (client_ids is None or target in client_ids) and target != caller:
                 routes.setdefault(target, set()).add(ref["resourceId"])
     return routes
 

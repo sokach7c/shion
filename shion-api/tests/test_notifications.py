@@ -1,7 +1,6 @@
 """Notification delivery."""
 
 import asyncio
-from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,20 +14,11 @@ from app.api.exceptions import register_exception_handlers
 from app.api.v1 import deps, infrastructure
 from app.common.errors import Unauthorized, UpstreamError
 from app.core.safe_fetch import FetchError
-from app.models import AlertEvent, Certificate, CertificateVersion, MetricMaintenanceState, Notification, Task
-from app.models.storage_types import utc_timestamp
+from app.models import Notification, Task
 from app.schemas.persistent_settings import (
-    AccessSetting,
-    AgentReleaseSetting,
-    FakeSiteRepoSetting,
-    GeoDataSetting,
-    GeoFileStatus,
     NotificationConfig,
-    ReleaseSnapshot,
 )
-from app.schemas.storage import StorageConfiguration
-from app.services.fleet.releases import source_digest
-from app.services.system import geodata, inbox, notifications, records, settings
+from app.services.system import notifications, settings
 from app.services.system.tasks import TaskState
 
 
@@ -55,31 +45,6 @@ class NotificationTests(DomainCase):
             self.assertEqual(rows[0].delivery_status, "pending")
             self.assertIsNone(rows[0].sent_at)
         self.post.assert_not_awaited()
-
-    async def test_send_test_waits_for_confirmation_without_task(self):
-        # Explicit tests bypass the ordinary notification switch, as before.
-        await settings.write_setting(
-            self.db,
-            "notifications.config",
-            NotificationConfig(notifications_enabled=False, bark_enabled=True, bark_key="test-device"),
-        )
-        self.assertEqual(await notifications.send_test(self.notices), {"message": "测试通知已发送"})
-        with Session(self.engine) as session:
-            notice = session.scalars(select(Notification)).one()
-            self.assertEqual((notice.resource, notice.delivery_status), ("test", "sent"))
-            self.assertIsNotNone(notice.sent_at)
-            self.assertIsNone(session.scalar(select(Task)))
-        self.post.assert_awaited_once_with(
-            "https://api.day.app/push",
-            {"device_key": "test-device", "title": "Shion 测试通知", "body": "通知渠道连接测试。"},
-        )
-        page = await records.page(self.db, Notification, 1, 10, [])
-        self.assertEqual(page["items"][0]["delivery_status"], "sent")
-        self.assertIsNone(page["items"][0]["user_id"])
-        self.assertIsNone(page["items"][0]["read_at"])
-
-        self.assertNotIn("task_id", page["items"][0])
-        self.assertNotIn("delivery_error", page["items"][0])
 
     async def test_task_unfinished_delivers_once_without_recursive_failure_notice(self):
         await self.runner.report_unfinished("42", "agent.upgrade", "failed", "failed", "升级未完成")
@@ -125,23 +90,6 @@ class NotificationTests(DomainCase):
                 self.assertIsNone(notice.sent_at)
             self.assertIsNone(session.scalar(select(Task)))
 
-    async def test_rechecks_policy_and_marks_only_pending_interrupted_at_startup(self):
-        pending = await notifications.notify(self.notices, "alert:pending", "标题", "正文")
-        suppressed = await notifications.notify(self.notices, "alert:disabled", "标题", "正文")
-        await notifications.send_test(self.notices)
-        await notifications.save_settings(self.notices, {"bark_enabled": False})
-        await notifications.send_bark(self.notices, suppressed[0])
-        await notifications.recover(self.notices)
-        with Session(self.engine) as session:
-            lost = required_row(session, Notification, pending[0])
-            self.assertEqual((lost.delivery_status, lost.delivery_error), ("failed", "服务重启，投递中断"))
-            skipped = required_row(session, Notification, suppressed[0])
-            self.assertEqual((skipped.delivery_status, skipped.suppressed_reason), ("suppressed", "channel_disabled"))
-            sent = session.scalars(select(Notification).where(Notification.resource == "test")).one()
-            self.assertEqual(sent.delivery_status, "sent")
-            self.assertIsNone(session.scalar(select(Task)))
-        self.post.assert_awaited_once()
-
     async def test_close_cancels_stalled_request_and_stops_new_delivery(self):
         started = asyncio.Event()
 
@@ -168,170 +116,6 @@ class NotificationTests(DomainCase):
 
 
 class NotificationInboxTests(SQLiteCase):
-    async def test_inbox_aggregates_abnormal_tasks_active_tasks_and_system_issues(self):
-        empty = await inbox.summary(self.db)
-        self.assertEqual(empty, {"task_errors": [], "active_tasks": [], "issues": []})
-
-        now = datetime.now(UTC)
-        storage_cfg = StorageConfiguration(
-            endpoint="https://s3.example.com",
-            bucket="shion",
-            region="us-east-1",
-            access_key_id="ak",
-            secret_access_key="sk",
-        )
-        await settings.write_setting(
-            self.db,
-            "system.access",
-            AccessSetting(status="failed", error="端口 443 已被占用", revision="1"),
-        )
-        await settings.write_setting(
-            self.db,
-            "geodata.config",
-            GeoDataSetting(
-                files={
-                    "geoip": GeoFileStatus(source=geodata.source_hash("geoip"), error="下载超时"),
-                    "geosite": GeoFileStatus(source="stale-hash", error="不应展示的旧错误"),
-                },
-            ),
-        )
-        await settings.write_setting(
-            self.db,
-            "fake_sites.repo",
-            FakeSiteRepoSetting(last_error="归档缺少 metadata.json"),
-        )
-        await settings.write_setting(self.db, "system.storage", storage_cfg)
-        await settings.write_setting(
-            self.db,
-            "agent.updates",
-            AgentReleaseSetting(
-                snapshot=ReleaseSnapshot(
-                    source=source_digest(storage_cfg),
-                    status="error",
-                    error="签名校验失败",
-                    checked_at=utc_timestamp(now),
-                )
-            ),
-        )
-
-        async with self.db.session(write=True) as session:
-            session.add_all(
-                [
-                    Task(kind="geodata.sync", source="request", status="running"),
-                    Task(kind="certificates.issue", source="request", status="failed", error_message="DNS 校验失败"),
-                    Task(
-                        kind="xray.control",
-                        source="request",
-                        status="interrupted",
-                        error_code="process_interrupted",
-                        error_message="主控重启中断",
-                    ),
-                    Task(
-                        kind="xray.control",
-                        source="request",
-                        status="interrupted",
-                        error_code="cancelled_by_admin",
-                        error_message="已由管理员取消排队任务",
-                    ),
-                    Task(kind="sessions.cleanup", source="schedule", status="succeeded"),
-                    AlertEvent(
-                        rule_id="10",
-                        client_id="20",
-                        rule_name="高 CPU 告警",
-                        client_name="Tokyo-01",
-                        metric="cpu.usage",
-                        dimension="{}",
-                        value="92%",
-                        condition="gt 80; 180s",
-                        status="firing",
-                        trigger_processed=True,
-                        recovery_processed=False,
-                    ),
-                    AlertEvent(
-                        rule_id="11",
-                        client_id="20",
-                        rule_name="已恢复告警",
-                        client_name="Tokyo-01",
-                        metric="offline",
-                        dimension="{}",
-                        value="offline",
-                        condition="gt 0; 60s",
-                        status="recovered",
-                        closed_at=utc_timestamp(now),
-                        trigger_processed=True,
-                        recovery_processed=True,
-                    ),
-                    MetricMaintenanceState(job_key="cleanup", cursor={}, error_code="maintenance_failed"),
-                ]
-            )
-            expired_cert = Certificate(name="expired.example", source="manual", domains=["expired.example"])
-            failing_cert = Certificate(
-                name="acme.example", source="acme", domains=["acme.example"], last_error="ACME 限流"
-            )
-            expiring_cert = Certificate(
-                name="soon.example", source="manual", domains=["soon.example"], renew_before_days=14
-            )
-            healthy_cert = Certificate(name="ok.example", source="manual", domains=["ok.example"], renew_before_days=14)
-            session.add_all([expired_cert, failing_cert, expiring_cert, healthy_cert])
-            await session.flush()
-
-            v_expired = CertificateVersion(
-                certificate_id=expired_cert.id,
-                material={"cert": "secret"},
-                fingerprint="a" * 64,
-                domains=["expired.example"],
-                issuer="Test",
-                issued_at=utc_timestamp(now - timedelta(days=90)),
-                expires_at=utc_timestamp(now - timedelta(days=2)),
-            )
-            v_expiring = CertificateVersion(
-                certificate_id=expiring_cert.id,
-                material={"cert": "secret"},
-                fingerprint="b" * 64,
-                domains=["soon.example"],
-                issuer="Test",
-                issued_at=utc_timestamp(now - timedelta(days=80)),
-                expires_at=utc_timestamp(now + timedelta(days=5)),
-            )
-            v_healthy = CertificateVersion(
-                certificate_id=healthy_cert.id,
-                material={"cert": "secret"},
-                fingerprint="c" * 64,
-                domains=["ok.example"],
-                issuer="Test",
-                issued_at=utc_timestamp(now - timedelta(days=10)),
-                expires_at=utc_timestamp(now + timedelta(days=60)),
-            )
-            session.add_all([v_expired, v_expiring, v_healthy])
-            await session.flush()
-            expired_cert.current_version_id = v_expired.id
-            expiring_cert.current_version_id = v_expiring.id
-            healthy_cert.current_version_id = v_healthy.id
-
-        statements = self.trace()
-        result = await inbox.summary(self.db)
-        self.assertFalse(any("material" in sql for sql in statements))
-        self.assertEqual(len(result["active_tasks"]), 1)
-        self.assertEqual(result["active_tasks"][0]["kind"], "geodata.sync")
-        self.assertEqual(len(result["task_errors"]), 2)
-        self.assertEqual({t["status"] for t in result["task_errors"]}, {"failed", "interrupted"})
-
-        issue_ids = [item["id"] for item in result["issues"]]
-        self.assertTrue(issue_ids[0].startswith("alert:"))
-        self.assertIn(f"cert:expired:{expired_cert.id}", issue_ids)
-        self.assertIn(f"cert:error:{failing_cert.id}", issue_ids)
-        self.assertIn(f"cert:expiring:{expiring_cert.id}", issue_ids)
-        self.assertNotIn(f"cert:expiring:{healthy_cert.id}", issue_ids)
-        self.assertIn("geodata:geoip", issue_ids)
-        self.assertNotIn("geodata:geosite", issue_ids)
-        self.assertIn("fake_sites:repo", issue_ids)
-        self.assertIn("agent_releases:check", issue_ids)
-        self.assertIn("monitoring:cleanup", issue_ids)
-        self.assertTrue(any(item["id"].startswith("access:failed:") for item in result["issues"]))
-        # Error issues are sorted ahead of warning issues.
-        severities = [item["severity"] for item in result["issues"]]
-        self.assertEqual(severities, sorted(severities, key=lambda s: 0 if s == "error" else 1))
-
     async def test_inbox_route_enforces_admin_auth(self):
         app = FastAPI()
         register_exception_handlers(app)

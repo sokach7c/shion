@@ -3,8 +3,8 @@
 from sqlalchemy import Text, cast, select
 
 from app.common.errors import Conflict, Invalid
-from app.models import Client, User, XrayVersion
-from app.models.plans import Plan, PlanInbound, UserInbound
+from app.models import Client, XrayVersion
+from app.models.plans import Plan, PlanInbound
 from app.services.fleet.clients import is_online
 from app.services.subscription.settings import client_host, published_endpoints
 from app.services.xray import queries
@@ -80,22 +80,11 @@ async def protect_removal(session, cid, removed=None, *, remarks=None):
             .where(cast(PlanInbound.relay_forwards, Text) != "[]")
         )
     ).all()
-    user_rows = (
-        await session.execute(
-            select(User.username, UserInbound.user_id, UserInbound.relay_forwards)
-            .outerjoin(User, User.id == UserInbound.user_id)
-            .where(cast(UserInbound.relay_forwards, Text) != "[]")
-        )
-    ).all()
     owners_by_fid: dict[str, list[str]] = {}
     for plan_name, refs in plan_rows:
         for ref in refs:
             if ref["client_id"] == cid and (removed is None or ref["forward_id"] in removed):
                 owners_by_fid.setdefault(ref["forward_id"], []).append(f"套餐「{plan_name}」")
-    for username, user_id, refs in user_rows:
-        for ref in refs:
-            if ref["client_id"] == cid and (removed is None or ref["forward_id"] in removed):
-                owners_by_fid.setdefault(ref["forward_id"], []).append(f"用户直绑（{username or user_id}）")
     if owners_by_fid:
         fid, owners = next(iter(owners_by_fid.items()))
         remark = (remarks.get(fid) or "").strip()

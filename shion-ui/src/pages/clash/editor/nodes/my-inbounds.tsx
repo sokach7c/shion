@@ -155,7 +155,7 @@ export function MyInboundPicker({
           <FormDialogBody className="gap-4">
             <ComposeHeader
               title="选择我的入站"
-              description="从当前账号的套餐与直绑授权中选择入站，作为 YAML 节点源添加到当前草稿。"
+              description="从当前账号的套餐授权中选择入站，作为 YAML 节点源添加到当前草稿。"
             />
 
             <IconInput

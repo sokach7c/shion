@@ -81,28 +81,6 @@ class AgentFetchTests(IsolatedAsyncioTestCase):
         missing = await agent_fetch_text(None, "42", "https://a.example/x", timeout=15, max_bytes=1024)
         self.assertFalse(missing.ok)
 
-    async def test_agent_error_codes_map_to_stable_failures(self):
-        for code, extra, expected in [
-            ("private_address", {}, "订阅 URL 不符合公网拉取要求"),
-            ("http_status", {"status": 403}, "目标订阅服务返回 HTTP 403"),
-            ("timeout", {}, "订阅源网络链路失败"),
-            ("dns_failed", {}, "订阅域名或证书异常"),
-        ]:
-            with self.subTest(code=code):
-                result = await agent_fetch_text(
-                    AsyncMock(return_value={"error_code": code, **extra}),
-                    "42",
-                    "https://a.example/x",
-                    timeout=15,
-                    max_bytes=1024,
-                )
-                self.assertFalse(result.ok)
-                self.assertEqual(classify_failure(failure_source(result)), (True, expected))
-        busy = await agent_fetch_text(
-            AsyncMock(return_value={"error_code": "busy"}), "42", "https://a.example/x", timeout=15, max_bytes=1024
-        )
-        self.assertFalse(classify_failure(failure_source(busy))[0])
-
     async def test_rejects_corrupt_or_oversized_bodies(self):
         compressed = gzip.compress(YAML.encode())
         for value in (

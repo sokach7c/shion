@@ -28,6 +28,7 @@ import { Button } from '@/components/ui/button';
 import { DialogRoot } from '@/components/ui/dialog';
 import { SegmentFilter } from '@/components/ui/segmented';
 import { useOpenSession, useRetained } from '@/hooks/use-dialog-content';
+import { useFormClose } from '@/hooks/use-form-close';
 import {
   type BillingCycle,
   type Client,
@@ -241,6 +242,7 @@ function defaultClientName(names: string[]) {
 }
 
 function ServerConfigForm({
+  open,
   server,
   groups,
   onSubmit,
@@ -249,6 +251,7 @@ function ServerConfigForm({
   server?: Client;
   groups: string[];
   onSubmit: (value: ClientConfig) => void | Promise<void>;
+  open: boolean;
   onCancel: () => void;
 }) {
   const [initial] = useState(() => (server ? configOf(server) : emptyConfig()));
@@ -268,6 +271,7 @@ function ServerConfigForm({
   // 未手动改名时跟随列表，避免客户端列表晚于表单加载导致默认名称重复。
   const shownName = creating && !nameEdited ? defaultClientName(servers.map((item) => item.name)) : draft.name;
   const [saving, setSaving] = useState(false);
+  const close = useFormClose(draft, saving, onCancel);
   async function submit(event: FormEvent) {
     event.preventDefault();
     const result = parse({ ...draft, name: shownName }, initial);
@@ -291,295 +295,303 @@ function ServerConfigForm({
     : `${server ? '保存客户端资产与接入配置' : '保存后生成探针安装命令'}`;
 
   return (
-    <ComposeForm onSubmit={submit}>
-      <FormDialogBody>
-        <ComposeHeader
-          title={server ? `编辑 ${server.name}` : '接入新客户端'}
-          description={
-            server
-              ? '配置客户端记录和流量周期。系统信息由探针上报，无需手动填写。'
-              : '确认名称即可接入，其他配置已填好默认值，需要时展开调整；系统与硬件信息由探针首次上报。'
-          }
-        />
+    <DialogRoot open={open} onOpenChange={(next) => !next && void close()}>
+      <FormDialogContent>
+        <ComposeForm onSubmit={submit}>
+          <FormDialogBody>
+            <ComposeHeader
+              title={server ? `编辑 ${server.name}` : '接入新客户端'}
+              description={
+                server
+                  ? '配置客户端记录和流量周期。系统信息由探针上报，无需手动填写。'
+                  : '确认名称即可接入，其他配置已填好默认值，需要时展开调整；系统与硬件信息由探针首次上报。'
+              }
+            />
 
-        <div className="flex flex-col gap-2">
-          <Sentence>
-            <span>分组</span>
-            <SuggestInput
-              value={draft.group}
-              onChange={(value) => set('group', value)}
-              suggestions={groups}
-              createHint={(text) => `新建分组「${text}」`}
-              emptyHint="还没有分组，输入名称即可新建"
-              maxLength={60}
-              placeholder="未分组"
-              aria-label="分组"
-              className="w-36"
-            />
-            <StatusToggle
-              checked={draft.enabled}
-              onCheckedChange={(value) => set('enabled', value)}
-              label="启用接入"
-              on="接入中"
-              off="已停用"
-              className="ml-auto"
-            />
-          </Sentence>
-          <ComposeCard>
-            <ComposeTitle
-              value={shownName}
-              onChange={(e) => {
-                setNameEdited(true);
-                set('name', e.target.value);
-              }}
-              onFocus={(e) => {
-                if (creating && !nameEdited) e.target.select();
-              }}
-              maxLength={120}
-              placeholder="客户端名称，例如 Tokyo Edge 01"
-              aria-label="客户端名称"
-              autoFocus
-              aria-invalid={bad('name')}
-            />
-            <ComposeNote
-              value={draft.notes}
-              onChange={(e) => set('notes', e.target.value)}
-              maxLength={2000}
-              placeholder="备注：用途、位置或维护信息（可选）"
-              aria-label="备注"
-            />
-            {/* 颜色属于客户端标识：与名称同卡，用于卡片标记与详情图表 */}
-            <div className="flex items-center gap-3 border-t border-line-subtle px-3 py-2">
-              <span className="text-12 text-fg-3">标识颜色</span>
-              <ColorPicker
-                size="sm"
-                value={draft.tint}
-                onChange={(value) => {
-                  if (value) set('tint', value);
-                }}
-                ariaLabel="客户端标识颜色"
-              />
-              <span className="ml-auto text-11 text-fg-4">用于卡片标记与图表</span>
-            </div>
-          </ComposeCard>
-          <IconInput
-            icon={Tags}
-            value={draft.tags}
-            onChange={(e) => set('tags', e.target.value)}
-            placeholder="标签，用逗号分隔，如 CN2 GIA，主力"
-            aria-label="标签"
-          />
-        </div>
-
-        <div className="flex flex-col gap-5">
-          <ComposeSection
-            label="托管与计费"
-            help="记录服务商、费用及线路规格，不影响探针运行。"
-            aside={
-              <StatusToggle
-                checked={draft.autoRenew}
-                onCheckedChange={(value) => set('autoRenew', value)}
-                label="自动续费"
-                on="自动续费"
-                off="手动续费"
-              />
-            }
-          >
-            <div className="grid gap-2 sm:grid-cols-2">
-              <SuggestInput
-                icon={Building2}
-                value={draft.provider}
-                onChange={(value) => set('provider', value)}
-                suggestions={providers}
-                createHint={(text) => `使用新服务商「${text}」`}
-                emptyHint="输入服务商名称"
-                maxLength={120}
-                placeholder="服务商，如 DMIT"
-                aria-label="服务商"
-              />
+            <div className="flex flex-col gap-2">
+              <Sentence>
+                <span>分组</span>
+                <SuggestInput
+                  value={draft.group}
+                  onChange={(value) => set('group', value)}
+                  suggestions={groups}
+                  createHint={(text) => `新建分组「${text}」`}
+                  emptyHint="还没有分组，输入名称即可新建"
+                  maxLength={60}
+                  placeholder="未分组"
+                  aria-label="分组"
+                  className="w-36"
+                />
+                <StatusToggle
+                  checked={draft.enabled}
+                  onCheckedChange={(value) => set('enabled', value)}
+                  label="启用接入"
+                  on="接入中"
+                  off="已停用"
+                  className="ml-auto"
+                />
+              </Sentence>
+              <ComposeCard>
+                <ComposeTitle
+                  value={shownName}
+                  onChange={(e) => {
+                    setNameEdited(true);
+                    set('name', e.target.value);
+                  }}
+                  onFocus={(e) => {
+                    if (creating && !nameEdited) e.target.select();
+                  }}
+                  maxLength={120}
+                  placeholder="客户端名称，例如 Tokyo Edge 01"
+                  aria-label="客户端名称"
+                  autoFocus
+                  aria-invalid={bad('name')}
+                />
+                <ComposeNote
+                  value={draft.notes}
+                  onChange={(e) => set('notes', e.target.value)}
+                  maxLength={2000}
+                  placeholder="备注：用途、位置或维护信息（可选）"
+                  aria-label="备注"
+                />
+                {/* 颜色属于客户端标识：与名称同卡，用于卡片标记与详情图表 */}
+                <div className="flex items-center gap-3 border-t border-line-subtle px-3 py-2">
+                  <span className="text-12 text-fg-3">标识颜色</span>
+                  <ColorPicker
+                    size="sm"
+                    value={draft.tint}
+                    onChange={(value) => {
+                      if (value) set('tint', value);
+                    }}
+                    ariaLabel="客户端标识颜色"
+                  />
+                  <span className="ml-auto text-11 text-fg-4">用于卡片标记与图表</span>
+                </div>
+              </ComposeCard>
               <IconInput
-                icon={Route}
-                value={draft.routeInfo}
-                onChange={(e) => set('routeInfo', e.target.value)}
-                maxLength={200}
-                placeholder="线路，如 CN2 GIA 三网回程"
-                aria-label="线路信息"
+                icon={Tags}
+                value={draft.tags}
+                onChange={(e) => set('tags', e.target.value)}
+                placeholder="标签，用逗号分隔，如 CN2 GIA，主力"
+                aria-label="标签"
               />
             </div>
-            <Sentence>
-              <SegmentFilter
-                value={draft.cycle}
-                onChange={(value) => set('cycle', value)}
-                label="付款周期"
-                options={[
-                  { value: 'month', label: '月付' },
-                  { value: 'quarter', label: '季付' },
-                  { value: 'year', label: '年付' },
-                ]}
-              />
-              <span>每期</span>
-              <InlineInput
-                inputMode="decimal"
-                value={draft.amount}
-                onChange={(e) => set('amount', e.target.value)}
-                placeholder="0"
-                aria-label="价格"
-                aria-invalid={bad('amount')}
-                className="w-20"
-              />
-              <SelectMenu
-                value={draft.currency}
-                onChange={(value) => set('currency', value)}
-                options={[
-                  { value: 'USD', label: 'USD' },
-                  { value: 'CNY', label: 'CNY' },
-                  { value: 'EUR', label: 'EUR' },
-                ]}
-                ariaLabel="币种"
-                className="h-7 w-auto px-2"
-              />
-              <span className="text-12 text-fg-3">留空或 0 表示免费</span>
-            </Sentence>
-            <FieldStrip className="grid-cols-1 sm:grid-cols-3">
-              <FieldCell
-                label="带宽"
-                unit="Mbps"
-                inputMode="numeric"
-                value={draft.bandwidth}
-                onChange={(e) => set('bandwidth', e.target.value)}
-                placeholder="未知"
-                aria-invalid={bad('bandwidth')}
-              />
-              <FieldDateCell
-                label="购买日期"
-                clearable
-                placeholder="未记录"
-                value={draft.purchaseDate}
-                onChange={(value) => set('purchaseDate', value)}
-                invalid={bad('purchaseDate')}
-              />
-              <FieldDateCell
-                label="到期日"
-                clearable
-                placeholder="未设置"
-                value={draft.expiresAt}
-                onChange={(value) => set('expiresAt', value)}
-                invalid={bad('expiresAt')}
-                align="end"
-              />
-            </FieldStrip>
-            <Sentence>
-              <span className="text-12 text-fg-3">{draft.purchaseDate ? '从购买日期起' : '从今天起'}推算到期日</span>
-              {expiryPresets(draft.cycle).map((preset) => {
-                const next = addMonths(draft.purchaseDate || todayKey(), preset.months);
-                return (
-                  <ChipToggle
-                    key={preset.label}
-                    pressed={draft.expiresAt === next}
-                    onPressedChange={() => set('expiresAt', next)}
-                  >
-                    {preset.label}
-                  </ChipToggle>
-                );
-              })}
-            </Sentence>
-          </ComposeSection>
 
-          <ComposeSection
-            label="连接域名"
-            help="探针通过 WebSocket 主动连接主控。"
-            aside={
-              <StatusToggle
-                checked={draft.showIpv6}
-                onCheckedChange={(value) => set('showIpv6', value)}
-                label="显示 IPv6（仅控制展示，不修改远端网卡）"
-                on="显示 IPv6"
-                off="隐藏 IPv6"
-              />
-            }
-          >
-            <div className="flex flex-col gap-1.5">
-              <IconInput
-                icon={Internet}
-                value={draft.domain}
-                onChange={(e) => set('domain', e.target.value)}
-                maxLength={253}
-                placeholder="连接域名（可选），如 node.example.com"
-                aria-label="客户端连接域名"
-                spellCheck={false}
-                inputClassName="font-mono text-12"
-                aria-invalid={bad('domain')}
-              />
-              <p className="text-12 text-fg-3">分享链接和订阅优先使用此域名，留空使用 IP；只填域名，不含协议或端口。</p>
+            <div className="flex flex-col gap-5">
+              <ComposeSection
+                label="托管与计费"
+                help="记录服务商、费用及线路规格，不影响探针运行。"
+                aside={
+                  <StatusToggle
+                    checked={draft.autoRenew}
+                    onCheckedChange={(value) => set('autoRenew', value)}
+                    label="自动续费"
+                    on="自动续费"
+                    off="手动续费"
+                  />
+                }
+              >
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <SuggestInput
+                    icon={Building2}
+                    value={draft.provider}
+                    onChange={(value) => set('provider', value)}
+                    suggestions={providers}
+                    createHint={(text) => `使用新服务商「${text}」`}
+                    emptyHint="输入服务商名称"
+                    maxLength={120}
+                    placeholder="服务商，如 DMIT"
+                    aria-label="服务商"
+                  />
+                  <IconInput
+                    icon={Route}
+                    value={draft.routeInfo}
+                    onChange={(e) => set('routeInfo', e.target.value)}
+                    maxLength={200}
+                    placeholder="线路，如 CN2 GIA 三网回程"
+                    aria-label="线路信息"
+                  />
+                </div>
+                <Sentence>
+                  <SegmentFilter
+                    value={draft.cycle}
+                    onChange={(value) => set('cycle', value)}
+                    label="付款周期"
+                    options={[
+                      { value: 'month', label: '月付' },
+                      { value: 'quarter', label: '季付' },
+                      { value: 'year', label: '年付' },
+                    ]}
+                  />
+                  <span>每期</span>
+                  <InlineInput
+                    inputMode="decimal"
+                    value={draft.amount}
+                    onChange={(e) => set('amount', e.target.value)}
+                    placeholder="0"
+                    aria-label="价格"
+                    aria-invalid={bad('amount')}
+                    className="w-20"
+                  />
+                  <SelectMenu
+                    value={draft.currency}
+                    onChange={(value) => set('currency', value)}
+                    options={[
+                      { value: 'USD', label: 'USD' },
+                      { value: 'CNY', label: 'CNY' },
+                      { value: 'EUR', label: 'EUR' },
+                    ]}
+                    ariaLabel="币种"
+                    className="h-7 w-auto px-2"
+                  />
+                  <span className="text-12 text-fg-3">留空或 0 表示免费</span>
+                </Sentence>
+                <FieldStrip className="grid-cols-1 sm:grid-cols-3">
+                  <FieldCell
+                    label="带宽"
+                    unit="Mbps"
+                    inputMode="numeric"
+                    value={draft.bandwidth}
+                    onChange={(e) => set('bandwidth', e.target.value)}
+                    placeholder="未知"
+                    aria-invalid={bad('bandwidth')}
+                  />
+                  <FieldDateCell
+                    label="购买日期"
+                    clearable
+                    placeholder="未记录"
+                    value={draft.purchaseDate}
+                    onChange={(value) => set('purchaseDate', value)}
+                    invalid={bad('purchaseDate')}
+                  />
+                  <FieldDateCell
+                    label="到期日"
+                    clearable
+                    placeholder="未设置"
+                    value={draft.expiresAt}
+                    onChange={(value) => set('expiresAt', value)}
+                    invalid={bad('expiresAt')}
+                    align="end"
+                  />
+                </FieldStrip>
+                <Sentence>
+                  <span className="text-12 text-fg-3">
+                    {draft.purchaseDate ? '从购买日期起' : '从今天起'}推算到期日
+                  </span>
+                  {expiryPresets(draft.cycle).map((preset) => {
+                    const next = addMonths(draft.purchaseDate || todayKey(), preset.months);
+                    return (
+                      <ChipToggle
+                        key={preset.label}
+                        pressed={draft.expiresAt === next}
+                        onPressedChange={() => set('expiresAt', next)}
+                      >
+                        {preset.label}
+                      </ChipToggle>
+                    );
+                  })}
+                </Sentence>
+              </ComposeSection>
+
+              <ComposeSection
+                label="连接域名"
+                help="探针通过 WebSocket 主动连接主控。"
+                aside={
+                  <StatusToggle
+                    checked={draft.showIpv6}
+                    onCheckedChange={(value) => set('showIpv6', value)}
+                    label="显示 IPv6（仅控制展示，不修改远端网卡）"
+                    on="显示 IPv6"
+                    off="隐藏 IPv6"
+                  />
+                }
+              >
+                <div className="flex flex-col gap-1.5">
+                  <IconInput
+                    icon={Internet}
+                    value={draft.domain}
+                    onChange={(e) => set('domain', e.target.value)}
+                    maxLength={253}
+                    placeholder="连接域名（可选），如 node.example.com"
+                    aria-label="客户端连接域名"
+                    spellCheck={false}
+                    inputClassName="font-mono text-12"
+                    aria-invalid={bad('domain')}
+                  />
+                  <p className="text-12 text-fg-3">
+                    分享链接和订阅优先使用此域名，留空使用 IP；只填域名，不含协议或端口。
+                  </p>
+                </div>
+              </ComposeSection>
+
+              <ComposeSection
+                label="流量周期"
+                help="优先统计物理网卡，无可用物理网卡时统计活跃的非回环网卡。阈值为 0 时限额只用于展示和提醒；设置后，统计流量超过「限额 × 阈值%」将拒绝该客户端所有入站的新请求，并主动断开已有连接。"
+              >
+                <Sentence>
+                  <span>每月</span>
+                  <SelectMenu
+                    value={draft.resetDay}
+                    onChange={(value) => set('resetDay', value)}
+                    options={resetDayOptions}
+                    ariaLabel="每月重置日（UTC）"
+                    className="h-7 w-auto px-2 tnum"
+                    contentClassName="max-h-[min(260px,var(--available-height))]"
+                  />
+                  <span>（UTC）重置，限额</span>
+                  <InlineInput
+                    inputMode="decimal"
+                    value={draft.trafficLimit}
+                    onChange={(e) => set('trafficLimit', e.target.value)}
+                    placeholder="0"
+                    aria-label="流量限额（GiB，0 为不限）"
+                    aria-invalid={bad('trafficLimit')}
+                    className="w-20"
+                  />
+                  <span>GiB，按</span>
+                  <SegmentFilter
+                    value={draft.countMode}
+                    onChange={(value) => set('countMode', value)}
+                    label="流量统计方式"
+                    options={[
+                      { value: 'one_way', label: '单向' },
+                      { value: 'two_way', label: '双向' },
+                    ]}
+                  />
+                  <span>统计</span>
+                </Sentence>
+                <Sentence>
+                  <span>用量达到限额的</span>
+                  <InlineInput
+                    inputMode="numeric"
+                    value={draft.blockPercent}
+                    onChange={(e) => set('blockPercent', e.target.value)}
+                    placeholder="0"
+                    aria-label="入站阻断阈值（限额百分比，0 为不阻断）"
+                    aria-invalid={bad('blockPercent')}
+                    className="w-20"
+                  />
+                  <span>% 后拒绝新请求</span>
+                </Sentence>
+                <p className="text-12 text-pretty text-fg-3">
+                  限额填 0 表示不限量，阈值填 0 表示不阻断，阈值可超过 100（如 110 表示超出限额 10%
+                  后阻断）。单向取上行、下行中较大的一方，双向为两者相加（约为单向的两倍）。当月不存在重置日时使用最后一天。
+                </p>
+              </ComposeSection>
             </div>
-          </ComposeSection>
-
-          <ComposeSection
-            label="流量周期"
-            help="按网卡流量统计（不含回环与虚拟网卡）。阈值为 0 时限额只用于展示和提醒；设置后，统计流量超过「限额 × 阈值%」将拒绝该客户端所有入站的新请求，已有连接不受影响。"
-          >
-            <Sentence>
-              <span>每月</span>
-              <SelectMenu
-                value={draft.resetDay}
-                onChange={(value) => set('resetDay', value)}
-                options={resetDayOptions}
-                ariaLabel="每月重置日（UTC）"
-                className="h-7 w-auto px-2 tnum"
-                contentClassName="max-h-[min(260px,var(--available-height))]"
-              />
-              <span>（UTC）重置，限额</span>
-              <InlineInput
-                inputMode="decimal"
-                value={draft.trafficLimit}
-                onChange={(e) => set('trafficLimit', e.target.value)}
-                placeholder="0"
-                aria-label="流量限额（GiB，0 为不限）"
-                aria-invalid={bad('trafficLimit')}
-                className="w-20"
-              />
-              <span>GiB，按</span>
-              <SegmentFilter
-                value={draft.countMode}
-                onChange={(value) => set('countMode', value)}
-                label="流量统计方式"
-                options={[
-                  { value: 'one_way', label: '单向' },
-                  { value: 'two_way', label: '双向' },
-                ]}
-              />
-              <span>统计</span>
-            </Sentence>
-            <Sentence>
-              <span>用量达到限额的</span>
-              <InlineInput
-                inputMode="numeric"
-                value={draft.blockPercent}
-                onChange={(e) => set('blockPercent', e.target.value)}
-                placeholder="0"
-                aria-label="入站阻断阈值（限额百分比，0 为不阻断）"
-                aria-invalid={bad('blockPercent')}
-                className="w-20"
-              />
-              <span>% 后拒绝新请求</span>
-            </Sentence>
-            <p className="text-12 text-pretty text-fg-3">
-              限额填 0 表示不限量，阈值填 0 表示不阻断，阈值可超过 100（如 110 表示超出限额 10%
-              后阻断）。单向取上行、下行中较大的一方，双向为两者相加（约为单向的两倍）。当月不存在重置日时使用最后一天。
-            </p>
-          </ComposeSection>
-        </div>
-      </FormDialogBody>
-      <FormDialogFooter error={invalid.message} message={footer}>
-        <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
-          取消
-        </Button>
-        <Button type="submit" size="sm" variant="primary" disabled={saving}>
-          {server ? '保存配置' : '登记客户端'}
-          <SubmitKbd />
-        </Button>
-      </FormDialogFooter>
-    </ComposeForm>
+          </FormDialogBody>
+          <FormDialogFooter error={invalid.message} message={footer}>
+            <Button type="button" variant="ghost" size="sm" onClick={close} disabled={saving}>
+              取消
+            </Button>
+            <Button type="submit" size="sm" variant="primary" disabled={saving}>
+              {server ? '保存配置' : '登记客户端'}
+              <SubmitKbd />
+            </Button>
+          </FormDialogFooter>
+        </ComposeForm>
+      </FormDialogContent>
+    </DialogRoot>
   );
 }
 
@@ -605,19 +617,14 @@ export function ClientConfigDialog({
   const session = useOpenSession(open);
   const kept = useRetained(open ? (server ?? creating) : null);
   const shownServer = kept === null || kept === creating ? undefined : (kept as Client);
-  return (
-    <DialogRoot open={open} onOpenChange={onOpenChange}>
-      <FormDialogContent>
-        {session > 0 && (
-          <ServerConfigForm
-            key={`${session}:${shownServer?.id ?? 'new'}`}
-            server={shownServer}
-            groups={groups}
-            onSubmit={onSubmit}
-            onCancel={() => onOpenChange(false)}
-          />
-        )}
-      </FormDialogContent>
-    </DialogRoot>
-  );
+  return session > 0 ? (
+    <ServerConfigForm
+      open={open}
+      key={`${session}:${shownServer?.id ?? 'new'}`}
+      server={shownServer}
+      groups={groups}
+      onSubmit={onSubmit}
+      onCancel={() => onOpenChange(false)}
+    />
+  ) : null;
 }

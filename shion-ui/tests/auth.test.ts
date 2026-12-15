@@ -77,13 +77,10 @@ it('cleans other-account drafts even when a blocking refresh has hidden the prev
   expect(sessionStorage.length).toBe(0);
 });
 
-it('transitions to setup status on 401 setup_required and accepts a session after setup', async () => {
-  api.getSessionApi.mockRejectedValueOnce(
-    Object.assign(new Error('系统尚未初始化'), { status: 401, code: 'setup_required' }),
-  );
-  await useAuthStore.getState().refreshSession(true);
-  expect(useAuthStore.getState().status).toBe('setup');
-  useAuthStore.getState().acceptSession(session);
-  expect(useAuthStore.getState().status).toBe('authenticated');
-  expect(useAuthStore.getState().user?.id).toBe('alice');
+it('clears an expired session when the server returns 401', async () => {
+  await signedIn();
+  api.getSessionApi.mockRejectedValueOnce(Object.assign(new Error(), { status: 401 }));
+  await useAuthStore.getState().refreshSession();
+  expect(useAuthStore.getState().status).toBe('anonymous');
+  expect(useAuthStore.getState().user).toBeNull();
 });

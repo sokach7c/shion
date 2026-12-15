@@ -118,6 +118,34 @@ class ProbeAPITests(MonitoringCase):
             await socket.incoming.put(None)
             await asyncio.wait_for(connection, timeout=5)
 
+    async def test_heartbeat_and_xray_survive_probe_backlog(self):
+        async def stalled_probe(client_id, payload):
+            await asyncio.Event().wait()
+
+        async def sync(client_id, payload):
+            return {"ok": True}
+
+        self.transport.reports.update({"probe/sync": stalled_probe, "xray/sync": sync})
+        socket = ProbeSocket()
+        connection = asyncio.create_task(self.transport.websocket(socket))
+        try:
+            await socket.send("auth", {"token": self.token, "instance_id": "busy-probe"})
+            self.assertEqual((await socket.receive())["type"], "auth_result")
+            for index in range(100):
+                await socket.send("probe_sync", {"version": 5, "request_id": str(index), "capabilities": []})
+            await socket.send("xray_sync", {"request_id": "xray", "data": {}})
+            await socket.send("heartbeat", {})
+            replies = {}
+            async with asyncio.timeout(5):
+                while not {"heartbeat_ack", "xray_sync_reply", "probe_config"} <= replies.keys():
+                    reply = await socket.receive()
+                    replies[reply["type"]] = reply["payload"]
+            self.assertEqual(replies["xray_sync_reply"], {"request_id": "xray", "status": 200, "data": {"ok": True}})
+            self.assertEqual(replies["probe_config"], {"version": 5, "request_id": "99", "result": "backpressure"})
+        finally:
+            await socket.incoming.put(None)
+            await asyncio.wait_for(connection, timeout=5)
+
     async def test_protocol_rejection_and_graceful_drain_do_not_confirm_config(self):
         with self.assertRaises(Invalid) as malformed:
             await self.dispatch(

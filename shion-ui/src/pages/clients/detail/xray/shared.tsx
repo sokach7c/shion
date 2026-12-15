@@ -4,9 +4,11 @@ import {
   RotateCcwIcon as RotateCcw,
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
-import { type ReactNode, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { ConfirmPopover } from '@/components/feedback/confirm-popover';
 import { LoadingText } from '@/components/feedback/loading';
 import { Button } from '@/components/ui/button';
+import { Dialog } from '@/components/ui/dialog';
 import { toast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
 import { PublishDiagnosisCard } from '@/pages/clients/detail/xray/publish-diagnosis';
@@ -15,6 +17,7 @@ import type { Client as Server } from '@/services/clients/model';
 import { useXrayQuery, useXrayStatus } from '@/services/xray/queries';
 import { renderedFor, useXrayDraft, useXrayStore } from '@/services/xray/store';
 import { copyText } from '@/utils/clipboard';
+import { PublishPreview } from './config/config-preview';
 
 /** Xray 分区共用：同步状态与页内工具栏。 */
 
@@ -27,6 +30,13 @@ export const syncTone = {
 
 export function useSync(server: Server) {
   const launching = useRef(false);
+  const [review, setReview] = useState<((confirmed: boolean) => void) | null>(null);
+  useEffect(() => () => review?.(false), [review]);
+  const conflict = useXrayDraft(server.id)?.conflict;
+  const finishReview = (confirmed: boolean) => {
+    review?.(confirmed);
+    setReview(null);
+  };
   const status = useXrayStatus(server);
   const syncNow = useXrayStore((store) => store.syncNow);
   const { sync, pending } = status;
@@ -61,9 +71,9 @@ export function useSync(server: Server) {
       ? '未在预期时间内确认，可刷新状态或重新发布。'
       : `编辑 #${sync.desired} · 目标 #${sync.published} · 运行 ${sync.applied ? `#${sync.applied}` : '待确认'}`);
   const run = () => {
-    if (launching.current) return;
+    if (launching.current || conflict) return;
     launching.current = true;
-    void syncNow(server.id, () => Promise.resolve(true)).finally(() => {
+    void syncNow(server.id, () => new Promise<boolean>((resolve) => setReview(() => resolve))).finally(() => {
       launching.current = false;
     });
   };
@@ -71,7 +81,26 @@ export function useSync(server: Server) {
   const actionLabel = submitting ? '提交中…' : failed || sync.retryable ? '重试发布' : unresolved ? '待确认' : '发布';
   return {
     ...status,
-    reviewDialog: null as ReactNode,
+    reviewDialog: review && (
+      <Dialog
+        open
+        width={920}
+        title="确认发布 Xray 配置"
+        onClose={() => finishReview(false)}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => finishReview(false)}>
+              取消
+            </Button>
+            <Button variant="primary" disabled={conflict || sync.operationBusy} onClick={() => finishReview(true)}>
+              确认发布
+            </Button>
+          </>
+        }
+      >
+        <PublishPreview id={server.id} />
+      </Dialog>
+    ),
     title,
     detail,
     ago,
@@ -79,7 +108,7 @@ export function useSync(server: Server) {
     submitting,
     canPublish,
     actionLabel,
-    disabled: submitting || !!sync.operationBusy || (unresolved && !sync.retryable),
+    disabled: !!conflict || submitting || !!sync.operationBusy || (unresolved && !sync.retryable),
   };
 }
 
@@ -88,7 +117,7 @@ export function SyncStatus({ server, compact }: { server: Server; compact?: bool
   const query = useXrayQuery(server.id);
   const sync = useSync(server);
   if (query.isPending) return <LoadingText>正在加载配置…</LoadingText>;
-  if (query.error)
+  if (query.error && !query.data)
     return (
       <Button variant="ghost" size="xs" onClick={() => void query.refetch()}>
         配置加载失败，点击重试
@@ -137,7 +166,7 @@ export function SyncStatus({ server, compact }: { server: Server; compact?: bool
             clientId={server.id}
             diagnosis={sync.sync.diagnosis}
             onRetry={sync.run}
-            disabled={sync.submitting || !!sync.sync.operationBusy || !server.online}
+            disabled={sync.disabled || !server.online}
           />
         )}
     </div>
@@ -194,17 +223,25 @@ export function PublishButton({ server }: { server: Server }) {
               : sync.title}
       </span>
       {draft && (
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={discarding || sync.submitting}
-          title="清除本地草稿，还原为当前配置"
-          onClick={() => void resetDraft()}
-          className="gap-1.5"
-        >
-          <HugeiconsIcon aria-hidden="true" icon={RotateCcw} className="size-3.5" />
-          重置
-        </Button>
+        <ConfirmPopover
+          variant="destructive"
+          title="重置本地草稿？"
+          description="将清除本地修改并还原为当前服务端配置。"
+          confirmText="重置草稿"
+          onConfirm={resetDraft}
+          trigger={
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={discarding || sync.submitting}
+              title="清除本地草稿，还原为当前配置"
+              className="gap-1.5"
+            >
+              <HugeiconsIcon aria-hidden="true" icon={RotateCcw} className="size-3.5" />
+              重置
+            </Button>
+          }
+        />
       )}
       <Button
         variant={enabled ? 'primary' : 'outline'}
@@ -245,16 +282,36 @@ export function maskSecret(value: string) {
   return value.length > 12 ? `${value.slice(0, 8)}…${value.slice(-4)}` : value;
 }
 
-export function XrayDataBoundary({ serverId, children }: { serverId: string; children: ReactNode }) {
+export function XrayDataBoundary({
+  serverId,
+  preview,
+  children,
+}: {
+  serverId: string;
+  preview: boolean;
+  children: ReactNode;
+}) {
   const query = useXrayQuery(serverId);
+  const draft = useXrayDraft(serverId);
   if (query.isPending) return <LoadingText className="text-13">正在加载配置…</LoadingText>;
-  if (query.error)
+  if (query.error && !query.data)
     return (
       <Button variant="outline" onClick={() => void query.refetch()}>
         配置加载失败，点击重试
       </Button>
     );
-  return children;
+  return (
+    <>
+      {draft?.conflict && (
+        <div role="alert" className="mb-3 rounded-card bg-amber/10 p-3 text-13 text-amber">
+          服务端配置已变化，草稿已暂停编辑和发布。请先前往「配置预览」复制草稿，再点击顶部「重置」加载最新配置。
+        </div>
+      )}
+      <div className="contents" inert={draft?.conflict && !preview}>
+        {children}
+      </div>
+    </>
+  );
 }
 
 export function copySavedEntry(id: string, section: 'inbounds' | 'outbounds', tag: string) {

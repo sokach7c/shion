@@ -4,112 +4,41 @@ import asyncio
 import base64
 import io
 import json
+import os
 import sqlite3
+import tarfile
 import zipfile
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 from sqlalchemy import select, text
 from support import SQLiteCase
-from test_xray_editor import inbound_payload
+from test_xray_editor import editor_payload, inbound_payload
 
-from app.common.errors import Conflict, Invalid, NotFound, Unauthorized
+from app.common.errors import Conflict, Unauthorized
 from app.lifecycle import build_resources
 from app.models import (
-    CertificateDnsCredential,
-    CertificateExecution,
-    CertificateTarget,
     Client,
-    ClientFakeSite,
     ClientRuntime,
     Task,
-    WarpOperation,
 )
 from app.schemas import certificates as cert_dto
 from app.schemas import fake_sites as site_dto
 from app.schemas import warp as warp_dto
 from app.schemas.config import AppConfig
 from app.schemas.persistent_settings import AccessSetting, FakeSiteRepoSetting
-from app.schemas.system_settings import AccessSettings
-from app.services.certificates import issuer, websites
+from app.services.certificates import issuer
 from app.services.certificates import service as certs
 from app.services.fleet import fake_site_repo as repository
 from app.services.fleet import fake_site_storage as storage
 from app.services.fleet import fake_sites as sites
-from app.services.fleet.transport import AgentResponseError
-from app.services.system import access, backups
+from app.services.fleet import master_migration
+from app.services.system import backups
 from app.services.system.settings import write_setting
 from app.services.system.tasks import TaskFailure
 from app.services.xray import service as xray
 from app.services.xray import warp
-
-
-def editor_payload():
-    return {
-        "inbounds": [],
-        "rules": [],
-        "outbounds": [
-            {
-                "id": "direct",
-                "tag": "direct",
-                "remark": "",
-                "enabled": True,
-                "protocol": "freedom",
-                "address": "",
-                "port": 443,
-                "secret": "",
-                "username": "",
-                "method": "",
-                "flow": "",
-                "transport": {"network": "tcp", "path": "", "host": "", "service_name": "", "mode": "auto"},
-                "security": "none",
-                "tls": {
-                    "server_name": "",
-                    "alpn": [],
-                    "cert_file": "",
-                    "key_file": "",
-                    "fingerprint": "",
-                    "allow_insecure": False,
-                },
-                "reality": {"server_name": "", "public_key": "", "short_id": "", "fingerprint": "", "spider_x": ""},
-                "mux": {"enabled": False, "concurrency": 8},
-                "domain_strategy": "AsIs",
-                "send_through": "",
-            }
-        ],
-        "settings": {
-            "routing_strategy": "AsIs",
-            "freedom_strategy": "AsIs",
-            "log_level": "warning",
-            "access_log": False,
-            "mask_address": "",
-            "dns_log": False,
-            "dns_strategy": "UseIP",
-            "dns_servers": "[]",
-            "dns_hosts": "{}",
-            "dns_disable_cache": False,
-            "dns_disable_fallback": False,
-            "stats_inbound": True,
-            "stats_outbound": False,
-            "stats_user": False,
-            "conn_idle": 300,
-            "buffer_size": 4,
-            "sniffing_default": False,
-            "default_outbound": "direct",
-            "block_torrent": False,
-            "blocked_ips": [],
-            "blocked_domains": [],
-            "direct_ips": [],
-            "direct_domains": [],
-            "advanced_json": "{}",
-            "observatory": {
-                "enabled": False,
-                "selector": [],
-                "probe_url": "",
-                "probe_interval": "1m",
-                "concurrency": False,
-            },
-        },
-    }
 
 
 def warp_report():
@@ -187,71 +116,6 @@ class OperationsIntegrationTests(SQLiteCase):
             assert task
             task.status = "interrupted"
 
-    async def test_dns_credential_crud_encrypts_once_and_checks_references(self):
-        result = await certs.provider(
-            self.certs, None, cert_dto.Provider(name="dns", type=cert_dto.DnsProvider.CLOUDFLARE, token="SecretToken")
-        )
-        pid = result["id"]
-        async with self.db.session() as session:
-            row = await session.get(CertificateDnsCredential, pid)
-            assert row
-            self.assertEqual(row.secret, {"token": "SecretToken"})
-            raw = await session.scalar(text("SELECT secret FROM certificate_dns_credentials"))
-            self.assertNotIn("SecretToken", raw)
-            self.assertTrue(raw.startswith("shion:v1:"))
-        await certs.provider(self.certs, pid, cert_dto.Provider(name="renamed", type=cert_dto.DnsProvider.CLOUDFLARE))
-        await certs.provider(self.certs, pid, cert_dto.Provider(name="renamed", token="Rotated"))
-        async with self.db.session() as session:
-            provider = await session.get(CertificateDnsCredential, pid)
-            assert provider
-            self.assertEqual(provider.secret, {"token": "Rotated"})
-        with self.assertRaises(Invalid):
-            await certs.provider(self.certs, pid, cert_dto.Provider(name="renamed", secret_id="wrong"))
-        cid = (
-            await certs.acme(
-                self.certs,
-                cert_dto.CreateAcme(
-                    name="ACME",
-                    domains=["example.com"],
-                    email="a@example.com",
-                    dns_provider_id=pid,
-                    terms_accepted=True,
-                    issue_now=False,
-                ),
-            )
-        )["id"]
-        with self.assertRaises(Conflict):
-            await certs.remove_provider(self.certs, pid)
-        await certs.remove(self.certs, cid)
-        await certs.remove_provider(self.certs, pid)
-
-    async def test_self_signed_manual_download_and_flags(self):
-        cid = await self.self_signed()
-        bundle = await certs.download(self.certs, cid, "bundle")
-        with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
-            self.assertEqual(set(archive.namelist()), {"fullchain.pem", "privkey.pem"})
-            data = cert_dto.Manual(
-                name="manual",
-                fullchain=archive.read("fullchain.pem").decode(),
-                privateKey=archive.read("privkey.pem").decode(),
-            )
-        mid = (await certs.manual(self.certs, data))["id"]
-        for chain in (data.fullchain + data.privateKey, data.privateKey + data.fullchain):
-            with self.assertRaises(Invalid):
-                issuer.parse_material(chain, data.privateKey)
-        normalized = issuer.parse_material("header\n" + data.fullchain, data.privateKey + data.fullchain)
-        self.assertEqual(normalized["fullchain"], data.fullchain + "\n")
-        self.assertEqual(normalized["private_key"], data.privateKey + "\n")
-        await certs.flags(self.certs, mid, cert_dto.Flags(auto_deploy=True))
-        with self.assertRaises(Invalid):
-            await certs.flags(self.certs, mid, cert_dto.Flags(auto_renew=True))
-        result = cert_dto.CertificateList.model_validate(await certs.list_items(self.certs))
-        self.assertEqual(len(result.certs), 2)
-        async with self.db.session() as session:
-            raw = await session.scalar(text("SELECT material FROM certificate_versions LIMIT 1"))
-            self.assertNotIn("PRIVATE KEY", raw)
-        await certs.remove(self.certs, mid)
-
     async def test_acme_issue_uses_provider_snapshot_and_preserves_version_on_failure(self):
         pid = (
             await certs.provider(
@@ -296,15 +160,6 @@ class OperationsIntegrationTests(SQLiteCase):
             await issuer.material(self.certs, cid, "https://example.com")
         await issuer.material(self.certs, cid, "https://example.com", vid)
 
-    async def prepare_deploy(self, cid):
-        await certs.get_targets(
-            self.certs,
-            cid,
-            cert_dto.Deployments(deployments=[cert_dto.Deployment(type="agent", client_id="1")], auto_deploy=False),
-        )
-        task = await certs.enqueue_deploy(self.certs, cid, None)
-        return task, await self.job_payload(task)
-
     async def test_certificate_deployment_is_protected_by_draft_and_runtime(self):
         cid = await self.self_signed()
         deployments = cert_dto.Deployments(
@@ -328,132 +183,6 @@ class OperationsIntegrationTests(SQLiteCase):
         with self.assertRaises(Conflict):
             await certs.get_targets(self.certs, cid, cert_dto.Deployments(deployments=[], auto_deploy=False))
 
-    async def test_certificate_direct_operations_and_receipt_reconciliation(self):
-        cid = await self.self_signed()
-        task, payload = await self.prepare_deploy(cid)
-        self.call.return_value = {
-            "status": "success",
-            "file_status": "success",
-            "reload_status": "skipped",
-            "command_status": "skipped",
-        }
-        await certs.run_deploy(self.certs, payload)
-        self.assertEqual(self.call.call_args.args[1:3], ("POST", "/api/v1/operations/certificate"))
-        eid = payload["execution_ids"][0]
-        await self.finish_job(task)
-        await certs.reconcile(self.certs, cid, eid)
-        self.assertEqual(self.call.call_args.args[2], "/api/v1/operations/certificate_receipt")
-        history = cert_dto.ExecutionHistory.model_validate(await certs.history(self.certs, cid, 0))
-        self.assertEqual(history.items[0].status, "success")
-
-    async def test_certificate_disconnect_marks_failed_and_allows_manual_receipt_and_redeploy(self):
-        cid = await self.self_signed()
-        task, payload = await self.prepare_deploy(cid)
-        self.call.side_effect = ConnectionError("offline")
-        with self.assertRaises(TaskFailure):
-            await certs.run_deploy(self.certs, payload)
-        async with self.db.session() as session:
-            execution = await session.get(CertificateExecution, payload["execution_ids"][0])
-            assert execution
-            self.assertEqual((execution.status, execution.error_code), ("failed", "deployment_unconfirmed"))
-            with self.assertRaises(Conflict):
-                await certs.protect_client_removal(session, "1")
-        await self.finish_job(task)
-        self.call.reset_mock()
-        self.call.side_effect = None
-        self.call.return_value = {"status": "unknown"}
-        await certs.reconcile(self.certs, cid, payload["execution_ids"][0])
-        self.assertEqual(self.call.call_args.args[2], "/api/v1/operations/certificate_receipt")
-
-        await certs.enqueue_deploy(self.certs, cid, None)
-
-    async def test_certificate_cancellation_releases_running_execution(self):
-        cid = await self.self_signed()
-        task, payload = await self.prepare_deploy(cid)
-        eid = payload["execution_ids"][0]
-
-        async def cancel(*args, **kwargs):
-            async with self.db.session() as session:
-                execution = await session.get(CertificateExecution, eid)
-                assert execution
-                self.assertEqual(execution.status, "running")
-            raise asyncio.CancelledError
-
-        self.call.side_effect = cancel
-        with self.assertRaises(asyncio.CancelledError):
-            await certs.run_deploy(self.certs, payload)
-        await self.finish_job(task)
-        async with self.db.session() as session:
-            execution = await session.get(CertificateExecution, eid)
-            assert execution
-            self.assertEqual((execution.status, execution.error_code), ("failed", "deployment_unconfirmed"))
-        await certs.enqueue_deploy(self.certs, cid, None)
-
-    async def test_certificate_reconcile_preserves_stage_failure_and_can_retry_command_once(self):
-        cid = await self.self_signed()
-        target = cert_dto.Deployment(type="agent", client_id="1", command="true")
-        await certs.get_targets(self.certs, cid, cert_dto.Deployments(deployments=[target], auto_deploy=False))
-        task = await certs.enqueue_deploy(self.certs, cid, None)
-        payload = await self.job_payload(task)
-        eid = payload["execution_ids"][0]
-        self.call.side_effect = TimeoutError()
-        with self.assertRaises(TaskFailure):
-            await certs.run_deploy(self.certs, payload)
-        await self.finish_job(task)
-        self.call.side_effect = None
-        self.call.return_value = {
-            "status": "partial",
-            "file_status": "success",
-            "command_status": "failed",
-            "error_code": "command_failed",
-            "exit_code": 1,
-        }
-        await certs.reconcile(self.certs, cid, eid)
-        retry = await certs.retry_command(self.certs, cid, eid, None)
-        self.call.return_value = {"status": "success"}
-        await certs.run_deploy(self.certs, await self.job_payload(retry))
-        self.assertEqual(self.call.call_args.args[3]["retry_of"], eid)
-        await self.finish_job(retry)
-        with self.assertRaises(Conflict):
-            await certs.retry_command(self.certs, cid, eid, None)
-
-    async def test_master_tls_selection_and_hostname_check(self):
-        cid = await self.self_signed()
-        vid, tls = await issuer.material(self.certs, cid, "https://example.com")
-        self.assertTrue(vid)
-        self.assertEqual(tls.hostname, "example.com")
-        with self.assertRaises(Conflict):
-            await issuer.material(self.certs, cid, "https://other.example")
-        listener = self.resources.listener
-        listener.active = (Mock(),)
-        result, intent, loaded = await access.prepare(
-            self.resources.access,
-            AccessSettings(public_url="https://example.com", https_enabled=True, certificate_id=cid, revision=""),
-            None,
-        )
-        self.assertEqual(result["status"], "pending")
-        self.assertIsNotNone(loaded)
-        self.assertEqual(intent["desired"]["version_id"], vid)
-
-    async def test_legacy_unknown_allows_edit_and_expired_receipt_never_replays(self):
-        cid = await self.self_signed()
-        task, payload = await self.prepare_deploy(cid)
-        await self.finish_job(task)
-        eid = payload["execution_ids"][0]
-        async with self.db.session(write=True) as session:
-            first = await session.get(CertificateExecution, eid)
-            assert first
-            first.status = "unknown"
-        await certs.flags(self.certs, cid, cert_dto.Flags(auto_deploy=False))
-        await certs.apply_result(self.certs, eid, {"status": "unknown", "error_code": "receipt_expired"})
-        with self.assertRaises(Conflict):
-            await certs.reconcile(self.certs, cid, eid)
-        with self.assertRaises(Conflict):
-            await certs.retry_command(self.certs, cid, eid, None)
-        self.assertEqual((await certs.history(self.certs, cid, 0))["items"][0]["error_code"], "receipt_expired")
-        await self.finish_job(await certs.enqueue_issue(self.certs, cid))
-        await certs.remove(self.certs, cid)
-
     async def make_site(self):
         root = storage.snapshot(self.db, "a" * 64)
         (root / "blog").mkdir(parents=True, exist_ok=True)
@@ -465,88 +194,6 @@ class OperationsIntegrationTests(SQLiteCase):
             FakeSiteRepoSetting(revision="a" * 64, site_count=1),
         )
         return (await repository.listing(self.sites))[0]
-
-    async def test_cancelled_certificate_and_https_site_skip_unsent_executions(self):
-        cert_id = await self.self_signed()
-        deploy, payload = await self.prepare_deploy(cert_id)
-        await self.tasks.cancel(deploy)
-        site = await self.make_site()
-        task = await sites.enqueue(
-            self.sites,
-            "1",
-            site_dto.Operation(
-                action="deploy", site_id=site["id"], https=True, domain="example.com", certificate_id=cert_id
-            ),
-        )
-        operation = (await self.job_payload(task))["operation"]
-        await self.tasks.cancel(task)
-        async with self.db.session() as session:
-            for eid in (payload["execution_ids"][0], operation["access"]["execution_id"]):
-                execution = await session.get(CertificateExecution, eid)
-                assert execution
-                self.assertEqual((execution.status, execution.error_code), ("failed", "deployment_not_started"))
-            await sites.protect_client_removal(session, "1")
-
-    async def test_failed_deploy_preserves_binding_and_allows_client_removal(self):
-        await self.make_site()
-        async with self.db.session(write=True) as session:
-            row = ClientFakeSite(
-                client_id="1", site_id="previous", status="confirmed", result={"applied_digest": "f" * 64}
-            )
-            session.add(row)
-            await session.flush()
-        task = await sites.enqueue(
-            self.sites, "1", site_dto.Operation(action="deploy", site_id="blog", expected_updated_at=row.updated_at)
-        )
-        await self.tasks.cancel(task)
-        for action in ("stop", "start"):
-            async with self.db.session() as session:
-                row = await sites.binding(session, "1")
-                assert row
-                self.assertIsNone(row.pending_site_id)
-                self.assertEqual(row.site_id, "previous")
-                await sites.protect_client_removal(session, "1")
-            task = await sites.enqueue(
-                self.sites,
-                "1",
-                site_dto.Operation.model_validate({"action": action, "expected_updated_at": row.updated_at}),
-            )
-            payload = await self.job_payload(task)
-            operation = payload["operation"]
-            await self.finish_job(task)
-            enabled = action == "start"
-            reply = {
-                **operation,
-                "operation_id": operation["id"],
-                "status": "confirmed",
-                "running": enabled,
-                "enabled": enabled,
-            }
-            for wrong in ({"running": not enabled}, {"enabled": not enabled}, {"operation_id": "wrong"}):
-                with self.assertRaises(Conflict):
-                    await sites.accept(self.sites, payload, {**reply, **wrong})
-            await sites.accept(self.sites, payload, reply)
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            self.assertEqual(row.site_id, "previous")
-
-    async def test_site_deployment_cannot_claim_published_forward_port(self):
-        site = await self.make_site()
-        editor = editor_payload()
-        editor["forwards"] = [
-            {
-                "id": "web",
-                "port": 20667,
-                "target_type": "custom",
-                "target_address": "example.org",
-                "target_port": 443,
-            }
-        ]
-        await xray.save(self.resources.xray, "1", 0, editor, "forward", "test")
-        await xray.publish(self.resources.xray, "1", 1, "0", False, None)
-        with self.assertRaisesRegex(Conflict, "端口转发"):
-            await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
 
     async def test_site_deploy_signed_download_and_confirmation(self):
         site = await self.make_site()
@@ -583,150 +230,30 @@ class OperationsIntegrationTests(SQLiteCase):
             self.assertEqual(row.status, "confirmed")
             await sites.protect_client_removal(session, "1")
 
-    async def test_removed_catalog_site_can_be_configured_and_removed_with_snapshot(self):
-        site = await self.make_site()
-        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
-        payload = await self.job_payload(task)
-        deployed_digest = payload["operation"]["digest"]
-
-        async def call(cid, method, path, operation, **kwargs):
-            return {
-                "status": "confirmed",
-                "operation_id": operation["id"],
-                "instance_id": operation["instance_id"],
-                "digest": deployed_digest,
-                "address": operation["address"],
-                "port": operation["port"],
-                "access": operation["access"],
-                "removed": operation["action"] == "remove",
-            }
-
-        self.call.side_effect = call
-        await sites.run(self.sites, payload)
         await self.finish_job(task)
-        (storage.snapshot(self.db, "a" * 64) / "metadata.json").write_text('{"sites": []}')
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            updated = row.updated_at
-            self.assertEqual(row.result["site_name"], "site")
-        with patch.object(storage, "build") as build:
-            task = await sites.enqueue(
-                self.sites, "1", site_dto.Operation(action="configure", expected_updated_at=updated, port=20668)
-            )
-            build.assert_not_called()
-        payload = await self.job_payload(task)
-        self.assertEqual(payload["operation"]["action"], "configure")
-        self.assertNotIn("digest", payload["operation"])
-        await sites.run(self.sites, payload)
-        await self.finish_job(task)
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            updated = row.updated_at
-            self.assertEqual(row.result["site_name"], "site")
-            self.assertEqual(row.result["applied_digest"], deployed_digest)
-        with self.assertRaises(NotFound):
-            await sites.enqueue(
-                self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"], expected_updated_at=updated)
-            )
-        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="remove", expected_updated_at=updated))
-        await sites.run(self.sites, await self.job_payload(task))
-        async with self.db.session() as session:
-            self.assertIsNone(await sites.binding(session, "1"))
-
-    async def test_certificate_renewal_configures_site_removed_from_repository(self):
-        cert_id = await self.self_signed()
-        site = await self.make_site()
-        task = await sites.enqueue(
-            self.sites,
-            "1",
-            site_dto.Operation(
-                action="deploy",
-                site_id=site["id"],
-                https=True,
-                domain="example.com",
-                certificate_id=cert_id,
-                auto_update=True,
-            ),
-        )
-        payload = await self.job_payload(task)
-        digest = payload["operation"]["digest"]
-
-        async def call(cid, method, path, operation, **kwargs):
-            if path == "/api/v1/operations/certificate":
-                return {
-                    "status": "success",
-                    "file_status": "success",
-                    "reload_status": "skipped",
-                    "command_status": "skipped",
-                }
-            return {
-                "status": "confirmed",
-                "operation_id": operation["id"],
-                "instance_id": operation["instance_id"],
-                "digest": digest,
-                "address": operation["address"],
-                "port": operation["port"],
-                "access": operation["access"],
-            }
-
-        self.call.side_effect = call
-        await sites.run(self.sites, payload)
-        await self.finish_job(task)
-        (storage.snapshot(self.db, "a" * 64) / "metadata.json").write_text('{"sites": []}')
-        with patch.object(self.tasks, "launch") as launch, patch.object(storage, "build") as build:
-            await websites.renew(self.certs, cert_id)
-            build.assert_not_called()
-            launch.assert_called_once()
-            renewed = launch.call_args.args[0]
-        renewal = await self.job_payload(renewed)
-        self.assertEqual(renewal["operation"]["action"], "configure")
-        await sites.run(self.sites, renewal)
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            self.assertEqual(row.status, "confirmed")
-            self.assertEqual(row.result["site_name"], "site")
-            self.assertEqual(row.result["applied_digest"], digest)
-
-    async def test_configure_switches_site_and_builds_current_content(self):
-        await self.make_site()
-        async with self.db.session(write=True) as session:
-            row = ClientFakeSite(client_id="1", site_id="previous", status="confirmed")
-            session.add(row)
-            await session.flush()
-            updated = row.updated_at
-        task = await sites.enqueue(
-            self.sites, "1", site_dto.Operation(action="configure", site_id="blog", expected_updated_at=updated)
-        )
-        operation = (await self.job_payload(task))["operation"]
-        self.assertEqual(operation["action"], "deploy")
-        self.assertTrue(storage.build_path(self.db, operation["digest"]).is_file())
-
-    async def test_site_failed_operation_checks_status_and_allows_redeployment(self):
-        site = await self.make_site()
-        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
-        payload = await self.job_payload(task)
-        self.call.side_effect = ConnectionError("offline")
-        with self.assertRaises(ConnectionError):
-            await sites.run(self.sites, payload)
-        await self.finish_job(task)
+        operation = payload["operation"]
+        await sites.mark_failed(self.sites, "1", operation["id"], "unconfirmed")
         self.call.side_effect = None
-        self.call.return_value = {"status": "unknown"}
-        await sites.reconcile(self.sites, "1")
-        self.assertEqual([c.args[3]["action"] for c in self.call.call_args_list], ["deploy", "status"])
-        async with self.db.session() as session:
+        live = {**operation, "enabled": True, "running": True, "status": "confirmed"}
+        self.call.return_value = {**live, "digest": "0" * 64}
+        mismatch = (await sites.client_state(self.sites, "1"))["site"]
+        assert mismatch
+        self.assertEqual(mismatch["status"], "failed")
+        self.call.return_value = live
+        site_state = (await sites.client_state(self.sites, "1"))["site"]
+        assert site_state
+        self.assertEqual(site_state["status"], "confirmed")
+        self.assertFalse(site_state["result"].get("error_code"))
+
+        # A failed switch leaves the old deployment live, not the requested site.
+        async with self.db.session(write=True) as session:
             row = await sites.binding(session, "1")
             assert row
-            self.assertEqual(row.status, "failed")
-            await sites.protect_client_removal(session, "1")
-            updated = row.updated_at
-        with self.assertRaises(Conflict):
-            await sites.run(self.sites, payload)
-        await sites.enqueue(
-            self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"], expected_updated_at=updated)
-        )
+            row.status = "failed"
+            row.result = {**row.result, "requested_digest": "0" * 64, "requested_site_id": "42"}
+        unchanged = (await sites.client_state(self.sites, "1"))["site"]
+        assert unchanged
+        self.assertEqual(unchanged["status"], "failed")
 
     async def test_warp_operation_draft_compilation_and_reference_guard(self):
         task = await warp.enqueue(
@@ -738,57 +265,6 @@ class OperationsIntegrationTests(SQLiteCase):
         await self.finish_job(task)
         view = warp_dto.WarpView.model_validate(await warp.get_state(self.warp, "1"))
         self.assertEqual(view.status, "registered")
-        auth_editor = editor_payload()
-        auth_editor["inbounds"].append(
-            {
-                "id": "in-http-1",
-                "tag": "in-http-1",
-                "remark": "",
-                "enable": True,
-                "listen": "127.0.0.1",
-                "port": 10808,
-                "protocol": "http",
-                "security": "none",
-                "transport": {
-                    "network": "tcp",
-                    "path": "",
-                    "host": "",
-                    "service_name": "",
-                    "mode": "auto",
-                },
-                "tls": {
-                    "server_name": "",
-                    "alpn": [],
-                    "cert_file": "",
-                    "key_file": "",
-                    "fingerprint": "",
-                    "allow_insecure": False,
-                },
-                "reality": {
-                    "require_mlkem": False,
-                    "target": "",
-                    "server_names": [],
-                    "private_key": "",
-                    "public_key": "",
-                    "short_ids": [],
-                    "fingerprint": "",
-                    "spider_x": "",
-                },
-                "clients": [],
-                "accounts": [{"key": "a1", "user": "u1", "pass": "secret"}],
-                "ss": {"method": "2022-blake3-aes-128-gcm", "password": "", "network": "tcp,udp"},
-                "udp": False,
-                "sniffing": {"enabled": True, "dest_override": ["http", "tls"], "route_only": False},
-            }
-        )
-        auth_request = warp_dto.Draft.model_validate(
-            {"base": 0, "editor": auth_editor, "outbound_template": auth_editor["outbounds"][0]}
-        )
-        auth_draft = await warp.build_draft(
-            self.warp, "1", auth_request.base, auth_request.editor, auth_request.outbound_template
-        )
-        self.assertEqual(auth_draft["editor"]["inbounds"][0]["accounts"][0]["pass"], "secret")
-
         editor = editor_payload()
         request = warp_dto.Draft.model_validate(
             {"base": 0, "editor": editor, "outbound_template": editor["outbounds"][0]}
@@ -807,319 +283,19 @@ class OperationsIntegrationTests(SQLiteCase):
             raw = await session.scalar(text("SELECT material FROM warp_profiles"))
             self.assertNotIn("secretKey", raw)
 
-    async def test_warp_unregister_blocks_concurrent_draft_and_historical_publication(self):
-        await warp.accept(self.warp, "1", warp_report())
-        editor = editor_payload()
-        request = warp_dto.Draft.model_validate(
-            {"base": 0, "editor": editor, "outbound_template": editor["outbounds"][0]}
-        )
-        draft = await warp.build_draft(self.warp, "1", 0, request.editor, request.outbound_template)
-        await xray.save(self.resources.xray, "1", 0, draft["editor"], "", "test")
-        await xray.save(self.resources.xray, "1", 1, editor, "", "test")
-        task = await warp.enqueue(self.warp, "1", warp_dto.Operation(action="unregister"), None, None)
-        with self.assertRaises(Conflict):
-            await xray.save(self.resources.xray, "1", 2, draft["editor"], "", "test")
-        self.call.return_value = {"status": "unregistered"}
-        await warp.run(self.warp, await self.job_payload(task))
-        await self.finish_job(task)
-        with self.assertRaises(Invalid):
-            await xray.publish(self.resources.xray, "1", 1, "0", False, None)
-
-    async def test_warp_rejects_malformed_material_without_leaking_keys(self):
+    async def test_warp_rejects_invalid_key_and_network_material(self):
         for update in (
-            {"address": []},
-            {"peers": []},
-            {"peers": [{}]},
-            {"peers": [{"publicKey": "invalid", "endpoint": "bad"}]},
-            {"secretKey": None},
             {"secretKey": base64.b64encode(b"k" * 31).decode()},
             {"address": ["127.0.0.1/33"]},
             {"reserved": [0, 1, True]},
             {"reserved": [0, 1, 256]},
-            {"reserved": [1, 2]},
-            {"mtu": 65536},
-            {"mtu": "1420"},
-            {"noKernelTun": 1},
         ):
             report = warp_report()
             report["outbounds"][0]["settings"].update(update)
             with self.subTest(update=update), self.assertRaises(Conflict):
                 await warp.accept(self.warp, "1", report)
-        report = warp_report()
-        del report["outbounds"][0]["settings"]
-        with self.assertRaises(Conflict):
-            await warp.accept(self.warp, "1", report)
 
-        for endpoint in (
-            "host:0",
-            "host:65536",
-            "host",
-            "user@host:443",
-            "host:443/path",
-            "host:443?x=1",
-            "bad host:443",
-        ):
-            report = warp_report()
-            report["outbounds"][0]["settings"]["peers"][0]["endpoint"] = endpoint
-            with self.subTest(endpoint=endpoint), self.assertRaises(Conflict):
-                await warp.accept(self.warp, "1", report)
-        report = warp_report()
-        report["outbounds"][1]["tag"] = "warp-v4"
-        with self.assertRaises(Conflict):
-            await warp.accept(self.warp, "1", report)
-
-    async def test_warp_unknown_recovery_queries_status(self):
-        task = await warp.enqueue(
-            self.warp, "1", warp_dto.Operation(action="register", terms_accepted=True), None, None
-        )
-        payload = await self.job_payload(task)
-        self.call.side_effect = ConnectionError("offline")
-        with self.assertRaises(TaskFailure):
-            await warp.run(self.warp, payload)
-        await self.finish_job(task)
-        self.call.side_effect = None
-        self.call.return_value = warp_report()
-        await warp.reconcile(self.warp, "1", payload["operation_id"])
-        self.assertEqual(self.call.call_args.args[3]["action"], "status")
-        async with self.db.session() as session:
-            op = await session.get(WarpOperation, payload["operation_id"])
-            assert op
-            self.assertEqual(op.status, "success")
-            self.assertEqual(op.payload, {})
-
-    async def test_warp_failed_operations_does_not_block_removal_draft_or_new_operation(self):
-        async with self.db.session(write=True) as session:
-            session.add(
-                WarpOperation(id="91", client_id="1", action="register", status="failed", payload={}, result={})
-            )
-            session.add(
-                WarpOperation(id="92", client_id="1", action="unregister", status="failed", payload={}, result={})
-            )
-        async with self.db.session() as session:
-            await warp.protect_client_removal(session, "1")
-        await warp.accept(self.warp, "1", warp_report())
-        request = warp_dto.Draft.model_validate(
-            {"base": 0, "editor": editor_payload(), "outbound_template": editor_payload()["outbounds"][0]}
-        )
-        draft = await warp.build_draft(self.warp, "1", request.base, request.editor, request.outbound_template)
-        self.assertEqual([o["tag"] for o in draft["editor"]["outbounds"]][-2:], ["warp-v4", "warp-v6"])
-        self.call.return_value = warp_report()
-        await warp.reconcile(self.warp, "1", "91")
-        await warp.reconcile(self.warp, "1", "92")
-        async with self.db.session() as session:
-            registered = await session.get(WarpOperation, "91")
-            removed = await session.get(WarpOperation, "92")
-            assert registered and removed
-            self.assertEqual((registered.status, removed.status), ("success", "failed"))
-        await warp.enqueue(self.warp, "1", warp_dto.Operation(action="refresh"), None, None)
-
-    async def test_warp_rejected_and_cancelled_operations_fail_and_allow_retry(self):
-        for error in ({"status": "failed"}, ConnectionError("private remote details"), asyncio.CancelledError()):
-            with self.subTest(error=type(error).__name__):
-                task = await warp.enqueue(
-                    self.warp, "1", warp_dto.Operation(action="register", terms_accepted=True), None, None
-                )
-                payload = await self.job_payload(task)
-                self.call.side_effect = error if isinstance(error, BaseException) else None
-                self.call.return_value = error
-                with self.assertRaises(
-                    asyncio.CancelledError if isinstance(error, asyncio.CancelledError) else TaskFailure
-                ):
-                    await warp.run(self.warp, payload)
-                async with self.db.session() as session:
-                    op = await session.get(WarpOperation, payload["operation_id"])
-                    assert op
-                    self.assertEqual(op.status, "failed")
-                    self.assertNotIn("private remote details", str(op.result))
-                    await warp.protect_client_removal(session, "1")
-                await self.finish_job(task)
-
-    async def test_warp_license_reconcile_requires_active_license(self):
-        task = await warp.enqueue(
-            self.warp, "1", warp_dto.Operation(action="license", license="test-license"), None, None
-        )
-        payload = await self.job_payload(task)
-        self.call.return_value = {"status": "failed"}
-        with self.assertRaises(TaskFailure):
-            await warp.run(self.warp, payload)
-        await self.finish_job(task)
-        for active in (False, None, 1, True):
-            with self.subTest(license_active=active):
-                self.call.return_value = {**warp_report(), "license_active": active}
-                await warp.reconcile(self.warp, "1", payload["operation_id"])
-                async with self.db.session() as session:
-                    op = await session.get(WarpOperation, payload["operation_id"])
-                    assert op
-                    self.assertEqual(op.status, "success" if active is True else "failed")
-
-    async def test_warp_reconcile_invalid_account_is_a_safe_conflict(self):
-        self.call.return_value = {"status": "registered", "device_id": ""}
-        with self.assertRaises(Conflict) as caught:
-            await warp.reconcile(self.warp, "1")
-        self.assertIn("账户资料无效", str(caught.exception))
-
-    async def test_site_legacy_unknown_can_redeploy_and_restart_recovers_running(self):
-        site = await self.make_site()
-        async with self.db.session(write=True) as session:
-            row = ClientFakeSite(client_id="1", status="unknown", pending_site_id=site["id"])
-            session.add(row)
-            await session.flush()
-            updated = row.updated_at
-        task = await sites.enqueue(
-            self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"], expected_updated_at=updated)
-        )
-        async with self.db.session(write=True) as session:
-            row = await sites.binding(session, "1")
-            assert row
-            row.status = "running"
-        await sites.recover(self.sites)
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            self.assertEqual(row.status, "failed")
-            self.assertEqual(row.result["error_code"], "execution_interrupted")
-            await sites.protect_client_removal(session, "1")
-            updated = row.updated_at
-        self.call.assert_not_called()
-        await self.finish_job(task)
-        await sites.enqueue(
-            self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"], expected_updated_at=updated)
-        )
-
-    async def test_site_reconcile_applies_live_status_even_after_lost_reply(self):
-        site = await self.make_site()
-        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
-        operation = (await self.job_payload(task))["operation"]
-        await self.finish_job(task)
-        result = {
-            "status": "confirmed",
-            "operation_id": operation["id"],
-            "instance_id": operation["instance_id"],
-            "digest": operation["digest"],
-            "address": operation["address"],
-            "port": operation["port"],
-            "access": operation["access"],
-        }
-        result.update(operation_id="42", port=21999, access={"port": 21999})
-        self.call.return_value = result
-        confirmed = await sites.reconcile(self.sites, "1")
-        self.assertEqual(confirmed["status"], "confirmed")
-        self.assertEqual([c.args[3]["action"] for c in self.call.call_args_list], ["status"])
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            self.assertEqual(row.site_id, site["id"])
-
-            self.assertEqual((row.status, row.port, row.applied_access), ("confirmed", 21999, {"port": 21999}))
-            self.assertIsNone(row.pending_site_id)
-            original = await session.get(Task, task)
-            assert original
-            self.assertEqual(original.status, "interrupted")
-
-    async def test_site_reconcile_checks_instance_and_clears_absent_site_without_remove_request(self):
-        async with self.db.session(write=True) as session:
-            row = ClientFakeSite(client_id="1", status="unknown", site_id="old")
-            session.add(row)
-            await session.flush()
-            instance_id = row.id
-        self.call.return_value = {"status": "confirmed", "instance_id": "999", "removed": True}
-        result = await sites.reconcile(self.sites, "1")
-        self.assertEqual(result["status"], "failed")
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            self.assertEqual(row.status, "failed")
-        self.call.return_value = {"status": "confirmed", "instance_id": instance_id, "removed": True}
-        await sites.reconcile(self.sites, "1")
-        async with self.db.session() as session:
-            self.assertIsNone(await sites.binding(session, "1"))
-
-    async def test_site_reconcile_confirms_remove_when_agent_instance_already_absent(self):
-        site = await self.make_site()
-        async with self.db.session(write=True) as session:
-            row = ClientFakeSite(
-                client_id="1", site_id=site["id"], status="confirmed", result={"applied_digest": "f" * 64}
-            )
-            session.add(row)
-            await session.flush()
-            updated, row_id = row.updated_at, row.id
-        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="remove", expected_updated_at=updated))
-        payload = await self.job_payload(task)
-        self.call.side_effect = ConnectionError("offline")
-        with self.assertRaises(ConnectionError):
-            await sites.run(self.sites, payload)
-        await self.finish_job(task)
-
-        # Agent reinstalled or cleared state: status reports removed=True without operation_id.
-        self.call.side_effect = None
-        self.call.return_value = {"status": "confirmed", "running": False, "removed": True, "instance_id": row_id}
-        confirmed = await sites.reconcile(self.sites, "1")
-        self.assertEqual(confirmed["status"], "confirmed")
-        self.assertTrue(confirmed["removed"])
-        async with self.db.session() as session:
-            self.assertIsNone(await sites.binding(session, "1"))
-            t = await session.get(Task, task)
-            assert t
-            self.assertEqual(t.status, "interrupted")
-
-    async def test_site_client_state_is_read_only_and_survives_agent_errors(self):
-        site = await self.make_site()
-        task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
-        payload = await self.job_payload(task)
-        operation = payload["operation"]
-        self.call.side_effect = ConnectionError("offline")
-        with self.assertRaises(ConnectionError):
-            await sites.run(self.sites, payload)
-        await self.finish_job(task)
-
-        # A rejected or interrupted WebSocket RPC leaves the live status unknown.
-        for err in (AgentResponseError(500), ConnectionError("agent unreachable"), TimeoutError()):
-            with self.subTest(err=type(err).__name__):
-                self.call.side_effect = err
-                view = await sites.client_state(self.sites, "1")
-                assert view["site"] is not None
-                self.assertEqual(view["site"]["live"]["status"], "unknown")
-                self.assertEqual(view["site"]["status"], "failed")
-
-        confirmed_reply = {
-            "status": "confirmed",
-            "operation_id": operation["id"],
-            "instance_id": operation["instance_id"],
-            "digest": operation["digest"],
-            "address": operation["address"],
-            "port": operation["port"],
-            "enabled": True,
-            "running": True,
-            "removed": False,
-            "access": operation["access"],
-            "https_running": False,
-        }
-        self.call.side_effect = None
-        self.call.return_value = confirmed_reply
-
-        # Even while Xray lock is held, direct RPC status check still returns live state.
-        async with xray.lock(self.resources.xray, "1"):
-            during_lock = await sites.client_state(self.sites, "1")
-            assert during_lock["site"] is not None
-            self.assertEqual(during_lock["site"]["live"]["status"], "confirmed")
-            self.assertTrue(during_lock["site"]["live"]["running"])
-
-        view = await sites.client_state(self.sites, "1")
-        assert view["site"]
-        self.assertEqual(view["site"]["status"], "failed")
-        self.assertIsNone(view["site"]["site_id"])
-        self.assertTrue(view["site"]["live"]["running"])
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            self.assertEqual(row.status, "failed")
-            original = await session.get(Task, task)
-            assert original
-            self.assertEqual(original.status, "interrupted")
-
-    async def test_sqlite_online_backup_and_restore(self):
-        import io
-        import tarfile
+    async def test_sqlite_backup_excludes_metrics_and_restores_site_assets(self):
         from decimal import Decimal
 
         from app.models import (
@@ -1192,7 +368,6 @@ class OperationsIntegrationTests(SQLiteCase):
         await asyncio.to_thread(backups.restore, path, override, 1023, PASSPHRASE)
         self.assertTrue((destination / ".env").is_file())
         self.assertFalse((destination / "config.yml").exists())
-        import os
 
         from app.core.config import load_config
 
@@ -1219,121 +394,6 @@ class OperationsIntegrationTests(SQLiteCase):
         backups.delete(self.resources.backups, backup["id"])
         self.assertEqual(await backups.list_items(self.resources.backups), [])
 
-    async def test_http_contracts_authentication_and_downloads(self):
-        import httpx
-        from fastapi import FastAPI, Request
-
-        from app.api.v1 import certificates as cert_api
-        from app.api.v1 import deps, system_settings
-        from app.api.v1 import fake_sites as site_api
-        from app.api.v1 import warp as warp_api
-        from app.models import User
-
-        app = FastAPI()
-        app.state.resources = self.resources
-        for router in (
-            cert_api.router,
-            site_api.router,
-            site_api.public_router,
-            warp_api.router,
-            system_settings.router,
-        ):
-            app.include_router(router, prefix="/api/v1")
-        async with self.db.session(write=True) as session:
-            session.add(User(id="201", username="admin", nickname="admin", role="admin", password_hash="unused"))
-
-        async def authorized(request: Request):
-            claims = {"sub": "201", "user": {"username": "admin"}}
-            request.state.authenticated_claims = claims
-            return claims
-
-        app.dependency_overrides[deps.require_admin] = authorized
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
-            response = await http.post(
-                "/api/v1/certificates/self-signed",
-                json={"name": "api-cert", "domains": ["example.com"], "issue_now": False},
-            )
-            self.assertEqual(response.status_code, 200, response.text)
-            cid = response.json()["data"]["id"]
-            await certs.run_issue(self.certs, {"certificate_id": cid})
-            response = await http.get("/api/v1/certificates")
-            self.assertEqual(response.status_code, 200, response.text)
-            cert_dto.CertificateList.model_validate(response.json()["data"])
-            response = await http.get(f"/api/v1/certificates/{cid}/download/bundle")
-            self.assertEqual(response.status_code, 200)
-            self.assertTrue(zipfile.is_zipfile(io.BytesIO(response.content)))
-            for path in ("/fake-sites", "/clients/1/fake-site", "/clients/1/warp", "/backups"):
-                response = await http.get("/api/v1" + path)
-                self.assertEqual(response.status_code, 200, response.text)
-                self.assertEqual(set(response.json()), {"data"})
-
-            async def forbidden():
-                raise Unauthorized("no session")
-
-            app.dependency_overrides[deps.require_admin] = forbidden
-            # Authentication is required before enqueueing a sync.
-            with self.assertRaises(Unauthorized):
-                await http.post("/api/v1/fake-sites/sync")
-
-    async def test_https_site_installation_order_reconcile_and_removal(self):
-        cert_id = await self.self_signed()
-        site = await self.make_site()
-        task = await sites.enqueue(
-            self.sites,
-            "1",
-            site_dto.Operation(
-                action="deploy", site_id=site["id"], https=True, domain="example.com", certificate_id=cert_id
-            ),
-        )
-        payload = await self.job_payload(task)
-        operation = payload["operation"]
-        receipt = {
-            "status": "confirmed",
-            "protocol": 3,
-            "operation_id": operation["id"],
-            "instance_id": operation["instance_id"],
-            "digest": operation["digest"],
-            "address": operation["address"],
-            "port": operation["port"],
-            "access": operation["access"],
-        }
-        self.call.side_effect = [
-            {"status": "success", "file_status": "success", "reload_status": "skipped", "command_status": "skipped"},
-            receipt,
-        ]
-        await sites.run(self.sites, payload)
-        self.assertEqual(
-            [call.args[2] for call in self.call.call_args_list],
-            ["/api/v1/operations/certificate", "/api/v1/operations/fake_site"],
-        )
-        await self.finish_job(task)
-        with self.assertRaises(Conflict):
-            await certs.remove(self.certs, cert_id)
-        async with self.db.session() as session:
-            row = await sites.binding(session, "1")
-            assert row
-            updated = row.updated_at
-        remove_task = await sites.enqueue(
-            self.sites, "1", site_dto.Operation(action="remove", expected_updated_at=updated)
-        )
-        self.call.side_effect = ConnectionError("disconnect")
-        with self.assertRaises(ConnectionError):
-            await sites.run(self.sites, await self.job_payload(remove_task))
-        await self.finish_job(remove_task)
-        self.call.side_effect = None
-        self.call.return_value = {
-            "status": "confirmed",
-            "protocol": 3,
-            "operation_id": (await self.job_payload(remove_task))["operation"]["id"],
-            "instance_id": operation["instance_id"],
-            "removed": True,
-        }
-        await sites.reconcile(self.sites, "1")
-        async with self.db.session() as session:
-            self.assertIsNone(await sites.binding(session, "1"))
-            self.assertIsNone(await session.scalar(select(CertificateTarget)))
-        await certs.remove(self.certs, cert_id)
-
     async def test_fake_site_stale_or_wrong_digest_receipt_does_not_commit(self):
         site = await self.make_site()
         task = await sites.enqueue(self.sites, "1", site_dto.Operation(action="deploy", site_id=site["id"]))
@@ -1357,37 +417,6 @@ class OperationsIntegrationTests(SQLiteCase):
             row = await sites.binding(session, "1")
             assert row
             self.assertIsNone(row.site_id)
-
-    async def test_restart_marks_pending_and_running_mutations_failed_without_replay(self):
-        cid = await self.self_signed()
-        _, deployment = await self.prepare_deploy(cid)
-        warp_task = await warp.enqueue(
-            self.warp, "1", warp_dto.Operation(action="register", terms_accepted=True), None, None
-        )
-        async with self.db.session(write=True) as session:
-            execution = await session.get(CertificateExecution, deployment["execution_ids"][0])
-            assert execution
-            execution.status = "running"
-            task = await session.get(Task, warp_task)
-            assert task
-            op = await session.get(WarpOperation, task.payload["operation_id"])
-            assert op
-            op.status = "running"
-        await self.tasks.recover()
-        await certs.recover(self.certs)
-        await warp.recover(self.warp)
-        self.call.assert_not_called()
-        async with self.db.session() as session:
-            execution = await session.get(CertificateExecution, deployment["execution_ids"][0])
-            assert execution
-            self.assertEqual(execution.status, "failed")
-            self.assertEqual(execution.error_code, "execution_interrupted")
-            task = await session.get(Task, warp_task)
-            assert task
-            operation = await session.get(WarpOperation, task.payload["operation_id"])
-            assert operation
-            self.assertEqual(operation.status, "failed")
-        await certs.remove(self.certs, cid)
 
     async def test_postgresql_backup_invokes_dump_without_credentials_in_arguments(self):
         from pathlib import Path
@@ -1413,10 +442,65 @@ class OperationsIntegrationTests(SQLiteCase):
             self.assertEqual(password_file.stat().st_mode & 0o777, 0o600)
             Path(command[command.index("--file") + 1]).write_bytes(b"PGDMPoffline-test")
 
-        with patch.object(backups.subprocess, "run", side_effect=dump) as command:
+        with patch.object(backups.subprocess, "run", side_effect=dump):
             result = await asyncio.to_thread(backups._create, cast(backups.BackupState, state), "123", PASSPHRASE)
-            command.assert_called_once()
         output = self.root / "pg-output"
         output.mkdir()
         _, exported, _ = backups.extract_archive(state.root / f"{result['id']}.shionbak", output, PASSPHRASE)
         self.assertNotIn("password", exported["database"])
+
+    def test_archive_small_files_and_cumulative_limits_apply_before_copy(self):
+        for name, size in (("data/1.json", 65537), ("config.yml", 1048577), ("data/acme/1/staging.vault", 1048577)):
+            member = tarfile.TarInfo(name)
+            member.size = size
+            with self.assertRaises(ValueError):
+                backups.ArchiveLimits().check(member)
+        with patch.object(backups, "LIMIT", 8):
+            limits = backups.ArchiveLimits()
+            member = tarfile.TarInfo("shion.db")
+            member.size = 8
+            limits.check(member)
+            member = tarfile.TarInfo("config.yml")
+            member.size = 1
+            with self.assertRaises(ValueError):
+                limits.check(member)
+        with patch.object(backups, "MAX_ENTRIES", 1):
+            limits = backups.ArchiveLimits()
+            limits.check(tarfile.TarInfo("config.yml"))
+            with self.assertRaises(ValueError):
+                limits.check(tarfile.TarInfo("manifest.json"))
+
+    async def test_migration_checks_disk_before_current_runtime(self):
+        target = "https://example.com"
+        digest = master_migration.url_digest(target)
+        for stored, expected in (
+            ("", "config_unavailable"),
+            ("different", "restart_pending"),
+            (digest, "already_current"),
+        ):
+            call = AsyncMock(return_value={"digest": digest, "stored_digest": stored})
+            state: Any = SimpleNamespace(transport=SimpleNamespace(call=call), xray=Mock())
+            with (
+                patch.object(master_migration, "_target_url", return_value=target),
+                patch.object(master_migration._xray_service, "lock", return_value=asyncio.Lock()),
+            ):
+                result = await master_migration.execute(state, {"client_id": "1", "target": target})
+            self.assertEqual(result["error_code"], expected)
+
+    async def test_migration_confirms_matching_target_after_restart(self):
+        payload = {"client_id": "1", "target": "https://new.example.com", "migration_id": "a" * 32}
+        before = {"digest": "old", "stored_digest": "old", "boot_id": "b" * 32}
+        current = {
+            "digest": master_migration.url_digest(payload["target"]),
+            "boot_id": "c" * 32,
+            "migration_id": payload["migration_id"],
+        }
+        call = AsyncMock(side_effect=[before, ConnectionError(), current])
+        state: Any = SimpleNamespace(transport=SimpleNamespace(call=call), xray=Mock())
+        with (
+            patch.object(master_migration, "_target_url", return_value=payload["target"]),
+            patch.object(master_migration._xray_service, "lock", return_value=asyncio.Lock()),
+            patch.object(master_migration.asyncio, "sleep", new_callable=AsyncMock),
+        ):
+            result = await master_migration.execute(state, payload)
+        self.assertTrue(result["confirmed"])

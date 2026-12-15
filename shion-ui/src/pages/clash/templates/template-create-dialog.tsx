@@ -751,12 +751,12 @@ export function TemplateCreateDialog({
   onOpenChange: (open: boolean) => void;
   builtin: TemplateSummary[];
   mine: TemplateSummary[];
-  /** Template to start from; defaults to the standard builtin. */
+  /** Template to start from; defaults to the personal builtin. */
   initialBase?: string;
   editing?: boolean;
   onCreated: (template: TemplateSummary) => void;
 }) {
-  const fallback = builtin.find((t) => t.id === 'builtin-standard')?.id ?? builtin[0]?.id ?? mine[0]?.id;
+  const fallback = builtin.find((t) => t.id === 'builtin-personal')?.id ?? builtin[0]?.id ?? mine[0]?.id;
   const start = initialBase ?? fallback;
   // 关闭退场时表单与起始模板留在原处（避免闪成空框），每次打开换新 key 重新开始
   const session = useOpenSession(open);

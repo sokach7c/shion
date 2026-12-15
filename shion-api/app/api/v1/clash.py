@@ -22,6 +22,7 @@ from app.services.clash.builder.defaults import (
     DEFAULT_BASE_CONFIG_YAML,
     DEFAULTS,
     TEMPLATE_CONFIG_SCHEMA,
+    TEMPLATE_TYPES,
     default_user_config,
     template_list,
 )
@@ -61,14 +62,14 @@ def with_links(address: str, item: Json) -> Json:
 @router.get("/meta", response_model=ApiResponse[dto.ClashMeta])
 async def get_meta(_: Admin):
     """编辑器所需的静态数据：内置代理组模块、自定义规则类型、模板预设与默认值。"""
+    presets = {key: default_user_config(key) for key in TEMPLATE_TYPES}
     return ok(
         {
             "modules": PROXY_GROUP_MODULES,
             "customRuleTypes": CUSTOM_RULE_DEFINITIONS,
             "templates": template_list(),
-            "templateDefaults": {
-                key: default_user_config(key)["enabledGroups"] for key in ("minimal", "standard", "full")
-            },
+            "templateDefaults": {key: value["enabledGroups"] for key, value in presets.items()},
+            "templateRuleEdits": {key: value["builtinRuleEdits"] for key, value in presets.items()},
             "defaults": {**DEFAULTS, "dnsYaml": DEFAULT_BASE_CONFIG_YAML},
             "templateSchema": TEMPLATE_CONFIG_SCHEMA,
             "ruleCategories": RULE_CATEGORIES,

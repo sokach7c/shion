@@ -15,9 +15,6 @@ from app.api.response import error_response
 # Covers the largest legitimate JSON body (Clash content up to 10M characters, JSON-escaped UTF-8).
 BODY_LIMIT = 32 * 1024 * 1024
 BODY_TIMEOUT = 15.0
-PATH_LIMITS: dict[tuple[str, str], tuple[int, float]] = {
-    ("POST", "/api/v1/setup/restore"): (512 * 1024 * 1024, 300.0),
-}
 
 
 class BodyLimitMiddleware:
@@ -27,20 +24,16 @@ class BodyLimitMiddleware:
         *,
         limit: int = BODY_LIMIT,
         timeout: float = BODY_TIMEOUT,
-        path_limits: dict[tuple[str, str], tuple[int, float]] | None = None,
     ) -> None:
         self.app = app
         self.limit = limit
         self.timeout = timeout
-        self.path_limits = PATH_LIMITS if path_limits is None else path_limits
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        limit, timeout = self.path_limits.get(
-            (scope.get("method", ""), scope.get("path", "")), (self.limit, self.timeout)
-        )
+        limit, timeout = self.limit, self.timeout
         declared = dict(scope["headers"]).get(b"content-length", b"")
         if declared.isdigit() and int(declared) > limit:
             await self._reject(send, 413, limit)

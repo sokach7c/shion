@@ -4,6 +4,7 @@ import { ConfirmMark } from '@/components/feedback/confirm-popover';
 import { Button } from '@/components/ui/button';
 import { dialogSurfaceClass } from '@/components/ui/dialog';
 import { useRetained } from '@/hooks/use-dialog-content';
+import { cn } from '@/lib/utils';
 import { useConfirmationStore } from '@/stores/confirmation';
 
 /**
@@ -26,11 +27,11 @@ export function ConfirmDialogHost() {
     <AlertDialog.Root open={active !== null} onOpenChange={(open) => !open && settle(false)}>
       <AlertDialog.Portal>
         {/* 与 DialogContent 相同的退场淡出，关闭时遮罩与弹窗一起渐隐，不会骤然消失 */}
-        <AlertDialog.Backdrop className="fixed inset-0 z-[70] fade-in bg-[var(--scrim)] transition-opacity duration-150 data-ending-style:opacity-0" />
+        <AlertDialog.Backdrop className="fixed inset-0 z-[80] fade-in bg-[var(--scrim)] transition-opacity duration-150 data-ending-style:opacity-0" />
         <AlertDialog.Popup
           initialFocus={variant === 'destructive' ? cancelRef : confirmRef}
           key={shown?.id}
-          className={dialogSurfaceClass}
+          className={cn(dialogSurfaceClass, 'z-[80]')}
           style={{ width: 400 }}
         >
           <div className="flex items-start gap-3.5 px-5 pt-5 pb-4">

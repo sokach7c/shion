@@ -8,7 +8,7 @@ from typing import Any
 from app.common.errors import Invalid
 from app.parsers.util import Json, is_int, is_record
 from app.services.clash.builder.advanced import normalize_advanced_config, resolve_advanced_mode_enabled
-from app.services.clash.builder.defaults import TEMPLATE_CONFIG_SCHEMA, TEMPLATE_TYPES
+from app.services.clash.builder.defaults import TEMPLATE_CONFIG_SCHEMA, TEMPLATE_TYPES, default_builtin_rule_edits
 from app.services.clash.builder.names import (
     DEFAULT_LOAD_BALANCE_STRATEGY,
     LOAD_BALANCE_STRATEGIES,
@@ -419,6 +419,9 @@ def validate_template_config(value: Any) -> Json:
     _check_custom_rule_sets(value.get("customRuleSets"))
     _check_builtin_rule_edits(value.get("builtinRuleEdits"))
     rule_model = normalize_rule_model(value)
+    visible = [mid for mid in enabled if mid not in hidden_set]
+    if value.get("builtinRuleEdits") is None:
+        rule_model["builtinRuleEdits"] = default_builtin_rule_edits(template, visible)
     custom_rules = parse_custom_rules(value.get("customRules"))
     dialer_groups = parse_dialer_groups(value.get("dialerProxyGroups"))
     overrides = _string_record(value.get("proxyGroupNameOverrides"), "proxyGroupNameOverrides")
@@ -435,7 +438,7 @@ def validate_template_config(value: Any) -> Json:
 
     normalized_order = normalize_persisted_rule_order(
         {
-            "enabledModules": [mid for mid in enabled if mid not in hidden_set],
+            "enabledModules": visible,
             "customRules": custom_rules,
             "customProxyGroups": custom_groups,
             "customRuleSets": rule_model["customRuleSets"],

@@ -275,6 +275,24 @@ def clean_buckets(rows, pending):
     return selected
 
 
+def coverage_incomplete(buckets: dict[int, bool], start: int, end: int, step: int) -> bool:
+    """Check closed buckets from the series' active, retained lifetime."""
+    expected = (end - start) // step
+    if expected <= 1:
+        return not any(buckets.values())
+    missing = consecutive = 0
+    for bucket in range(start, start + expected * step, step):
+        if buckets.get(bucket, False):
+            consecutive = 0
+            continue
+        missing += 1
+        consecutive += 1
+        if consecutive >= 3:
+            return True
+    # Allow one boundary bucket and up to 5% scattered losses in longer windows.
+    return missing > max(1, expected * 0.05)
+
+
 async def history(db: Database, query) -> dict[str, Any]:
     if query.start is None or query.end is None or query.start >= query.end:
         raise Invalid("需要有效起止时间")
@@ -289,8 +307,11 @@ async def history(db: Database, query) -> dict[str, Any]:
     if (end - start) / step > 10000:
         raise Invalid("粒度无效或查询点数过多")
     items = []
+    has_samples = False
+    large_gap = False
     async with db.session() as session:
         policy = await load_policy(session)
+        settings = await settings_in(session)
         series = list(await session.scalars(selection(query.client_ids, query.names, query.tags).limit(4097)))
         if len(series) > 4096:
             raise TooLarge("请缩小序列范围")
@@ -315,14 +336,19 @@ async def history(db: Database, query) -> dict[str, Any]:
             groups = {}
             for row in pieces:
                 groups.setdefault(row.bucket_start_ms // step * step, []).append(row)
+            coverage = {}
             for bucket, rows in groups.items():
                 stats = aggregate.combine(rows)
                 provisional = bucket + step > now
-                incomplete = not stats["count"] or bool(
-                    stats["gap_count"] or stats["error_count"] or stats["reset_count"]
+                count = stats["count"]
+                noise = stats["gap_count"] + stats["error_count"] + stats["reset_count"]
+                short_delta = (
+                    identity.metric_name.endswith(".delta") and not provisional and stats["coverage_ms"] < step * 0.95
                 )
-                if identity.metric_name.endswith(".delta"):
-                    incomplete |= not provisional and stats["coverage_ms"] < step
+                # Keep event markers on the point, but tolerate isolated events in well-sampled buckets.
+                incomplete = not count or bool(noise) or short_delta
+                has_samples |= bool(count)
+                coverage[bucket] = bool(count) and not short_delta and noise <= count * 0.05
                 quality = (
                     "error"
                     if stats["error_count"]
@@ -366,15 +392,25 @@ async def history(db: Database, query) -> dict[str, Any]:
                 )
                 if len(items) > 20000:
                     raise TooLarge("查询结果超过 20000 个点")
+            # Backfilled samples can precede the row's insertion time. A previously
+            # active series can also have no samples at all in the requested span.
+            last = ms(identity.sampled_at) if identity.sampled_at else None
+            created = ms(identity.created_at) // step * step
+            retained = max(start, (now - keep) // step * step)
+            observed = min(coverage, default=last // step * step if last is not None else created)
+            first = max(retained, min(created, observed))
+            grace = max(90, interval_seconds(settings, identity.metric_name) * 3) * 1000
+            active = bool(coverage) or (last is not None and last >= retained - grace and identity.status != "disabled")
+            if keep and active and first < min(now, end):
+                large_gap |= coverage_incomplete(coverage, first, min(now, end), step)
     items.sort(key=lambda item: (item["time"], item["client_id"], item["name"]))
-    missing = len({(i["series_id"], i["time"]) for i in items}) < len(series) * ((end - 1) // step - start // step + 1)
     return dict(
         items=items,
         start=stamp(start // step * step),
         end=stamp(end),
         resolution_ms=step,
         provisional=any(i["provisional"] for i in items),
-        incomplete=not items or missing or any(i["incomplete"] for i in items),
+        incomplete=not has_samples or large_gap,
         coveragestart=min((i["time"] for i in items), default=stamp(start)),
         coverageend=stamp(end),
         availability=availability,

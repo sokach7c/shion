@@ -38,14 +38,17 @@ export function agentUpgradeConfirmed(data: AgentUpgradeInfo | undefined) {
   );
 }
 
-export function useAgentUpgrade(id: string, enabled = true) {
+export function useAgentUpgrade(id: string, online: boolean) {
   const cache = useQueryClient();
   const query = useQuery({
     queryKey: queryKeys.clients.agentUpgrade(id),
     queryFn: ({ signal }) => getClientUpgradeInfoApi(id, signal),
-    enabled,
-    refetchInterval: (q) =>
-      q.state.data?.operation && ['pending', 'running'].includes(q.state.data.operation.status) ? 3000 : false,
+    refetchInterval: (q) => {
+      if (q.state.error) return false;
+      const operation = q.state.data?.operation;
+      if (operation && ['pending', 'running'].includes(operation.status)) return 3000;
+      return online ? 30_000 : false;
+    },
     refetchIntervalInBackground: false,
   });
   const mutation = useMutation({
@@ -240,8 +243,18 @@ export function AgentUpdateBody({ state }: { state: ReturnType<typeof useAgentUp
 }
 
 /** 客户端卡片菜单中的「升级 Agent」：打开时才开始查询升级状态，版本内容与详情页 Agent 状态弹窗一致。 */
-export function AgentUpgradeDialog({ id, name, onClose }: { id: string; name: string; onClose: () => void }) {
-  const state = useAgentUpgrade(id);
+export function AgentUpgradeDialog({
+  id,
+  name,
+  online,
+  onClose,
+}: {
+  id: string;
+  name: string;
+  online: boolean;
+  onClose: () => void;
+}) {
+  const state = useAgentUpgrade(id, online);
   return (
     <Dialog
       open

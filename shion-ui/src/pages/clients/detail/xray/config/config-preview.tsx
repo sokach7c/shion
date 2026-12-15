@@ -237,12 +237,12 @@ export function DiffViewer({ before, after, className }: { before: string; after
 type PreviewView = 'config' | 'diff';
 
 /**
- * 发布确认中的新配置预览：默认展示将要发布的完整 config.json（带结构目录），可切换为与最新发布目标的差异；
+ * 发布确认中的新配置预览：已有发布目标时优先展示差异，可切换到完整 config.json（带结构目录）；
  * 生成时的检查提示放在代码上方，发布前即可看到。
  */
 export function PublishPreview({ id }: { id: string }) {
   const { generated, snapshot, dirty } = useGeneratedConfig(id);
-  const [view, setView] = useState<PreviewView>('config');
+  const [view, setView] = useState<PreviewView>(snapshot ? 'diff' : 'config');
   const lines = generated.text.split('\n');
   const changes = snapshot ? diffLines(snapshot, generated.text).filter((line) => line.kind !== 'same').length : null;
   const size = new Blob([generated.text]).size;

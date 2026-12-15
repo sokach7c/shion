@@ -1,3 +1,4 @@
+import type { Dto } from '@/apis/dto';
 import type { Tint } from '@/constants/tint';
 import { formatGiB } from '@/utils/format';
 
@@ -24,8 +25,6 @@ export function sourceIPError(limit: number, filter: IPFilter) {
   return null;
 }
 
-export type TrafficMode = 'oneway' | 'twoway';
-
 export type RelayForwardRef = {
   client_id: string;
   forward_id: string;
@@ -42,26 +41,59 @@ export type RelayForwardOption = RelayForwardRef & {
   published: boolean;
 };
 
-/** 套餐内单个入站的授权规则：额度、倍率与限速均按「每位用户 × 每个入站」独立计算。 */
-export type PlanInbound = {
-  traffic_direction?: 'upload' | 'download' | 'total';
-  key: string;
-  relay_forwards?: RelayForwardRef[];
-  /** 0 表示不限，单位 GiB */
+// Decimal API fields are normalized to numbers for editing and display.
+export type PlanLimits = {
   traffic_limit_gb: number;
-  /** 计费倍率 0.0001–10000 */
-  multiplier: number;
-  /** null 表示继承套餐 */
-  traffic_mode: TrafficMode | null;
-  /** 0 表示不限 */
   speed_limit_mbps: number;
-  /** 0 表示不限 */
+  connection_limit: number;
   ip_limit: number;
   ip_filter: IPFilter;
-  connection_limit: number;
+  multiplier: number;
+  traffic_direction: 'upload' | 'download' | 'total';
 };
+export const defaultLimits: PlanLimits = {
+  traffic_limit_gb: 0,
+  speed_limit_mbps: 0,
+  connection_limit: 0,
+  ip_limit: 0,
+  ip_filter: disabledFilter,
+  multiplier: 1,
+  traffic_direction: 'total',
+};
+export type LimitOverrides = { [K in keyof PlanLimits]: PlanLimits[K] | null };
+export type PlanInbound = LimitOverrides & { key: string; relay_forwards?: RelayForwardRef[] };
+export const directionLabels = { total: '上传 + 下载', upload: '仅上传', download: '仅下载' };
+export function billingLabel(limits: PlanLimits) {
+  return `${directionLabels[limits.traffic_direction]} ×${limits.multiplier}`;
+}
 
-export type ProxyPlan = {
+export function resolveLimits(plan: PlanLimits, rule: LimitOverrides, override?: LimitOverrides): PlanLimits {
+  return {
+    traffic_limit_gb: override?.traffic_limit_gb ?? rule.traffic_limit_gb ?? plan.traffic_limit_gb,
+    speed_limit_mbps: override?.speed_limit_mbps ?? rule.speed_limit_mbps ?? plan.speed_limit_mbps,
+    connection_limit: override?.connection_limit ?? rule.connection_limit ?? plan.connection_limit,
+    ip_limit: override?.ip_limit ?? rule.ip_limit ?? plan.ip_limit,
+    ip_filter: override?.ip_filter ?? rule.ip_filter ?? plan.ip_filter,
+    multiplier: override?.multiplier ?? rule.multiplier ?? plan.multiplier,
+    traffic_direction: override?.traffic_direction ?? rule.traffic_direction ?? plan.traffic_direction,
+  };
+}
+
+export function limitSource(key: keyof PlanLimits, rule: LimitOverrides, override?: LimitOverrides) {
+  if (override?.[key] != null) return '个人覆盖';
+  return rule[key] != null ? '入站规则' : '套餐默认';
+}
+
+export function limitRange(values: number[], unit: string, unlimited: string) {
+  const finite = values.filter((value) => value > 0);
+  if (!finite.length) return unlimited;
+  const low = Math.min(...finite),
+    high = Math.max(...finite);
+  const range = low === high ? String(low) : `${low}–${high}`;
+  return `${range} ${unit}${finite.length < values.length ? ' · 部分不限' : ''}`;
+}
+
+export type ProxyPlan = PlanLimits & {
   id: string;
   name: string;
   description: string;
@@ -70,7 +102,6 @@ export type ProxyPlan = {
   cycle_days: number;
   is_reset: boolean;
   reset_day: number;
-  traffic_mode: TrafficMode;
   inbounds: PlanInbound[];
   created_at: string;
   updated_at: string;
@@ -78,17 +109,10 @@ export type ProxyPlan = {
 
 export type PlanPayload = Omit<ProxyPlan, 'id' | 'created_at' | 'updated_at'>;
 
-export type ProxyUser = { id: string; username: string; uuid: string; enabled: boolean };
-
-export type LimitOverrides = {
-  traffic_limit_gb: number | null;
-  speed_limit_mbps: number | null;
-  ip_limit: number | null;
-  ip_filter: IPFilter | null;
-  connection_limit: number | null;
-};
+export type ProxyUser = Dto<'UserView'>;
 
 export type UsageSnapshot = {
+  fresh: boolean;
   uplink: number;
   downlink: number;
   billed_bytes: number;
@@ -126,8 +150,8 @@ export type UsageState = 'active' | 'pending' | 'expired' | 'exhausted' | 'disab
 
 export type InboundUsage = {
   available: boolean;
-  rule: PlanInbound;
-  mode: TrafficMode;
+  rule: PlanInbound & PlanLimits;
+  source: Record<keyof PlanLimits, string>;
   up: number;
   down: number;
   billed: number;
@@ -140,6 +164,24 @@ export type InboundUsage = {
   state: UsageState;
 };
 
+export function limitFacts({ rule, source }: InboundUsage, { showSource = true } = {}) {
+  const filter = rule.ip_filter;
+  const filterText =
+    filter.mode === 'off'
+      ? '关闭'
+      : `${filter.mode === 'allow' ? '白名单' : '黑名单'} · ${filter.entries.join('、') || '无条目'}`;
+  const fields: [keyof PlanLimits, string, string][] = [
+    ['traffic_limit_gb', '流量额度', limitLabel(rule.traffic_limit_gb)],
+    ['speed_limit_mbps', '限速', rule.speed_limit_mbps ? `${rule.speed_limit_mbps} Mbps` : '不限'],
+    ['connection_limit', '连接上限', String(rule.connection_limit || '不限')],
+    ['ip_limit', '历史 IP 上限', String(rule.ip_limit || '不限')],
+    ['traffic_direction', '统计方向', directionLabels[rule.traffic_direction]],
+    ['multiplier', '计费倍率', `×${rule.multiplier}`],
+    ['ip_filter', '来源名单', filterText],
+  ];
+  return fields.map(([key, label, value]) => ({ key, label: showSource ? `${label} · ${source[key]}` : label, value }));
+}
+
 export type AssignmentState = 'pending' | 'active' | 'expired';
 
 export function assignmentState(
@@ -149,10 +191,6 @@ export function assignmentState(
   if (Date.parse(assignment.starts_at) > now) return 'pending';
   if (Date.parse(assignment.expires_at) <= now) return 'expired';
   return 'active';
-}
-
-export function modeFactor(mode: TrafficMode) {
-  return mode === 'twoway' ? 2 : 1;
 }
 
 export function isPlanDecimal(value: number, maximum: number): boolean {
@@ -169,32 +207,24 @@ export function localDateTime(value: string | number | Date) {
 
 /** 按用户与入站读取主控账本。 */
 export function usageFor(
-  user: ProxyUser,
+  user: Pick<ProxyUser, 'enabled'>,
   assignment: Pick<UserPlan, 'enabled' | 'starts_at' | 'expires_at' | 'usage' | 'limit_overrides'>,
-  plan: Pick<ProxyPlan, 'traffic_mode'>,
+  plan: PlanLimits,
   rule: PlanInbound,
   now = Date.now(),
 ): InboundUsage {
   const override = assignment.limit_overrides?.[rule.key];
-  rule = {
-    ...rule,
-    traffic_limit_gb: override?.traffic_limit_gb ?? rule.traffic_limit_gb,
-    speed_limit_mbps: override?.speed_limit_mbps ?? rule.speed_limit_mbps,
-    ip_limit: override?.ip_limit ?? rule.ip_limit,
-    ip_filter: override?.ip_filter ?? rule.ip_filter,
-    connection_limit: override?.connection_limit ?? rule.connection_limit,
-  };
-  const mode = rule.traffic_mode ?? plan.traffic_mode;
+  const effective = { ...rule, ...resolveLimits(plan, rule, override) };
   const status = assignmentState(assignment, now);
   const sample = assignment.usage?.[rule.key];
-  const available = Boolean(
-    sample?.reported_at && now - Date.parse(sample.reported_at) <= 30000 && typeof sample.billed_bytes === 'number',
-  );
+  const available = Boolean(sample?.reported_at && sample.fresh && typeof sample.billed_bytes === 'number');
   const billed = (sample?.billed_bytes ?? 0) / 1024 ** 3;
-  const limit = rule.traffic_limit_gb;
+  const limit = effective.traffic_limit_gb;
   return {
-    rule,
-    mode,
+    rule: effective,
+    source: Object.fromEntries(
+      (Object.keys(defaultLimits) as (keyof PlanLimits)[]).map((key) => [key, limitSource(key, rule, override)]),
+    ) as InboundUsage['source'],
     available,
     up: (sample?.uplink ?? 0) / 1024 ** 3,
     down: (sample?.downlink ?? 0) / 1024 ** 3,
@@ -235,8 +265,6 @@ export function daysUntil(value: string, now = Date.now()) {
   return Math.ceil((Date.parse(value) - now) / DAY);
 }
 
-export const modeLabel = (mode: TrafficMode) => (mode === 'twoway' ? '双向 ×2' : '单向 ×1');
-
 export const limitLabel = (gb: number) => (gb === 0 ? '不限' : formatGiB(gb));
 
 export const usageStateMeta: Record<UsageState, { label: string; tint: Tint | null; hollow?: boolean }> = {
@@ -253,8 +281,6 @@ export type PlanActions = {
   patchPlan: (id: string, patch: Partial<PlanPayload>, expectedUpdatedAt: string) => Promise<void>;
   removePlan: (id: string) => Promise<void>;
   assign: (userId: string, payload: UserPlanPayload, assignmentId?: string) => Promise<void>;
-  setEnabled: (id: string, enabled: boolean) => Promise<void>;
   renew: (id: string, days: number) => Promise<void>;
-  unassign: (id: string) => Promise<void>;
   resetUsage: (id: string, key: string) => Promise<void>;
 };

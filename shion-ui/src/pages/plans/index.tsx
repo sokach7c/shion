@@ -3,6 +3,7 @@ import { HugeiconsIcon } from '@hugeicons/react';
 import { useState } from 'react';
 import { LoadingText } from '@/components/feedback/loading';
 import { EmptyState, Notice } from '@/components/feedback/notice';
+import { SelectMenu } from '@/components/form/controls';
 import { TableSearch } from '@/components/table/table-toolbar';
 import { Button } from '@/components/ui/button';
 import { SegmentFilter } from '@/components/ui/segmented';
@@ -16,6 +17,7 @@ import { PlanInboundsSheet } from '@/pages/plans/plan-inbounds-sheet';
 import type { ProxyPlan } from '@/services/plans/model';
 import { plansQuery as plansQueryOptions, planActions as planWrites, usePlans } from '@/services/plans/queries';
 import { useManagedNodes } from '@/services/xray/queries';
+import { useXrayStore } from '@/services/xray/store';
 import { confirmDialog } from '@/stores/confirmation';
 import { errorMessage } from '@/utils/errors';
 
@@ -27,12 +29,13 @@ export default function PlansPage() {
   const {
     query: plansQuery,
     data: { plans, userPlans, authorizations },
-  } = usePlans();
+  } = usePlans(30_000);
   const managed = useManagedNodes(30_000);
   const warnings = new Map<string, string>();
-  const options = managed.options.map((option) => {
+  const drafts = useXrayStore((s) => s.drafts);
+  const options = managed.entries.map(({ option, state }) => {
     const authorization = authorizations[option.serverId];
-    const fresh = !!authorization?.reported_at && Date.now() - Date.parse(authorization.reported_at) <= 30000;
+    const fresh = authorization?.fresh;
     if (fresh && authorization) {
       const issues = [
         authorization.client_traffic_sample_error && '网卡采样失败，流量统计可能不完整',
@@ -42,12 +45,22 @@ export default function PlansPage() {
     }
     const acknowledged =
       fresh && authorization?.applied_revision === authorization?.revision && authorization?.keys?.includes(option.key);
+    const syncReason = authorization?.error
+      ? `授权阻塞 · ${authorization.error}`
+      : !option.enabled
+        ? '入站已停用'
+        : drafts[option.serverId] || state.latest > (state.publication?.version ?? 0)
+          ? '草稿未发布'
+          : state.runtime && !state.runtime.running
+            ? 'Xray 未运行'
+            : undefined;
     return {
       ...option,
+      syncReason,
       sync:
         !option.serverEnabled || option.online === false || authorization?.error
           ? ('blocked' as const)
-          : acknowledged
+          : !syncReason && acknowledged && option.sync === 'applied'
             ? ('applied' as const)
             : ('pending' as const),
     };
@@ -55,7 +68,17 @@ export default function PlansPage() {
   const failed = (error: unknown) => toast.error(errorMessage(error, '操作失败'));
   const [query, setQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState(ALL_GROUPS);
+  const [revision, setRevision] = useState(0);
   const [sheet, setSheet] = useState<Sheet | null>(null);
+  function reload() {
+    const latest = queryClient.getQueryData(plansQueryOptions.queryKey);
+    if (sheet?.plan && !latest?.plans.some((plan) => plan.id === sheet.plan?.id)) {
+      toast.error('套餐已删除');
+      setSheet(null);
+      return;
+    }
+    setRevision((previous) => previous + 1);
+  }
   /** 推荐切换请求进行中的套餐 → 目标状态。 */
   const [favoritePending, setFavoritePending] = useState<Record<string, boolean>>({});
   const userCounts = Object.fromEntries(plans.map((p) => [p.id, userPlans.filter((a) => a.plan_id === p.id).length]));
@@ -63,6 +86,10 @@ export default function PlansPage() {
   const groups = [...new Set(plans.map((plan) => plan.group_name))].sort((a, b) =>
     a === '' ? 1 : b === '' ? -1 : a.localeCompare(b, 'zh-CN'),
   );
+  const groupOptions = [
+    { value: ALL_GROUPS, label: '全部' },
+    ...groups.map((group) => ({ value: group || UNGROUPED, label: group || '未分组' })),
+  ];
   const activeGroup =
     groupFilter === ALL_GROUPS || groups.includes(groupFilter === UNGROUPED ? '' : groupFilter)
       ? groupFilter
@@ -161,16 +188,22 @@ export default function PlansPage() {
             clearLabel="清除搜索"
           />
           {groups.length > 1 && (
-            <SegmentFilter
-              label="按分组筛选"
-              value={activeGroup}
-              onChange={setGroupFilter}
-              className="max-md:hidden"
-              options={[
-                { value: ALL_GROUPS, label: '全部' },
-                ...groups.map((group) => ({ value: group || UNGROUPED, label: group || '未分组' })),
-              ]}
-            />
+            <>
+              <SelectMenu
+                className="max-w-36 md:hidden"
+                ariaLabel="按分组筛选"
+                options={groupOptions}
+                value={activeGroup}
+                onChange={setGroupFilter}
+              />
+              <SegmentFilter
+                label="按分组筛选"
+                value={activeGroup}
+                onChange={setGroupFilter}
+                className="max-md:hidden"
+                options={groupOptions}
+              />{' '}
+            </>
           )}
           <span className="ml-auto min-w-0 truncate text-12 text-fg-3 tnum" aria-live="polite">
             {visiblePlans.length === plans.length
@@ -205,7 +238,7 @@ export default function PlansPage() {
                 </Button>
               }
             />
-          ) : (
+          ) : plansQuery.isPending || managed.loading || plansQuery.error || managed.error ? null : (
             <EmptyState
               icon={Package}
               title="还没有套餐"
@@ -222,8 +255,10 @@ export default function PlansPage() {
       </PageContainer>{' '}
       {sheet?.type === 'plan' && (
         <PlanDialog
-          plan={sheet.plan}
-          onClose={() => setSheet(null)}
+          key={revision}
+          onReload={reload}
+          plan={plans.find((plan) => plan.id === sheet.plan?.id) ?? sheet.plan}
+          onClose={() => setSheet((current) => (current === sheet ? null : current))}
           onSaved={(id) => {
             if (sheet.plan) return void toast.success('套餐已保存');
             const created = queryClient.getQueryData(plansQueryOptions.queryKey)?.plans.find((plan) => plan.id === id);
@@ -238,10 +273,11 @@ export default function PlansPage() {
       )}
       {sheet?.type === 'inbounds' && (
         <PlanInboundsSheet
-          key={sheet.plan.id}
+          key={revision}
+          onReload={reload}
           plan={plans.find((plan) => plan.id === sheet.plan.id) ?? sheet.plan}
           options={options}
-          onClose={() => setSheet(null)}
+          onClose={() => setSheet((current) => (current === sheet ? null : current))}
         />
       )}
     </>

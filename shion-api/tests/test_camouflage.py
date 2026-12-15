@@ -168,14 +168,12 @@ class CamouflageRuntimeTests(SQLiteCase):
                     # 3. Every other root path (including unauthenticated /portal, /_shion_health, /api/v1/*) gets 404.
                     for probe_path in (
                         "/login",
-                        "/setup",
                         "/dashboard",
                         "/admin",
                         "/_shion_health",
                         "/docs",
                         "/redoc",
                         "/openapi.json",
-                        "/api/v1/setup/status",
                         "/api/v1/auth/session",
                         "/api/v1/auth/login-options",
                         "/api/v1/remote/agent.sh",

@@ -76,9 +76,20 @@ export function GeoPicker({
   const searchRef = useRef<HTMLInputElement>(null);
   const catalogue = useGeoCatalogue(open);
   const file = catalogue.data?.files.find((f) => f.kind === kind);
-  const categories = file?.categories ?? [];
+  const categories = file?.categories.map((code) => code.trim().toLowerCase()) ?? [];
   const prefix = `${kind}:`;
-  const selected = new Set(value.filter((v) => v.startsWith(prefix)).map((v) => v.slice(prefix.length)));
+  const normalized = [
+    ...new Set(
+      value
+        .map((entry) => {
+          const trimmed = entry.trim();
+          // 非 Geo 的规则可能是区分大小写的正则表达式。
+          return trimmed.toLowerCase().startsWith(prefix) ? trimmed.toLowerCase() : trimmed;
+        })
+        .filter(Boolean),
+    ),
+  ];
+  const selected = new Set(normalized.filter((v) => v.startsWith(prefix)).map((v) => v.slice(prefix.length)));
   const term = query.trim().toLowerCase().replace(prefix, '');
   const presets = geoPresets[kind].filter((p) => !term || p.code.includes(term) || p.hint.toLowerCase().includes(term));
   const presetCodes = new Set(geoPresets[kind].map((p) => p.code));
@@ -86,7 +97,7 @@ export function GeoPicker({
   const exact = term && (categories.includes(term) || presetCodes.has(term));
   const toggle = (code: string) => {
     const item = `${prefix}${code}`;
-    onChange(value.includes(item) ? value.filter((v) => v !== item) : [...value, item]);
+    onChange(normalized.includes(item) ? normalized.filter((v) => v !== item) : [...normalized, item]);
   };
   const row = (code: string, hint?: string) => {
     const on = selected.has(code);

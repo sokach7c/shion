@@ -20,12 +20,12 @@ from app.common.errors import Conflict, Invalid
 from app.lifecycle import build_resources
 from app.models import Client, ClientFakeSite, ClientRuntime, InboundIdentity, User, XrayPublication
 from app.schemas.config import AppConfig
-from app.schemas.plans import Assignment, DirectInbound, PlanPatch, PlanPayload
+from app.schemas.plans import Assignment, PlanPatch, PlanPayload
 from app.schemas.subscription import SubscriptionTemplateSettings
 from app.schemas.xray_dto import editor_dto
 from app.schemas.xray_editor import Editor, PortForward
 from app.services.fleet import clients
-from app.services.plans import direct, service
+from app.services.plans import service
 from app.services.plans.authorization import route_targets
 from app.services.subscription import delivery, personal, settings
 from app.services.xray import config, resources
@@ -154,8 +154,9 @@ class RelayTests(SQLiteCase):
         await self.publish("1")
         return await self.save("2", self.relay)
 
-    async def bind(self, rule, uid="1"):
-        return await direct.save(self.state.plans, uid, DirectInbound.model_validate({**rule, **period()}))
+    async def assign_rules(self, rules):
+        pid = await service.save_plan(self.state.plans, PlanPayload.model_validate({"name": "Test", "inbounds": rules}))
+        await service.assign(self.state.plans, "1", Assignment.model_validate({"plan_id": pid, **period()}))
 
     async def test_target_resolution_identity_fingerprint_and_protection(self):
         result = await self.setup_relay()
@@ -204,7 +205,7 @@ class RelayTests(SQLiteCase):
         with self.assertRaisesRegex(Invalid, "前缀"):
             await self.save("2", {**self.relay, "inbounds": [inbound_payload(tag="shion-fwd-relay")]}, 1)
 
-    async def test_catalog_and_package_and_direct_protection(self):
+    async def test_catalog_and_package_protection(self):
         self.landing["inbounds"].append(inbound_payload(id="second", tag="second", port=444))
         self.relay["forwards"].append({**FORWARD, "id": "disabled", "enable": False})
         await self.setup_relay()
@@ -239,8 +240,6 @@ class RelayTests(SQLiteCase):
             *[{**self.rule, "relay_forwards": [dict(REF, forward_id=fid)]} for fid in ("disabled", "plain", "missing")],
         ]:
             with self.assertRaises(Invalid):
-                await self.bind(rule)
-            with self.assertRaises(Invalid):
                 await service.save_plan(
                     self.state.plans, PlanPayload.model_validate({"name": "bad", "inbounds": [rule]})
                 )
@@ -252,22 +251,14 @@ class RelayTests(SQLiteCase):
         plan = listing["plans"][0]
         self.assertEqual(plan["inbounds"][0]["relay_forwards"], [REF])
         self.assertEqual(len((await personal.export(self.state.subscription, "1"))["nodes"]), 2)
-        await self.bind(self.rule, "2")
-        self.assertEqual((await direct.listing(self.db))["bindings"][0]["relay_forwards"], [REF])
-        for owner in ("套餐", "用户直绑"):
-            retarget = {**FORWARD, "target_inbound": {**TARGET, "resource_id": "second"}}
-            for forwards in ([], [{**FORWARD, "enable": False}], [{**CUSTOM, "id": "relay"}], [retarget]):
-                with self.assertRaisesRegex(Conflict, owner):
-                    await self.save("2", {**self.relay, "forwards": forwards}, 1)
-            with self.assertRaisesRegex(Conflict, owner):
-                await clients.remove(self.state.clients, "2")
-            if owner == "套餐":
-                update = PlanPatch.model_validate(
-                    {"expected_updated_at": plan["updated_at"], "inbounds": [{"key": "1:entry"}]}
-                )
-                await service.save_plan(self.state.plans, update, pid, partial=True)
-        binding = (await direct.listing(self.db))["bindings"][0]
-        await direct.remove(self.db, "2", binding["id"], binding["updated_at"])
+        retarget = {**FORWARD, "target_inbound": {**TARGET, "resource_id": "second"}}
+        for forwards in ([], [{**FORWARD, "enable": False}], [{**CUSTOM, "id": "relay"}], [retarget]):
+            with self.assertRaisesRegex(Conflict, "套餐"):
+                await self.save("2", {**self.relay, "forwards": forwards}, 1)
+        with self.assertRaisesRegex(Conflict, "套餐"):
+            await clients.remove(self.state.clients, "2")
+        update = PlanPatch.model_validate({"expected_updated_at": plan["updated_at"], "inbounds": [{"key": "1:entry"}]})
+        await service.save_plan(self.state.plans, update, pid, partial=True)
         await clients.remove(self.state.clients, "2")
 
     async def test_all_protocols_reuse_landing_credentials_and_transports(self):
@@ -302,8 +293,7 @@ class RelayTests(SQLiteCase):
         ]
         await self.setup_relay()
         await self.publish("2")
-        for p in protocols:
-            await self.bind({"key": "1:" + p, "relay_forwards": [{**REF, "forward_id": p}]})
+        await self.assign_rules([{"key": "1:" + p, "relay_forwards": [{**REF, "forward_id": p}]} for p in protocols])
         result = await personal.export(self.state.subscription, "1")
         self.assertFalse(result["warnings"])
         nodes = {node["key"]: node for node in result["nodes"]}
@@ -333,7 +323,7 @@ class RelayTests(SQLiteCase):
 
     async def test_offline_and_missing_relays_preserve_direct_and_fingerprint(self):
         await self.setup_relay()
-        await self.bind(self.rule)
+        await self.assign_rules([self.rule])
         first = await delivery.fingerprint(self.db, "1")
         result = await personal.export(self.state.subscription, "1")
         self.assertEqual(len(result["nodes"]), 1)
@@ -363,8 +353,13 @@ class RelayTests(SQLiteCase):
         result = await available()
         self.assertEqual(len(result["nodes"]), 1)
         self.assertIn("离线", result["warnings"][0])
-        binding = (await direct.listing(self.db))["bindings"][0]
-        await self.bind({"key": "1:entry", "expected_updated_at": binding["updated_at"]})
+        plan = (await service.list_items(self.state.plans))["plans"][0]
+        await service.save_plan(
+            self.state.plans,
+            PlanPatch.model_validate({"inbounds": [{"key": "1:entry"}], "expected_updated_at": plan["updated_at"]}),
+            plan["id"],
+            partial=True,
+        )
         self.assertNotEqual(second, await delivery.fingerprint(self.db, "1"))
         await self.save("2", {**self.relay, "forwards": []}, 1)
 
@@ -397,8 +392,7 @@ class RelayTests(SQLiteCase):
         ]
         await self.setup_relay()
         await self.publish("2")
-        for p in cases:
-            await self.bind({"key": "1:" + p, "relay_forwards": [{**REF, "forward_id": p}]})
+        await self.assign_rules([{"key": "1:" + p, "relay_forwards": [{**REF, "forward_id": p}]} for p in cases])
         result = await personal.export(self.state.subscription, "1")
         nodes = {node["key"]: node for node in result["nodes"]}
         for p in cases:
@@ -433,8 +427,7 @@ class RelayTests(SQLiteCase):
         pid = await service.save_plan(
             self.state.plans, PlanPayload.model_validate({"name": "旗舰版", "inbounds": [self.rule]})
         )
-        await self.bind(self.rule, "2")
-        with self.assertRaisesRegex(Conflict, "香港入口.*套餐「旗舰版」.*用户直绑（test2）"):
+        with self.assertRaisesRegex(Conflict, "香港入口.*套餐「旗舰版」"):
             await self.save("2", {**editor_payload(), "forwards": []}, 1)
         plan = (await service.list_items(self.state.plans))["plans"][0]
         await service.save_plan(
@@ -443,5 +436,4 @@ class RelayTests(SQLiteCase):
             pid,
             partial=True,
         )
-        with self.assertRaisesRegex(Conflict, "香港入口.*用户直绑（test2）"):
-            await clients.remove(self.state.clients, "2")
+        await clients.remove(self.state.clients, "2")

@@ -12,11 +12,11 @@ import type { Tint } from '@/constants/tint';
 import { cn } from '@/lib/utils';
 import {
   assignmentState,
+  billingLabel,
   daysUntil,
   type InboundUsage,
   type LimitOverrides,
   limitLabel,
-  modeFactor,
   type PlanInbound,
   type ProxyPlan,
   type ProxyUser,
@@ -187,7 +187,7 @@ function InboundUsageCard({
       </dl>
       <footer className="flex items-center justify-between gap-3 border-t border-line-subtle bg-inset/40 py-1.5 pr-2 pl-4">
         <span className="min-w-0 truncate text-11 text-fg-3 tnum">
-          ×{modeFactor(usage.mode)} ×{rule.multiplier} · 自 {shortDate(usage.since)}
+          {billingLabel(usage.rule)} · 自 {shortDate(usage.since)}
           {usage.nextReset ? ` · ${shortDate(usage.nextReset)} 重置` : ''}
         </span>
         <Button variant="ghost" size="xs" className="text-fg-3" onClick={onReset}>

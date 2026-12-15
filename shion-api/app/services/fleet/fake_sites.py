@@ -108,6 +108,51 @@ async def binding(db: AsyncSession, cid):
     return await db.scalar(select(ClientFakeSite).where(ClientFakeSite.client_id == cid))
 
 
+async def site_busy(session: AsyncSession, cid: str) -> bool:
+    return (
+        await session.scalar(
+            select(Task.id)
+            .where(Task.lock_key == f"fake_sites.operation:{cid}", Task.status.in_(["pending", "running"]))
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def matches_binding(item, live):
+    digest = item["result"].get("applied_digest")
+    action = item["result"].get("requested_action")
+    if action == "deploy" and (
+        live.get("digest") != item["result"].get("requested_digest")
+        or item["site_id"] != item["result"].get("requested_site_id")
+    ):
+        return False
+    if action == "remove" or item["pending_site_id"] or not digest or live.get("removed"):
+        return False
+    if action in {"deploy", "configure"}:
+        desired = item["desired_access"]
+        if (desired.get("address"), desired.get("port")) != (item["address"], item["port"]):
+            return False
+        if bool(desired.get("https")) != bool(item["applied_access"].get("https")):
+            return False
+        if desired.get("https") and any(
+            desired.get(key) != item["applied_access"].get(key)
+            for key in ("domain", "certificate_id", "version_id", "fingerprint", "execution_id")
+        ):
+            return False
+    if action in {"start", "stop"} and live.get("running") is not (action == "start"):
+        return False
+    return (
+        live.get("status") == "confirmed"
+        and live.get("digest") == digest
+        and live.get("address") == item["address"]
+        and live.get("port") == item["port"]
+        and live["access"] == item["applied_access"]
+        and live.get("enabled") is not None
+        and live.get("enabled") == live.get("running")
+    )
+
+
 async def _build_client_site_item(session: AsyncSession, cid: str, row: ClientFakeSite) -> dict:
     item = {
         key: getattr(row, key)
@@ -130,7 +175,7 @@ async def _build_client_site_item(session: AsyncSession, cid: str, row: ClientFa
     item["certificate_installation"] = (
         {key: getattr(execution, key) for key in ("status", "file_status", "error_code")} if execution else None
     )
-    item["syncing"] = await maintenance_busy(session, cid)
+    item["syncing"] = row.status in {"pending", "running"} or await site_busy(session, cid)
     return item
 
 
@@ -154,8 +199,21 @@ async def client_state(state: FakeSiteState, cid):
             return {"site": None}
         item = await _build_client_site_item(session, cid, row)
         enabled = client.enabled
-    item["live"] = await _fetch_live_status(state, cid, item["id"]) if enabled else {"status": "unknown"}
-    return {"site": item}
+    live = await _fetch_live_status(state, cid, item["id"]) if enabled else {"status": "unknown"}
+    if item["status"] in {"failed", "unknown"} and not item["syncing"] and matches_binding(item, live):
+        async with state.db.session(write=True, lock_key=("resources", f"client:{cid}")) as session:
+            client = await session.get(Client, cid)
+            row = await binding(session, cid)
+            if not row:
+                return {"site": None}
+            current = await _build_client_site_item(session, cid, row)
+            if current != item or not client or not client.enabled or await maintenance_busy(session, cid):
+                return {"site": {**current, "live": {"status": "unknown"}}}
+            row.status = "confirmed"
+            row.result = {**row.result, **live, "error_code": None}
+            await session.flush()
+            item.update(status=row.status, result=row.result, updated_at=row.updated_at)
+    return {"site": {**item, "live": live}}
 
 
 def sign(secret, value):
@@ -265,6 +323,8 @@ async def enqueue(state: FakeSiteState, cid, data, actor=None, log=None):
                 "applied_digest": row.result.get("applied_digest", ""),
                 "site_name": row.result.get("site_name"),
             }
+            if action == "deploy":
+                row.result.update(requested_digest=operation["digest"], requested_site_id=row.pending_site_id)
             task_id = await state.tasks.enqueue_in_session(
                 session,
                 "fake_sites.operation",

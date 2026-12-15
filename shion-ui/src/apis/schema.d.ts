@@ -2102,23 +2102,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/plans/direct-bindings": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Direct Bindings */
-        get: operations["direct_bindings_api_v1_plans_direct_bindings_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/plans/relay-forwards": {
         parameters: {
             query?: never;
@@ -2148,40 +2131,6 @@ export interface paths {
         put: operations["assign_api_v1_plans_users__user_id__put"];
         post?: never;
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/plans/users/{user_id}/inbounds": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Bind Inbound */
-        put: operations["bind_inbound_api_v1_plans_users__user_id__inbounds_put"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/plans/users/{user_id}/inbounds/{binding_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /** Unbind Inbound */
-        delete: operations["unbind_inbound_api_v1_plans_users__user_id__inbounds__binding_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2731,7 +2680,25 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/setup/initialize": {
+    "/api/v1/shared-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Files */
+        get: operations["list_files_api_v1_shared_files_get"];
+        put?: never;
+        /** Create File */
+        post: operations["create_file_api_v1_shared_files_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shared-files/directory": {
         parameters: {
             query?: never;
             header?: never;
@@ -2739,47 +2706,32 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        put?: never;
-        /** Setup Initialize */
-        post: operations["setup_initialize_api_v1_setup_initialize_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/setup/restore": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Setup Restore */
-        post: operations["setup_restore_api_v1_setup_restore_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/setup/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Setup Status */
-        get: operations["setup_status_api_v1_setup_status_get"];
         put?: never;
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /** Set Directory Visibility */
+        patch: operations["set_directory_visibility_api_v1_shared_files_directory_patch"];
+        trace?: never;
+    };
+    "/api/v1/shared-files/{file_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get File */
+        get: operations["get_file_api_v1_shared_files__file_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete File */
+        delete: operations["delete_file_api_v1_shared_files__file_id__delete"];
+        options?: never;
+        head?: never;
+        /** Update File */
+        patch: operations["update_file_api_v1_shared_files__file_id__patch"];
         trace?: never;
     };
     "/api/v1/tasks": {
@@ -3288,10 +3240,6 @@ export interface components {
         ApiResponse_DetectedRule_: {
             data: components["schemas"]["DetectedRule"];
         };
-        /** ApiResponse[DirectData] */
-        ApiResponse_DirectData_: {
-            data: components["schemas"]["DirectData"];
-        };
         /** ApiResponse[DisplayReset] */
         ApiResponse_DisplayReset_: {
             data: components["schemas"]["DisplayReset"];
@@ -3489,10 +3437,6 @@ export interface components {
         ApiResponse_ResourceUsage_: {
             data: components["schemas"]["ResourceUsage"];
         };
-        /** ApiResponse[RestoreResult] */
-        ApiResponse_RestoreResult_: {
-            data: components["schemas"]["RestoreResult"];
-        };
         /** ApiResponse[RotatedLink] */
         ApiResponse_RotatedLink_: {
             data: components["schemas"]["RotatedLink"];
@@ -3517,9 +3461,13 @@ export interface components {
         ApiResponse_SessionRecord_: {
             data: components["schemas"]["SessionRecord"];
         };
-        /** ApiResponse[SetupStatus] */
-        ApiResponse_SetupStatus_: {
-            data: components["schemas"]["SetupStatus"];
+        /** ApiResponse[SharedDirectoryResult] */
+        ApiResponse_SharedDirectoryResult_: {
+            data: components["schemas"]["SharedDirectoryResult"];
+        };
+        /** ApiResponse[SharedFileDetail] */
+        ApiResponse_SharedFileDetail_: {
+            data: components["schemas"]["SharedFileDetail"];
         };
         /** ApiResponse[SiteReport] */
         ApiResponse_SiteReport_: {
@@ -3699,6 +3647,11 @@ export interface components {
             /** Data */
             data: components["schemas"]["MaintenanceProgress"][];
         };
+        /** ApiResponse[list[SharedFileSummary]] */
+        ApiResponse_list_SharedFileSummary__: {
+            /** Data */
+            data: components["schemas"]["SharedFileSummary"][];
+        };
         /** ApiResponse[list[SiteView]] */
         ApiResponse_list_SiteView__: {
             /** Data */
@@ -3807,6 +3760,8 @@ export interface components {
             client_traffic_sample_error: boolean;
             /** Error */
             error?: string | null;
+            /** Fresh */
+            fresh: boolean;
             /** Keys */
             keys?: string[];
             /** Reported At */
@@ -4058,6 +4013,14 @@ export interface components {
             /** Templatedefaults */
             templateDefaults: {
                 [key: string]: string[];
+            };
+            /** Templateruleedits */
+            templateRuleEdits: {
+                [key: string]: {
+                    [key: string]: {
+                        [key: string]: boolean;
+                    };
+                };
             };
             /** Templateschema */
             templateSchema: string;
@@ -4597,13 +4560,6 @@ export interface components {
             /** Expected Version */
             expected_version: number;
         };
-        /** CredentialView */
-        CredentialView: {
-            /** User Id */
-            user_id: string;
-            /** Version */
-            version: number;
-        };
         /**
          * Currency
          * @enum {string}
@@ -4780,148 +4736,6 @@ export interface components {
             name: string;
             /** Path */
             path: string;
-        };
-        /** DirectData */
-        DirectData: {
-            /** Bindings */
-            bindings: components["schemas"]["DirectView"][];
-            /** Credentials */
-            credentials: components["schemas"]["CredentialView"][];
-        };
-        /** DirectInbound */
-        DirectInbound: {
-            /**
-             * Connection Limit
-             * @default 0
-             */
-            connection_limit: number;
-            /**
-             * Enabled
-             * @default true
-             */
-            enabled: boolean;
-            /** Expected Updated At */
-            expected_updated_at?: string | null;
-            /**
-             * Expires At
-             * Format: date-time
-             */
-            expires_at: string;
-            ip_filter?: components["schemas"]["IPFilter"];
-            /**
-             * Ip Limit
-             * @default 0
-             */
-            ip_limit: number;
-            /**
-             * Is Reset
-             * @default false
-             */
-            is_reset: boolean;
-            /** Key */
-            key: string;
-            /**
-             * Multiplier
-             * @default 1
-             */
-            multiplier: number | string;
-            /** Relay Forwards */
-            relay_forwards?: components["schemas"]["RelayForwardRef"][];
-            /**
-             * Reset Day
-             * @default 1
-             */
-            reset_day: number;
-            /**
-             * Speed Limit Mbps
-             * @default 0
-             */
-            speed_limit_mbps: number | string;
-            /**
-             * Starts At
-             * Format: date-time
-             */
-            starts_at: string;
-            /** @default total */
-            traffic_direction: components["schemas"]["TrafficDirection"];
-            /**
-             * Traffic Limit Gb
-             * @default 0
-             */
-            traffic_limit_gb: number | string;
-            /** @default oneway */
-            traffic_mode: components["schemas"]["TrafficMode"];
-        };
-        /** DirectView */
-        DirectView: {
-            /**
-             * Connection Limit
-             * @default 0
-             */
-            connection_limit: number;
-            /**
-             * Enabled
-             * @default true
-             */
-            enabled: boolean;
-            /** Expected Updated At */
-            expected_updated_at?: string | null;
-            /**
-             * Expires At
-             * Format: date-time
-             */
-            expires_at: string;
-            /** Id */
-            id: string;
-            ip_filter?: components["schemas"]["IPFilter"];
-            /**
-             * Ip Limit
-             * @default 0
-             */
-            ip_limit: number;
-            /**
-             * Is Reset
-             * @default false
-             */
-            is_reset: boolean;
-            /** Key */
-            key: string;
-            /**
-             * Multiplier
-             * @default 1
-             */
-            multiplier: string;
-            /** Relay Forwards */
-            relay_forwards?: components["schemas"]["RelayForwardRef"][];
-            /**
-             * Reset Day
-             * @default 1
-             */
-            reset_day: number;
-            /**
-             * Speed Limit Mbps
-             * @default 0
-             */
-            speed_limit_mbps: string;
-            /**
-             * Starts At
-             * Format: date-time
-             */
-            starts_at: string;
-            /** @default total */
-            traffic_direction: components["schemas"]["TrafficDirection"];
-            /**
-             * Traffic Limit Gb
-             * @default 0
-             */
-            traffic_limit_gb: string;
-            /** @default oneway */
-            traffic_mode: components["schemas"]["TrafficMode"];
-            /** Updated At */
-            updated_at: string;
-            usage: components["schemas"]["UsageView"] | null;
-            /** User Id */
-            user_id: string;
         };
         /** DisplayReset */
         DisplayReset: {
@@ -5511,8 +5325,11 @@ export interface components {
             ip_filter?: components["schemas"]["IPFilter"] | null;
             /** Ip Limit */
             ip_limit?: number | null;
+            /** Multiplier */
+            multiplier?: number | string | null;
             /** Speed Limit Mbps */
             speed_limit_mbps?: number | string | null;
+            traffic_direction?: components["schemas"]["TrafficDirection"] | null;
             /** Traffic Limit Gb */
             traffic_limit_gb?: number | string | null;
         };
@@ -5523,8 +5340,11 @@ export interface components {
             ip_filter?: components["schemas"]["IPFilter"] | null;
             /** Ip Limit */
             ip_limit?: number | null;
+            /** Multiplier */
+            multiplier?: string | null;
             /** Speed Limit Mbps */
             speed_limit_mbps?: string | null;
+            traffic_direction?: components["schemas"]["TrafficDirection"] | null;
             /** Traffic Limit Gb */
             traffic_limit_gb?: string | null;
         };
@@ -6052,75 +5872,6 @@ export interface components {
             /** Password */
             password: string;
         };
-        /** PersonalDirectBinding */
-        PersonalDirectBinding: {
-            /**
-             * Connection Limit
-             * @default 0
-             */
-            connection_limit: number;
-            /**
-             * Enabled
-             * @default true
-             */
-            enabled: boolean;
-            /** Expected Updated At */
-            expected_updated_at?: string | null;
-            /**
-             * Expires At
-             * Format: date-time
-             */
-            expires_at: string;
-            /** Id */
-            id: string;
-            ip_filter?: components["schemas"]["IPFilter"];
-            /**
-             * Ip Limit
-             * @default 0
-             */
-            ip_limit: number;
-            /**
-             * Is Reset
-             * @default false
-             */
-            is_reset: boolean;
-            /** Key */
-            key: string;
-            /**
-             * Multiplier
-             * @default 1
-             */
-            multiplier: string;
-            /** Relay Forwards */
-            relay_forwards?: components["schemas"]["RelayForwardRef"][];
-            /**
-             * Reset Day
-             * @default 1
-             */
-            reset_day: number;
-            /**
-             * Speed Limit Mbps
-             * @default 0
-             */
-            speed_limit_mbps: string;
-            /**
-             * Starts At
-             * Format: date-time
-             */
-            starts_at: string;
-            /** @default total */
-            traffic_direction: components["schemas"]["TrafficDirection"];
-            /**
-             * Traffic Limit Gb
-             * @default 0
-             */
-            traffic_limit_gb: string;
-            /** @default oneway */
-            traffic_mode: components["schemas"]["TrafficMode"];
-            /** Updated At */
-            updated_at: string;
-            usage: components["schemas"]["UsageView"] | null;
-        };
         /** PersonalSubscriptionExport */
         PersonalSubscriptionExport: {
             /** Nodes */
@@ -6143,26 +5894,127 @@ export interface components {
         };
         /** PlanInbound */
         "PlanInbound-Input": {
+            /** Connection Limit */
+            connection_limit?: number | null;
+            ip_filter?: components["schemas"]["IPFilter"] | null;
+            /** Ip Limit */
+            ip_limit?: number | null;
+            /** Key */
+            key: string;
+            /** Multiplier */
+            multiplier?: number | string | null;
+            /** Relay Forwards */
+            relay_forwards?: components["schemas"]["RelayForwardRef"][];
+            /** Speed Limit Mbps */
+            speed_limit_mbps?: number | string | null;
+            traffic_direction?: components["schemas"]["TrafficDirection"] | null;
+            /** Traffic Limit Gb */
+            traffic_limit_gb?: number | string | null;
+        };
+        /** PlanInbound */
+        "PlanInbound-Output": {
+            /** Connection Limit */
+            connection_limit?: number | null;
+            ip_filter?: components["schemas"]["IPFilter"] | null;
+            /** Ip Limit */
+            ip_limit?: number | null;
+            /** Key */
+            key: string;
+            /** Multiplier */
+            multiplier?: string | null;
+            /** Relay Forwards */
+            relay_forwards?: components["schemas"]["RelayForwardRef"][];
+            /** Speed Limit Mbps */
+            speed_limit_mbps?: string | null;
+            traffic_direction?: components["schemas"]["TrafficDirection"] | null;
+            /** Traffic Limit Gb */
+            traffic_limit_gb?: string | null;
+        };
+        /** PlanPatch */
+        PlanPatch: {
+            /** Connection Limit */
+            connection_limit?: number | null;
+            /** Cycle Days */
+            cycle_days?: number | null;
+            /** Description */
+            description?: string | null;
+            /** Expected Updated At */
+            expected_updated_at: string;
+            /** Group Name */
+            group_name?: string | null;
+            /** Inbounds */
+            inbounds?: components["schemas"]["PlanInbound-Input"][] | null;
+            ip_filter?: components["schemas"]["IPFilter"] | null;
+            /** Ip Limit */
+            ip_limit?: number | null;
+            /** Is Favorite */
+            is_favorite?: boolean | null;
+            /** Is Reset */
+            is_reset?: boolean | null;
+            /** Multiplier */
+            multiplier?: number | string | null;
+            /** Name */
+            name?: string | null;
+            /** Reset Day */
+            reset_day?: number | null;
+            /** Speed Limit Mbps */
+            speed_limit_mbps?: number | string | null;
+            traffic_direction?: components["schemas"]["TrafficDirection"] | null;
+            /** Traffic Limit Gb */
+            traffic_limit_gb?: number | string | null;
+        };
+        /** PlanPayload */
+        PlanPayload: {
             /**
              * Connection Limit
              * @default 0
              */
             connection_limit: number;
+            /**
+             * Cycle Days
+             * @default 30
+             */
+            cycle_days: number;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /**
+             * Group Name
+             * @default
+             */
+            group_name: string;
+            /** Inbounds */
+            inbounds?: components["schemas"]["PlanInbound-Input"][];
             ip_filter?: components["schemas"]["IPFilter"];
             /**
              * Ip Limit
              * @default 0
              */
             ip_limit: number;
-            /** Key */
-            key: string;
+            /**
+             * Is Favorite
+             * @default false
+             */
+            is_favorite: boolean;
+            /**
+             * Is Reset
+             * @default false
+             */
+            is_reset: boolean;
             /**
              * Multiplier
              * @default 1
              */
             multiplier: number | string;
-            /** Relay Forwards */
-            relay_forwards?: components["schemas"]["RelayForwardRef"][];
+            /** Name */
+            name: string;
+            /**
+             * Reset Day
+             * @default 1
+             */
+            reset_day: number;
             /**
              * Speed Limit Mbps
              * @default 0
@@ -6175,148 +6027,81 @@ export interface components {
              * @default 0
              */
             traffic_limit_gb: number | string;
-            traffic_mode?: components["schemas"]["TrafficMode"] | null;
         };
-        /** PlanInbound */
-        "PlanInbound-Output": {
+        /** PlanUpdate */
+        PlanUpdate: {
             /**
              * Connection Limit
              * @default 0
              */
             connection_limit: number;
+            /**
+             * Cycle Days
+             * @default 30
+             */
+            cycle_days: number;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Expected Updated At */
+            expected_updated_at: string;
+            /**
+             * Group Name
+             * @default
+             */
+            group_name: string;
+            /** Inbounds */
+            inbounds?: components["schemas"]["PlanInbound-Input"][];
             ip_filter?: components["schemas"]["IPFilter"];
             /**
              * Ip Limit
              * @default 0
              */
             ip_limit: number;
-            /** Key */
-            key: string;
+            /**
+             * Is Favorite
+             * @default false
+             */
+            is_favorite: boolean;
+            /**
+             * Is Reset
+             * @default false
+             */
+            is_reset: boolean;
             /**
              * Multiplier
              * @default 1
              */
-            multiplier: string;
-            /** Relay Forwards */
-            relay_forwards?: components["schemas"]["RelayForwardRef"][];
+            multiplier: number | string;
+            /** Name */
+            name: string;
+            /**
+             * Reset Day
+             * @default 1
+             */
+            reset_day: number;
             /**
              * Speed Limit Mbps
              * @default 0
              */
-            speed_limit_mbps: string;
+            speed_limit_mbps: number | string;
             /** @default total */
             traffic_direction: components["schemas"]["TrafficDirection"];
             /**
              * Traffic Limit Gb
              * @default 0
              */
-            traffic_limit_gb: string;
-            traffic_mode?: components["schemas"]["TrafficMode"] | null;
-        };
-        /** PlanPatch */
-        PlanPatch: {
-            /** Cycle Days */
-            cycle_days?: number | null;
-            /** Description */
-            description?: string | null;
-            /** Expected Updated At */
-            expected_updated_at: string;
-            /** Group Name */
-            group_name?: string | null;
-            /** Inbounds */
-            inbounds?: components["schemas"]["PlanInbound-Input"][] | null;
-            /** Is Favorite */
-            is_favorite?: boolean | null;
-            /** Is Reset */
-            is_reset?: boolean | null;
-            /** Name */
-            name?: string | null;
-            /** Reset Day */
-            reset_day?: number | null;
-            traffic_mode?: components["schemas"]["TrafficMode"] | null;
-        };
-        /** PlanPayload */
-        PlanPayload: {
-            /**
-             * Cycle Days
-             * @default 30
-             */
-            cycle_days: number;
-            /**
-             * Description
-             * @default
-             */
-            description: string;
-            /**
-             * Group Name
-             * @default
-             */
-            group_name: string;
-            /** Inbounds */
-            inbounds?: components["schemas"]["PlanInbound-Input"][];
-            /**
-             * Is Favorite
-             * @default false
-             */
-            is_favorite: boolean;
-            /**
-             * Is Reset
-             * @default false
-             */
-            is_reset: boolean;
-            /** Name */
-            name: string;
-            /**
-             * Reset Day
-             * @default 1
-             */
-            reset_day: number;
-            /** @default oneway */
-            traffic_mode: components["schemas"]["TrafficMode"];
-        };
-        /** PlanUpdate */
-        PlanUpdate: {
-            /**
-             * Cycle Days
-             * @default 30
-             */
-            cycle_days: number;
-            /**
-             * Description
-             * @default
-             */
-            description: string;
-            /** Expected Updated At */
-            expected_updated_at: string;
-            /**
-             * Group Name
-             * @default
-             */
-            group_name: string;
-            /** Inbounds */
-            inbounds?: components["schemas"]["PlanInbound-Input"][];
-            /**
-             * Is Favorite
-             * @default false
-             */
-            is_favorite: boolean;
-            /**
-             * Is Reset
-             * @default false
-             */
-            is_reset: boolean;
-            /** Name */
-            name: string;
-            /**
-             * Reset Day
-             * @default 1
-             */
-            reset_day: number;
-            /** @default oneway */
-            traffic_mode: components["schemas"]["TrafficMode"];
+            traffic_limit_gb: number | string;
         };
         /** PlanView */
         PlanView: {
+            /**
+             * Connection Limit
+             * @default 0
+             */
+            connection_limit: number;
             /** Created At */
             created_at: string;
             /**
@@ -6338,6 +6123,12 @@ export interface components {
             id: string;
             /** Inbounds */
             inbounds?: components["schemas"]["PlanInbound-Output"][];
+            ip_filter?: components["schemas"]["IPFilter"];
+            /**
+             * Ip Limit
+             * @default 0
+             */
+            ip_limit: number;
             /**
              * Is Favorite
              * @default false
@@ -6348,6 +6139,11 @@ export interface components {
              * @default false
              */
             is_reset: boolean;
+            /**
+             * Multiplier
+             * @default 1
+             */
+            multiplier: string;
             /** Name */
             name: string;
             /**
@@ -6355,8 +6151,18 @@ export interface components {
              * @default 1
              */
             reset_day: number;
-            /** @default oneway */
-            traffic_mode: components["schemas"]["TrafficMode"];
+            /**
+             * Speed Limit Mbps
+             * @default 0
+             */
+            speed_limit_mbps: string;
+            /** @default total */
+            traffic_direction: components["schemas"]["TrafficDirection"];
+            /**
+             * Traffic Limit Gb
+             * @default 0
+             */
+            traffic_limit_gb: string;
             /** Updated At */
             updated_at: string;
         };
@@ -6853,22 +6659,6 @@ export interface components {
             /** Stage */
             stage: string;
         };
-        /** RestoreResult */
-        RestoreResult: {
-            /** Backup Created At */
-            backup_created_at: string;
-            /**
-             * Engine
-             * @enum {string}
-             */
-            engine: "sqlite" | "postgresql";
-            /** Https Disabled */
-            https_disabled: boolean;
-            /** Public Url */
-            public_url: string;
-            /** Restored */
-            restored: boolean;
-        };
         /** RotatedLink */
         RotatedLink: {
             /** Rotated */
@@ -7222,49 +7012,6 @@ export interface components {
             /** Stats User */
             stats_user: boolean;
         };
-        /** SetupInitializeRequest */
-        SetupInitializeRequest: {
-            /**
-             * Email
-             * @default
-             */
-            email: string;
-            /**
-             * Nickname
-             * @default 超级管理员
-             */
-            nickname: string;
-            /** Password */
-            password: string;
-            /**
-             * Phone
-             * @default
-             */
-            phone: string;
-            /** Public Url */
-            public_url: string;
-            /** Setup Token */
-            setup_token: string;
-            /**
-             * Username
-             * @default admin
-             */
-            username: string;
-        };
-        /** SetupStatus */
-        SetupStatus: {
-            /**
-             * Database Type
-             * @enum {string}
-             */
-            database_type: "sqlite" | "postgresql";
-            /** Default Public Url */
-            default_public_url: string;
-            /** Initialized */
-            initialized: boolean;
-            /** Max Backup Bytes */
-            max_backup_bytes: number;
-        };
         /** Shadowsocks */
         Shadowsocks: {
             /**
@@ -7279,6 +7026,126 @@ export interface components {
             network: "tcp" | "udp" | "tcp,udp";
             /** Password */
             password: string;
+        };
+        /** SharedDirectoryResult */
+        SharedDirectoryResult: {
+            /** Updated */
+            updated: number;
+        };
+        /** SharedDirectoryVisibility */
+        SharedDirectoryVisibility: {
+            /** Enabled */
+            enabled: boolean;
+            /** Prefix */
+            prefix: string;
+        };
+        /** SharedFileCreate */
+        SharedFileCreate: {
+            /**
+             * Content
+             * @default
+             */
+            content: string;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Format */
+            format?: ("yaml" | "json" | "plaintext") | null;
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /** Path */
+            path: string;
+        };
+        /** SharedFileDetail */
+        SharedFileDetail: {
+            /** Content */
+            content: string;
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Created At */
+            created_at: string;
+            /** Description */
+            description: string;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "yaml" | "json" | "plaintext";
+            /** Id */
+            id: string;
+            /** Last Accessed At */
+            last_accessed_at: string | null;
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+            /** Public Path */
+            public_path: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Updated At */
+            updated_at: string;
+            /** Url */
+            url: string;
+        };
+        /** SharedFileSummary */
+        SharedFileSummary: {
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Created At */
+            created_at: string;
+            /** Description */
+            description: string;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "yaml" | "json" | "plaintext";
+            /** Id */
+            id: string;
+            /** Last Accessed At */
+            last_accessed_at: string | null;
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+            /** Public Path */
+            public_path: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Updated At */
+            updated_at: string;
+            /** Url */
+            url: string;
+        };
+        /** SharedFileUpdate */
+        SharedFileUpdate: {
+            /** Content */
+            content?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Format */
+            format?: ("yaml" | "json" | "plaintext") | null;
+            /** Name */
+            name?: string | null;
+            /** Path */
+            path?: string | null;
         };
         /** SiteAccess */
         SiteAccess: {
@@ -7643,8 +7510,6 @@ export interface components {
         /** SubscriptionOverview */
         SubscriptionOverview: {
             assignment: components["schemas"]["AssignmentView"] | null;
-            /** Direct Bindings */
-            direct_bindings?: components["schemas"]["PersonalDirectBinding"][];
             /** Formats */
             formats: components["schemas"]["SubscriptionFormat"][];
             /** Links Expires At */
@@ -7701,10 +7566,10 @@ export interface components {
             };
             /**
              * Template
-             * @default standard
+             * @default personal
              * @enum {string}
              */
-            template: "minimal" | "standard" | "full";
+            template: "minimal" | "standard" | "personal" | "full";
             /** Templates */
             templates: string[];
         };
@@ -7762,10 +7627,10 @@ export interface components {
             node_name_template: string;
             /**
              * Template
-             * @default standard
+             * @default personal
              * @enum {string}
              */
-            template: "minimal" | "standard" | "full";
+            template: "minimal" | "standard" | "personal" | "full";
         };
         /** SubscriptionUpdatePayload */
         SubscriptionUpdatePayload: {
@@ -7907,7 +7772,7 @@ export interface components {
              * Template
              * @enum {string}
              */
-            template: "minimal" | "standard" | "full";
+            template: "minimal" | "standard" | "personal" | "full";
             /** Testinterval */
             testInterval: number;
             /** Testurl */
@@ -8291,11 +8156,6 @@ export interface components {
             /** Value */
             value: string | null;
         };
-        /**
-         * TrafficMode
-         * @enum {string}
-         */
-        TrafficMode: "oneway" | "twoway";
         /** TrafficQuery */
         TrafficQuery: {
             /** Client Ids */
@@ -8378,6 +8238,8 @@ export interface components {
             connections: number;
             /** Downlink */
             downlink: number | string;
+            /** Fresh */
+            fresh: boolean;
             /** Next Reset */
             next_reset?: string | null;
             /** Period Start */
@@ -8529,6 +8391,8 @@ export interface components {
         };
         /** UserView */
         UserView: {
+            /** Credential Version */
+            credential_version: number;
             /** Enabled */
             enabled: boolean;
             /** Id */
@@ -13253,26 +13117,6 @@ export interface operations {
             };
         };
     };
-    direct_bindings_api_v1_plans_direct_bindings_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_DirectData_"];
-                };
-            };
-        };
-    };
     relay_forwards_api_v1_plans_relay_forwards_get: {
         parameters: {
             query?: never;
@@ -13317,75 +13161,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_IDResult_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    bind_inbound_api_v1_plans_users__user_id__inbounds_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                user_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DirectInbound"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_IDResult_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    unbind_inbound_api_v1_plans_users__user_id__inbounds__binding_id__delete: {
-        parameters: {
-            query: {
-                expected_updated_at: string;
-            };
-            header?: never;
-            path: {
-                user_id: string;
-                binding_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_NoneType_"];
                 };
             };
             /** @description Validation Error */
@@ -14752,7 +14527,27 @@ export interface operations {
             };
         };
     };
-    setup_initialize_api_v1_setup_initialize_post: {
+    list_files_api_v1_shared_files_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_list_SharedFileSummary__"];
+                };
+            };
+        };
+    };
+    create_file_api_v1_shared_files_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -14761,17 +14556,17 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["SetupInitializeRequest"];
+                "application/json": components["schemas"]["SharedFileCreate"];
             };
         };
         responses: {
             /** @description Successful Response */
-            200: {
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiResponse_SessionRecord_"];
+                    "application/json": components["schemas"]["ApiResponse_SharedFileDetail_"];
                 };
             };
             /** @description Validation Error */
@@ -14785,47 +14580,48 @@ export interface operations {
             };
         };
     };
-    setup_restore_api_v1_setup_restore_post: {
-        parameters: {
-            query?: {
-                public_url?: string;
-            };
-            header: {
-                "X-Shion-Setup-Token": string;
-                "X-Shion-Backup-Passphrase": string;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_RestoreResult_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    setup_status_api_v1_setup_status_get: {
+    set_directory_visibility_api_v1_shared_files_directory_patch: {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedDirectoryVisibility"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_SharedDirectoryResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_file_api_v1_shared_files__file_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                file_id: string;
+            };
+            cookie?: never;
+        };
         requestBody?: never;
         responses: {
             /** @description Successful Response */
@@ -14834,7 +14630,82 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiResponse_SetupStatus_"];
+                    "application/json": components["schemas"]["ApiResponse_SharedFileDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_file_api_v1_shared_files__file_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NoneType_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_file_api_v1_shared_files__file_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedFileUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_SharedFileDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -53,7 +53,7 @@ async def classify(listener, secure_port, scope, send):
     portal_header = (b"x-shion-portal", b"1") in scope.get("headers", [])
     portal_page = path in {"/portal", "/portal/"}
     portal_assets = path.startswith("/portal/assets/") or path == "/portal/favicon.svg"
-    download = path.startswith("/s/") and len(path.split("/")) == 3
+    download = path.startswith("/f/") or (path.startswith("/s/") and len(path.split("/")) == 3)
     portal = portal_page or portal_assets or portal_header or download or path.startswith("/portal/")
     on_sub = distinct_sub and host == sub_host
     scope["shion.on_sub"] = on_sub

@@ -83,7 +83,9 @@ export function PortalLinkDialog({ user, onClose }: { user: ProxyUser; onClose: 
               description="旧链接及该用户已打开的门户会话立即失效，新链接会显示在这里并复制到剪贴板。"
               confirmText="轮转"
               variant="warning"
-              onConfirm={() => rotate.mutate()}
+              onConfirm={async () => {
+                await rotate.mutateAsync().catch(() => undefined);
+              }}
               trigger={
                 <Button variant="outline" size="sm" disabled={rotate.isPending}>
                   <HugeiconsIcon

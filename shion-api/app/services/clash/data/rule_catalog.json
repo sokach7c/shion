@@ -199,6 +199,14 @@
    "path": "geosite/google-gemini.mrs"
   },
   {
+   "id": "xai",
+   "name": "xai",
+   "nameZh": "xAI (Grok)",
+   "category": "ai",
+   "behavior": "domain",
+   "path": "geosite/xai.mrs"
+  },
+  {
    "id": "github-copilot",
    "name": "github-copilot",
    "nameZh": "GitHub Copilot",

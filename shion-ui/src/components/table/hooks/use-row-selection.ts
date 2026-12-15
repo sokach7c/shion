@@ -17,6 +17,7 @@ export interface RowSelection {
   ) => void;
   toggleAll: () => void;
   selectAll: () => void;
+  deselect: (ids: string[]) => void;
   clear: () => void;
 }
 
@@ -76,6 +77,12 @@ export function useRowSelection(visibleIds: readonly string[]): RowSelection {
     toggle,
     toggleAll,
     selectAll,
+    deselect: (ids) =>
+      setSelected((previous) => {
+        const next = new Set(previous);
+        for (const id of ids) next.delete(id);
+        return next;
+      }),
     clear,
   };
 }

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.common.errors import Conflict, Invalid
 from app.models import Client, InboundIdentity, User, XrayVersion
@@ -16,6 +17,7 @@ from app.models.plans import (
     Plan,
     PlanInbound,
     PlanUsage,
+    UserCredential,
     UserPlan,
     UserPlanOverride,
 )
@@ -26,10 +28,12 @@ from app.services.subscription import short_links
 
 from .usage import (
     ASSIGN_FIELDS,
+    LIMIT_FIELDS,
     PLAN_FIELDS,
     PROTOCOLS,
     RULE_FIELDS,
     fields,
+    fresh,
     get_identities,
     get_usage,
     limit_columns,
@@ -76,16 +80,19 @@ async def list_items(runtime_state: PlanResources):
             await serialize_plan(session, p, identities, rules_by_plan[p.id])
             for p in await session.scalars(select(Plan).order_by(Plan.id))
         ]
+        versions = dict((await session.execute(select(UserCredential.user_id, UserCredential.version))).all())
         users = [
-            {**fields(u, ("id", "username", "uuid")), "enabled": bool(u.enabled)}
+            {
+                **fields(u, ("id", "username", "uuid")),
+                "enabled": bool(u.enabled),
+                "credential_version": versions.get(u.id, 0),
+            }
             for u in await session.scalars(select(User))
         ]
         assignments = []
         for a in await session.scalars(select(UserPlan)):
             overrides = {
-                f"{identities[o.inbound_id].client_id}:{identities[o.inbound_id].editor_id}": fields(
-                    o, ("traffic_limit_gb", "speed_limit_mbps", "connection_limit", "ip_limit", "ip_filter")
-                )
+                f"{identities[o.inbound_id].client_id}:{identities[o.inbound_id].editor_id}": fields(o, LIMIT_FIELDS)
                 for o in overrides_by_assignment[a.id]
                 if o.inbound_id in identities
             }
@@ -103,6 +110,7 @@ async def list_items(runtime_state: PlanResources):
             )
         auth = {
             a.client_id: {
+                "fresh": fresh(a.report.get("reported_at")),
                 "revision": a.revision,
                 **{
                     k: v
@@ -118,22 +126,28 @@ async def list_items(runtime_state: PlanResources):
                     }
                 },
             }
-            for a in await session.scalars(select(ClientAuthorization))
+            for a in await session.scalars(select(ClientAuthorization).options(defer(ClientAuthorization.payload)))
         }
         return {"plans": plans, "users": users, "userPlans": assignments, "authorizations": auth}
 
 
+def next_timestamp(current: str | None) -> str:
+    now = datetime.now(UTC)
+    if current:
+        now = max(now, datetime.fromisoformat(current) + timedelta(milliseconds=1))
+    return utc_timestamp(now)
+
+
 async def write_plan(session: AsyncSession, row, values):
     # Only explicitly changed fields are written; metadata edits never rebuild associations.
-    for key in PLAN_FIELDS:
-        if key in values:
-            setattr(row, key, values[key])
-    previous = datetime.fromisoformat(row.updated_at) if row.updated_at else None
-    now = datetime.now(UTC)
-    row.updated_at = utc_timestamp(max(now, previous + timedelta(milliseconds=1)) if previous else now)
+    for key, value in limit_columns({k: values[k] for k in PLAN_FIELDS if k in values}).items():
+        setattr(row, key, value)
+    row.updated_at = next_timestamp(row.updated_at)
     session.add(row)
     await session.flush()
     if "inbounds" not in values:
+        if values.keys() & set(LIMIT_FIELDS):
+            await validate_capacity(session)
         return row.id
     await relays.validate(session, values["inbounds"])
     await session.execute(delete(PlanInbound).where(PlanInbound.plan_id == row.id))
@@ -184,6 +198,8 @@ async def save_plan(runtime_state: PlanResources, payload, plan_id=None, *, part
     values = payload.model_dump(exclude_unset=partial)
     if "inbounds" in values:
         values["inbounds"] = [rule.model_dump() for rule in payload.inbounds]
+    if "ip_filter" in values:
+        values["ip_filter"] = payload.ip_filter.model_dump()
     expected = values.pop("expected_updated_at", None)
     try:
         async with runtime_state.db.session(write=True, lock_key="plans") as session:
@@ -191,7 +207,7 @@ async def save_plan(runtime_state: PlanResources, payload, plan_id=None, *, part
             if plan_id and expected != row.updated_at:
                 raise Conflict("套餐已被修改，请刷新后重新编辑")
             targets = set()
-            if plan_id and ("inbounds" in values or "traffic_mode" in values):
+            if plan_id and ("inbounds" in values or values.keys() & set(LIMIT_FIELDS)):
                 targets = await plan_clients(session, plan_id)
                 targets.update(rule["key"].split(":", 1)[0] for rule in values.get("inbounds", []))
             saved = await write_plan(session, row, values)
@@ -225,9 +241,7 @@ async def assign(runtime_state: PlanResources, uid, payload, expected_id=None):
             a = UserPlan(user_id=uid, enabled=True)
             session.add(a)
         a.plan_id = payload.plan_id
-        previous = datetime.fromisoformat(a.updated_at) if a.updated_at else None
-        now = datetime.now(UTC)
-        a.updated_at = str(utc_timestamp(max(now, previous + timedelta(milliseconds=1)) if previous else now))
+        a.updated_at = next_timestamp(a.updated_at)
         for key in ASSIGN_FIELDS:
             value = getattr(payload, key)
             setattr(a, key, utc_timestamp(value) if isinstance(value, datetime) else value)
@@ -267,6 +281,7 @@ async def set_assignment_enabled(runtime_state: PlanResources, aid, enabled):
     async with runtime_state.db.session(write=True, lock_key="plans") as session:
         a = await require(session, UserPlan, aid)
         a.enabled = enabled
+        a.updated_at = next_timestamp(a.updated_at)
         await session.flush()
         await validate_capacity(session)
         targets = await plan_clients(session, a.plan_id)
@@ -285,6 +300,7 @@ async def renew_assignment(runtime_state: PlanResources, aid, days):
         if expires <= datetime.fromisoformat(a.starts_at):
             raise Invalid("到期时间无效")
         a.expires_at = utc_timestamp(expires)
+        a.updated_at = next_timestamp(a.updated_at)
         targets = await plan_clients(session, a.plan_id)
     await runtime_state.wake_clients(targets)
 

@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models.plans import TrafficDirection, TrafficMode
+from app.models.plans import TrafficDirection
 from app.schemas.ids import ID, canonical_id
 
 GIB = 1073741824
@@ -64,6 +64,8 @@ class IPFilter(Model):
 
 
 class Limits(Model):
+    traffic_direction: TrafficDirection | None = None
+    multiplier: Decimal | None = Field(default=None, gt=0, le=10000, decimal_places=2)
     ip_limit: int | None = Field(default=None, ge=0, le=1000000)
     ip_filter: IPFilter | None = None
     traffic_limit_gb: Decimal | None = Field(default=None, ge=0, le=8388607, decimal_places=2)
@@ -111,18 +113,9 @@ class RelayForwardCatalog(Model):
     items: list[RelayForwardOption]
 
 
-class PlanInbound(Model):
-    ip_limit: int = Field(default=0, ge=0, le=1000000)
-    ip_filter: IPFilter = Field(default_factory=IPFilter)
-
+class PlanInbound(Limits):
     key: InboundKey
     relay_forwards: list[RelayForwardRef] = Field(default_factory=list, max_length=32)
-    traffic_limit_gb: Decimal = Field(default=Decimal(0), ge=0, le=8388607, decimal_places=2)
-    speed_limit_mbps: Decimal = Field(default=Decimal(0), ge=0, le=1000000, decimal_places=2)
-    connection_limit: int = Field(default=0, ge=0, le=1000000)
-    traffic_direction: TrafficDirection = TrafficDirection.TOTAL
-    multiplier: Decimal = Field(default=Decimal("1"), gt=0, le=10000, decimal_places=2)
-    traffic_mode: TrafficMode | None = None
 
     @field_validator("relay_forwards")
     @classmethod
@@ -138,7 +131,14 @@ class PlanPayload(Model):
     cycle_days: int = Field(default=30, ge=1, le=36500)
     is_reset: bool = False
     reset_day: int = Field(default=1, ge=1, le=31)
-    traffic_mode: TrafficMode = TrafficMode.ONEWAY
+    ip_limit: int = Field(default=0, ge=0, le=1000000)
+    ip_filter: IPFilter = Field(default_factory=IPFilter)
+
+    traffic_limit_gb: Decimal = Field(default=Decimal(0), ge=0, le=8388607, decimal_places=2)
+    speed_limit_mbps: Decimal = Field(default=Decimal(0), ge=0, le=1000000, decimal_places=2)
+    connection_limit: int = Field(default=0, ge=0, le=1000000)
+    traffic_direction: TrafficDirection = TrafficDirection.TOTAL
+    multiplier: Decimal = Field(default=Decimal("1"), gt=0, le=10000, decimal_places=2)
     inbounds: list[PlanInbound] = Field(default_factory=list, max_length=1000)
 
     @model_validator(mode="after")
@@ -152,7 +152,7 @@ class PlanUpdate(PlanPayload):
     expected_updated_at: str = Field(min_length=1, max_length=40)
 
 
-class PlanPatch(Model):
+class PlanPatch(Limits):
     expected_updated_at: str = Field(min_length=1, max_length=40)
     name: str | None = Field(default=None, min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=2000)
@@ -161,7 +161,6 @@ class PlanPatch(Model):
     cycle_days: int | None = Field(default=None, ge=1, le=36500)
     is_reset: bool | None = None
     reset_day: int | None = Field(default=None, ge=1, le=31)
-    traffic_mode: TrafficMode | None = None
     inbounds: list[PlanInbound] | None = Field(default=None, max_length=1000)
 
     @model_validator(mode="after")
@@ -214,22 +213,6 @@ class ReleaseSource(Reset):
     binding: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 
-class DirectInbound(PlanInbound):
-    expected_updated_at: str | None = Field(default=None, min_length=1, max_length=40)
-    enabled: bool = True
-    starts_at: GrantTime
-    expires_at: GrantTime
-    is_reset: bool = False
-    reset_day: int = Field(default=1, ge=1, le=31)
-    traffic_mode: TrafficMode = TrafficMode.ONEWAY
-
-    @model_validator(mode="after")
-    def period(self):
-        if self.expires_at <= self.starts_at:
-            raise ValueError("有效期必须包含时区，且到期时间晚于生效时间")
-        return self
-
-
 class CredentialRotation(Model):
     expected_version: int = Field(ge=0)
 
@@ -254,6 +237,7 @@ class PlanView(PlanPayload):
 
 
 class UserView(BaseModel):
+    credential_version: int
     id: str
     username: str
     uuid: str
@@ -261,6 +245,7 @@ class UserView(BaseModel):
 
 
 class UsageView(BaseModel):
+    fresh: bool
     uplink: int | str
     downlink: int | str
     billed_bytes: int | str
@@ -287,6 +272,7 @@ class AssignmentView(BaseModel):
 
 
 class AuthorizationView(BaseModel):
+    fresh: bool
     client_traffic_sample_error: bool = False
     source_geoip_pending: bool = False
     revision: str
@@ -301,23 +287,6 @@ class PlanData(BaseModel):
     users: list[UserView]
     userPlans: list[AssignmentView]
     authorizations: dict[str, AuthorizationView]
-
-
-class DirectView(DirectInbound):
-    id: str
-    user_id: str
-    updated_at: str
-    usage: UsageView | None
-
-
-class CredentialView(BaseModel):
-    user_id: str
-    version: int
-
-
-class DirectData(BaseModel):
-    bindings: list[DirectView]
-    credentials: list[CredentialView]
 
 
 class SourceBinding(BaseModel):

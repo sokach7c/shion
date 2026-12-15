@@ -9,11 +9,6 @@ from .enums import check_in
 from .storage_types import BusinessDecimal, EncryptedJSON, EncryptedText, PlainJSON, UTCText
 
 
-class TrafficMode(StrEnum):
-    ONEWAY = "oneway"
-    TWOWAY = "twoway"
-
-
 class TrafficDirection(StrEnum):
     UPLOAD = "upload"
     DOWNLOAD = "download"
@@ -29,23 +24,22 @@ class UsageState(StrEnum):
     STORAGE_ERROR = "storage_error"
 
 
-class InboundLimitColumns:
-    """套餐入站规则与直绑入站共用的限额列；接口以 GiB 表示额度，换算在 schemas/服务层完成。"""
-
-    relay_forwards: Mapped[list[dict]] = mapped_column(PlainJSON(), default=list, comment="订阅中转转发列表")
-    traffic_limit_bytes: Mapped[int] = mapped_column(BigInteger, comment="流量额度（字节；0 不限）")
-    speed_limit_mbps: Mapped[Decimal] = mapped_column(BusinessDecimal(9), comment="限速（Mbps；0 不限）")
-    connection_limit: Mapped[int] = mapped_column(Integer, comment="连接数上限（0 不限）")
-    ip_limit: Mapped[int] = mapped_column(Integer, default=0, comment="历史来源 IP 上限")
-    ip_filter: Mapped[dict] = mapped_column(
-        PlainJSON(), default=lambda: {"mode": "off", "entries": []}, comment="来源 IP 名单"
+class LimitOverrides:
+    traffic_limit_bytes: Mapped[int | None] = mapped_column(
+        BigInteger, comment="流量额度（字节；0 不限）；NULL 继承上层规则"
     )
-    multiplier: Mapped[Decimal] = mapped_column(BusinessDecimal(7), comment="计费倍率")
-    traffic_direction: Mapped[str] = mapped_column(String(16), comment="计费流量方向")
+    speed_limit_mbps: Mapped[Decimal | None] = mapped_column(
+        BusinessDecimal(9), comment="限速（Mbps；0 不限）；NULL 继承上层规则"
+    )
+    ip_limit: Mapped[int | None] = mapped_column(Integer, comment="历史 IP 上限覆盖")
+    ip_filter: Mapped[dict | None] = mapped_column(PlainJSON(), comment="来源 IP 名单覆盖")
+    connection_limit: Mapped[int | None] = mapped_column(Integer, comment="连接数上限（0 不限）；NULL 继承上层规则")
+    multiplier: Mapped[Decimal | None] = mapped_column(BusinessDecimal(7), comment="计费倍率覆盖")
+    traffic_direction: Mapped[str | None] = mapped_column(String(16), comment="计费方向覆盖")
 
 
 class GrantPeriodColumns:
-    """用户套餐分配与直绑入站共用的授权期限列。"""
+    """套餐分配的授权期限列。"""
 
     enabled: Mapped[bool] = mapped_column(Boolean, comment="启用标记")
     starts_at: Mapped[str] = mapped_column(UTCText(), comment="生效时间")
@@ -66,7 +60,7 @@ class Plan(EntityMixin, Base):
     __tablename__ = "plans"
     __table_args__ = (
         Index("uq_plans_name_ci", text("lower(name)"), unique=True),
-        CheckConstraint(check_in("traffic_mode", TrafficMode), name="ck_plans_mode"),
+        *limit_checks("plans"),
         {"comment": "套餐"},
     )
     name: Mapped[str] = mapped_column(String(120), comment="名称")
@@ -76,21 +70,28 @@ class Plan(EntityMixin, Base):
     cycle_days: Mapped[int] = mapped_column(Integer, comment="套餐周期（天）")
     is_reset: Mapped[bool] = mapped_column(Boolean, comment="启用每月重置")
     reset_day: Mapped[int] = mapped_column(Integer, comment="每月重置日（1–31）")
-    traffic_mode: Mapped[str] = mapped_column(String(16), comment="流量计费模式")
+    traffic_limit_bytes: Mapped[int] = mapped_column(BigInteger, default=0, comment="流量额度（字节；0 不限）")
+    speed_limit_mbps: Mapped[Decimal] = mapped_column(BusinessDecimal(9), default=0, comment="限速（Mbps；0 不限）")
+    connection_limit: Mapped[int] = mapped_column(Integer, default=0, comment="连接数上限（0 不限）")
+    ip_limit: Mapped[int] = mapped_column(Integer, default=0, comment="历史来源 IP 上限")
+    ip_filter: Mapped[dict] = mapped_column(
+        PlainJSON(), default=lambda: {"mode": "off", "entries": []}, comment="来源 IP 名单"
+    )
+    multiplier: Mapped[Decimal] = mapped_column(BusinessDecimal(7), default=Decimal("1.00"), comment="计费倍率")
+    traffic_direction: Mapped[str] = mapped_column(String(16), default="total", comment="计费流量方向")
 
 
-class PlanInbound(InboundLimitColumns, EntityMixin, Base):
+class PlanInbound(LimitOverrides, EntityMixin, Base):
     __tablename__ = "plan_inbounds"
     __table_args__ = (
         UniqueConstraint("plan_id", "inbound_id"),
         Index("ix_plan_inbounds_inbound_id", "inbound_id"),
         *limit_checks("plan_inbounds"),
-        CheckConstraint(check_in("traffic_mode", TrafficMode, nullable=True), name="ck_plan_inbounds_mode"),
         {"comment": "套餐入站规则"},
     )
     plan_id: Mapped[str] = mapped_column(SnowflakeID(), comment="套餐 ID")
     inbound_id: Mapped[str] = mapped_column(SnowflakeID(), comment="稳定入站 ID")
-    traffic_mode: Mapped[str | None] = mapped_column(String(16), comment="流量计费模式")
+    relay_forwards: Mapped[list[dict]] = mapped_column(PlainJSON(), default=list, comment="订阅中转转发列表")
 
 
 class UserPlan(GrantPeriodColumns, EntityMixin, Base):
@@ -105,24 +106,16 @@ class UserPlan(GrantPeriodColumns, EntityMixin, Base):
     plan_id: Mapped[str] = mapped_column(SnowflakeID(), comment="套餐 ID")
 
 
-class UserPlanOverride(EntityMixin, Base):
+class UserPlanOverride(LimitOverrides, EntityMixin, Base):
     __tablename__ = "user_plan_overrides"
     __table_args__ = (
         UniqueConstraint("assignment_id", "inbound_id"),
         Index("ix_user_plan_overrides_inbound_id", "inbound_id"),
+        *limit_checks("user_plan_overrides"),
         {"comment": "用户入站限制覆盖"},
     )
     assignment_id: Mapped[str] = mapped_column(SnowflakeID(), comment="用户套餐关联 ID")
     inbound_id: Mapped[str] = mapped_column(SnowflakeID(), comment="稳定入站 ID")
-    traffic_limit_bytes: Mapped[int | None] = mapped_column(
-        BigInteger, comment="流量额度（字节；0 不限）；NULL 继承套餐"
-    )
-    speed_limit_mbps: Mapped[Decimal | None] = mapped_column(
-        BusinessDecimal(9), comment="限速（Mbps；0 不限）；NULL 继承套餐"
-    )
-    ip_limit: Mapped[int | None] = mapped_column(Integer, comment="历史 IP 上限覆盖")
-    ip_filter: Mapped[dict | None] = mapped_column(PlainJSON(), comment="来源 IP 名单覆盖")
-    connection_limit: Mapped[int | None] = mapped_column(Integer, comment="连接数上限（0 不限）；NULL 继承套餐")
 
 
 class PlanUsage(EntityMixin, Base):
@@ -162,21 +155,6 @@ class ClientAuthorization(TimestampMixin, Base):
     digest: Mapped[str] = mapped_column(String(64), comment="配置 SHA256 摘要")
     payload: Mapped[dict] = mapped_column(EncryptedJSON("plans.authorization"), comment="加密授权载荷")
     report: Mapped[dict] = mapped_column(PlainJSON(), comment="执行回执")
-
-
-class UserInbound(GrantPeriodColumns, InboundLimitColumns, EntityMixin, Base):
-    __tablename__ = "user_inbounds"
-    __table_args__ = (
-        UniqueConstraint("user_id", "inbound_id"),
-        Index("ix_user_inbounds_inbound_id", "inbound_id"),
-        *period_checks("user_inbounds"),
-        *limit_checks("user_inbounds"),
-        CheckConstraint(check_in("traffic_mode", TrafficMode), name="ck_user_inbounds_mode"),
-        {"comment": "用户直接入站授权"},
-    )
-    user_id: Mapped[str] = mapped_column(SnowflakeID(), comment="用户 ID")
-    inbound_id: Mapped[str] = mapped_column(SnowflakeID(), comment="稳定入站 ID")
-    traffic_mode: Mapped[str] = mapped_column(String(16), comment="流量计费模式")
 
 
 class UserCredential(TimestampMixin, Base):

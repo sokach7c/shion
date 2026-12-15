@@ -1,4 +1,4 @@
-"""统一运行日志；凭据记录仅写入受限文件。"""
+"""统一运行日志；首次创建的管理员凭据同时输出至控制台，重置凭据仅写入受限文件。"""
 
 import logging
 import os
@@ -82,7 +82,7 @@ def _format_exception_chain(exception) -> str:
 
 
 def sanitize(record):
-    if not record["extra"].get("credential"):
+    if record["extra"].get("credential") not in ("initial_admin", "reset_admin"):
         record["message"] = redact(record["message"])
     exception = record["exception"]
     if exception:
@@ -113,15 +113,15 @@ def setup_logger(config: LoggingConfig) -> Path:
     path = (location if location.is_absolute() else API_ROOT / location).resolve()
     logger.remove()
     logger.configure(patcher=sanitize)
-    if config.console:
-        logger.add(
-            sys.stderr,
-            level=config.level,
-            format=_FORMAT,
-            diagnose=False,
-            backtrace=False,
-            filter=lambda record: not record["extra"].get("credential"),
-        )
+    threshold = logger.level(config.level).no
+
+    def console_filter(record):
+        credential = record["extra"].get("credential")
+        if credential:
+            return config.console and credential == "initial_admin"
+        return config.console and record["level"].no >= threshold
+
+    logger.add(sys.stderr, level=0, format=_FORMAT, diagnose=False, backtrace=False, filter=console_filter)
     try:
         # 不改变自定义日志路径已有父目录的权限。
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -131,7 +131,6 @@ def setup_logger(config: LoggingConfig) -> Path:
             os.fchmod(descriptor, 0o600)
             return descriptor
 
-        threshold = logger.level(config.level).no
         logger.add(
             str(path),
             level=0,

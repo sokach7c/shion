@@ -4,11 +4,9 @@ import {
   Link02Icon as Link2,
   PackageIcon as Package,
   PencilIcon as Pencil,
-  PlusIcon as Plus,
 } from '@hugeicons/core-free-icons';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { useState } from 'react';
-import type { DirectBinding } from '@/apis/plans';
 import { StatusDot, Tag } from '@/components/display/cells';
 import { Monogram } from '@/components/display/monogram';
 import { ConfirmPopover } from '@/components/feedback/confirm-popover';
@@ -16,7 +14,7 @@ import { EmptyState } from '@/components/feedback/notice';
 import { DetailField, DetailFields, DetailHeader, DetailPanel, DetailSection } from '@/components/panels/detail-panel';
 import { Button, IconButton } from '@/components/ui/button';
 import { useRetained } from '@/hooks/use-dialog-content';
-import { directUsage, type SubscriberRow, subscriberStatusMeta } from '@/pages/user-subscriptions/model';
+import { type SubscriberRow, subscriberStatusMeta } from '@/pages/user-subscriptions/model';
 import { GrantCard, GrantDialog, type GrantEntry } from '@/pages/user-subscriptions/plans/grant-card';
 import { PlanCard } from '@/pages/user-subscriptions/plans/plan-card';
 import { daysUntil, limitLabel, usageFor } from '@/services/plans/model';
@@ -30,9 +28,6 @@ export type SubscriberPanelActions = {
   onUsage: () => void;
   onToggle: () => Promise<void>;
   onUnassign: () => Promise<void>;
-  onBind: () => void;
-  onEditBinding: (binding: DirectBinding) => void;
-  onRemoveBinding: (binding: DirectBinding) => Promise<void>;
   onRotate: () => Promise<void>;
   onSubscription: () => void;
   onTraffic: () => void;
@@ -66,7 +61,7 @@ export function SubscriberPanel({
   canAssign: boolean;
   actions: SubscriberPanelActions;
 }) {
-  const { user, assignment, plan, bindings } = row;
+  const { user, assignment, plan } = row;
   const status = subscriberStatusMeta[row.status];
   const entries: GrantEntry[] = [
     ...(assignment && plan
@@ -76,26 +71,13 @@ export function SubscriberPanel({
             id: `plan:${rule.key}`,
             key: rule.key,
             option: options.find((option) => option.key === rule.key),
-            binding: null,
             source: plan.name,
             usage,
             rule: usage.rule,
-            mode: usage.mode,
             period: assignment,
           };
         })
       : []),
-    ...bindings.map((binding) => ({
-      id: `direct:${binding.key}`,
-      key: binding.key,
-      option: options.find((option) => option.key === binding.key),
-      binding,
-      source: '直绑',
-      usage: directUsage(binding),
-      rule: binding,
-      mode: binding.traffic_mode ?? 'oneway',
-      period: binding,
-    })),
   ];
   // 弹窗跟随实时数据；授权被移除时关闭，并用最后一份内容完成退场。
   const [grantId, setGrantId] = useState<string | null>(null);
@@ -152,7 +134,7 @@ export function SubscriberPanel({
             <span className="inline-flex h-6 items-center rounded-control bg-inset px-2">
               <StatusDot tint={status.tint} label={status.label} hollow={status.hollow} />
             </span>
-            {row.credentialVersion !== undefined && <Tag mono>凭据 v{row.credentialVersion}</Tag>}
+            <Tag mono>凭据 v{user.credential_version}</Tag>
           </>
         }
       />
@@ -176,27 +158,19 @@ export function SubscriberPanel({
           </span>
         </DetailField>
         <DetailField label="入站授权">
-          <span className="tnum">
-            套餐 {assignment ? (plan?.inbounds.length ?? 0) : 0} · 直绑 {bindings.length}
-          </span>
+          <span className="tnum">套餐 {assignment ? (plan?.inbounds.length ?? 0) : 0}</span>
         </DetailField>
       </DetailFields>
 
       <DetailSection title="套餐">
         {assignment ? (
-          <PlanCard
-            assignment={assignment}
-            plan={plan}
-            grants={entries.filter((entry) => !entry.binding)}
-            pending={pending}
-            actions={actions}
-          />
+          <PlanCard assignment={assignment} plan={plan} grants={entries} pending={pending} actions={actions} />
         ) : (
           <EmptyState
             size="sm"
             icon={Package}
             title="未分配套餐"
-            description="分配套餐后按套餐入站授权；也可只绑定单个入站。"
+            description="分配套餐后按套餐入站授权。"
             action={
               <Button size="xs" variant="outline" disabled={!canAssign || pending} onClick={actions.onPlan}>
                 分配套餐
@@ -206,18 +180,9 @@ export function SubscriberPanel({
         )}
       </DetailSection>
 
-      <DetailSection
-        title="入站授权"
-        count={entries.length}
-        action={
-          <Button variant="ghost" size="xs" className="text-fg-2" disabled={pending} onClick={actions.onBind}>
-            <HugeiconsIcon aria-hidden="true" icon={Plus} />
-            绑定入站
-          </Button>
-        }
-      >
+      <DetailSection title="入站授权" count={entries.length}>
         {entries.length === 0 ? (
-          <EmptyState size="sm" icon={Link2} title="暂无入站授权" description="分配套餐或直接绑定入站后列出。" />
+          <EmptyState size="sm" icon={Link2} title="暂无入站授权" description="分配套餐后列出。" />
         ) : (
           <div className="flex flex-col gap-2">
             {entries.map((entry) => (
@@ -231,8 +196,6 @@ export function SubscriberPanel({
             open={grant !== undefined}
             entry={shownGrant}
             userId={user.id}
-            pending={pending}
-            actions={actions}
             onClose={() => setGrantId(null)}
           />
         )}
@@ -241,7 +204,7 @@ export function SubscriberPanel({
       <DetailSection title="连接凭据">
         <div className="flex items-center gap-3">
           <p className="min-w-0 flex-1 text-12 text-fg-3">
-            当前版本 <span className="text-fg tnum">{row.credentialVersion ?? '—'}</span>
+            当前版本 <span className="text-fg tnum">{user.credential_version}</span>
             。轮转后旧凭据随授权同步撤销，外链、用量和登录密码不变。
           </p>
           <ConfirmPopover
@@ -251,7 +214,7 @@ export function SubscriberPanel({
             variant="warning"
             onConfirm={actions.onRotate}
             trigger={
-              <Button size="xs" variant="outline" disabled={pending || row.credentialVersion === undefined}>
+              <Button size="xs" variant="outline" disabled={pending}>
                 轮转凭据
               </Button>
             }

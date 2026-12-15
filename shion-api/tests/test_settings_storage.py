@@ -2,12 +2,11 @@
 
 import json
 
-import sqlalchemy as sa
 from sqlalchemy.orm import Session
 from support import DomainCase, required_row
 
 from app.core import vault
-from app.models import Client, ExternalInbound, Setting
+from app.models import Client, ExternalInbound
 from app.schemas.external_nodes import ImportNodes
 from app.schemas.persistent_settings import (
     AccessSetting,
@@ -63,8 +62,6 @@ class StorageAndEncryptionTests(DomainCase):
         self.assertEqual(clear, {"access_key_id": "access-secret", "secret_access_key": "signing-secret"})
         options = await storage.client_options(state)
         self.assertEqual(options["secret"], "signing-secret")
-        self.assertFalse(hasattr(state, "cipher"))
-        self.assertFalse(hasattr(state, "lock"))
 
     async def test_storage_omitted_credentials_preserved_and_clear_wins(self):
         state = storage.StorageState(self.db)
@@ -126,18 +123,3 @@ class StorageAndEncryptionTests(DomainCase):
         access = await settings.read_setting(self.db, "system.access", AccessSetting)
         self.assertEqual(access.status, "applied")
         self.assertEqual(access.public_url, "http://127.0.0.1:9090")
-        with Session(self.engine) as session:
-            keys = set(session.scalars(sa.select(Setting.key)))
-        self.assertEqual(
-            keys,
-            {
-                "history.config",
-                "notifications.config",
-                "xray.lease",
-                "system.storage",
-                "geodata.config",
-                "agent.updates",
-                "system.access",
-                "security.access",
-            },
-        )

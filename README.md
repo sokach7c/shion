@@ -25,7 +25,7 @@ docker compose up -d
 
 - **单端口映射**：默认宿主机 `29880 → 29880`；关闭内置 HTTPS 时监听 HTTP，开启后同一端口切换为 HTTPS。
 - **主控伪装与随机路由后缀**：`setup.sh` 自动生成随机 `SHION_ROUTE_PREFIX` 写入 `.env`。根路径 `/` 伪装为 OpenAI 兼容的 AI 接口服务站点（介绍、模型价格、接入文档与仅限邀请的登录，页面内的 Key 检测直接请求下方的诱饵接口），`/v1/*` 按 OpenAI 兼容接口应答（无 Key 或 Key 格式不符 401、未知路由 404、`sk-` Key 恒为 429 额度耗尽），真实主控位于 `/<route_prefix>/`（12–64 位），其他未授权端点一律返回 404。订阅短链 `/s/` 与免密门户 `/portal/` 保留在根路径；伪装开启（或命中独立订阅域名）时，这些入口的任何错误、限流与未认证的门户接口响应都统一为与未知路径逐字节一致的 404。独立订阅域名须使用只覆盖自身的独立证书：与主控共用或互相覆盖（含泛域名）的证书会在保存时被拒绝，否则任何拿到订阅链接的人都能从证书读出主控域名；两者同属一个主域或订阅域未启用 HTTPS 时，系统设置会给出风险提示。
-- **初始凭据**：`setup.sh` 生成 `0600` 权限的 `.env`（包含默认 `:latest` 镜像、随机 `SHION_SECRET_KEY`、`SHION_ROUTE_PREFIX` 与 `POSTGRES_PASSWORD`）；重复运行保留已有配置，已有数据却缺失 `.env` 时拒绝覆盖。首次启动从数据目录的 `setup.token`（0600）或受限日志 `logs/shion.log` 读取本次启动的引导 Token，在受信任连接上完成初始化或 SQLite 恢复。成功后 Token 失效并删除文件。
+- **初始凭据**：`setup.sh` 生成 `0600` 权限的 `.env`（包含默认 `:latest` 镜像、随机 `SHION_SECRET_KEY`、`SHION_ROUTE_PREFIX` 与 `POSTGRES_PASSWORD`）；重复运行保留已有配置，已有数据却缺失 `.env` 时拒绝覆盖。首次启动时，主控自动创建内置管理员 `admin`，生成随机初始密码。通过控制台、`docker compose logs shion` 或 `logs/shion.log` 查看初始凭据，后续启动沿用已有账号。打开真实主控地址登录，修改密码并在系统设置中填写公共地址。
 - **数据库**：Compose 显式通过 `SHION_DATABASE_TYPE=postgresql` 连接内部 PostgreSQL 18，持久化目录统一位于 `data/`（PostgreSQL 数据位于 `data/postgres/`）与 `logs/`。**已有加密数据禁止替换 `SHION_SECRET_KEY`。**
 
 ## 本地开发
@@ -59,7 +59,7 @@ docker compose run --rm --no-deps shion python /app/shion-api/run.py --reset-adm
 
 ### 备份与恢复（`.shionbak`）
 
-备份（`.shionbak`）需用户提供独立口令（12–256 个字符，至少 6 种不同字符），请与文件分开保存；旧明文包不能直接导入。全新 SQLite 实例可在初始化页上传 `.shionbak`，PostgreSQL 仅支持离线恢复。CLI 交互读取口令，归档不含数据库连接密码，需在目标环境重新配置。
+备份（`.shionbak`）需用户提供独立口令（12–256 个字符，至少 6 种不同字符），请与文件分开保存；旧明文包不能直接导入。SQLite 和 PostgreSQL 均使用离线命令恢复。CLI 交互读取口令，归档不含数据库连接密码，需在目标环境重新配置。
 
 在控制台备份页创建并下载口令加密归档（SQLite 使用在线快照，PG 使用镜像内 `pg_dump` 18）。恢复前先停主控，将归档放入 `recovery/` 并解密到尚不存在的目标目录（默认沿用备份中的节点号，可用 `--worker-id` 指定 0–1023 范围内的节点号）：
 

@@ -191,7 +191,8 @@ function WarpSheet({
         const before = snapshot();
         const result = await getWarpDraftApi(clientId, before);
         if (configFor(clientId) !== before.editor) throw new Error('本地修改已变化，请重新生成');
-        useXrayStore.getState().update(clientId, () => result.editor, before.base);
+        if (!useXrayStore.getState().update(clientId, () => result.editor, before.base, { silent: true }))
+          throw new Error('草稿写入失败，请刷新配置后重试');
       } else {
         await operateWarpApi(clientId, {
           action,

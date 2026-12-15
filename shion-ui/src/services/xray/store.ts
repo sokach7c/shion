@@ -228,7 +228,13 @@ export const useXrayStore = create<XrayState>((set, get) => ({
     }
     if (!(await review())) return;
     if (epoch !== useAuthStore.getState().sessionEpoch || get().busy[id]) return;
-    if (JSON.stringify(editor) !== JSON.stringify(configFor(id))) {
+    const latest = syncFor(id);
+    if (
+      latest.desired !== sync.desired ||
+      latest.publication !== sync.publication ||
+      draftFor(id)?.conflict ||
+      JSON.stringify(editor) !== JSON.stringify(configFor(id))
+    ) {
       toast.error('草稿已变化，请重新确认发布');
       return;
     }
@@ -260,7 +266,7 @@ export const useXrayStore = create<XrayState>((set, get) => ({
       }
     }
   },
-  reset: async (id) => get().update(id, () => structuredClone(blank)),
+  reset: async (id) => get().update(id, () => structuredClone(blank), undefined, { silent: true }),
 }));
 
 /** Capture when a form opens, not when its save callback runs. */

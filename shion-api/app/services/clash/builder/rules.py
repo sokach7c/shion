@@ -60,10 +60,10 @@ def validate_rule_ids_and_targets(rules: list[Json], rule_sets: list[Json]) -> N
 
 # 自上而下、首次命中即停：子服务必须排在父服务之前
 RULE_ORDER = [
-    "ad", "private", "gemini", "ai", "cn", "youtube", "google-scholar", "education", "cloud", "google",
-    "telegram", "github", "microsoft", "apple", "twitter", "meta", "discord", "social-other", "netflix",
-    "disney", "streaming-west", "streaming-asia", "steam", "gaming-pc", "gaming-console", "dev-tools",
-    "storage", "payment", "crypto", "news", "shopping", "adult", "global",
+    "ad", "private", "gemini", "anthropic", "chatgpt", "grok", "ai", "cn", "youtube", "google-scholar",
+    "education", "cloud", "google", "telegram", "github", "microsoft", "apple", "twitter", "meta", "discord",
+    "social-other", "netflix", "disney", "streaming-west", "streaming-asia", "steam", "gaming-pc",
+    "gaming-console", "dev-tools", "storage", "payment", "crypto", "news", "shopping", "adult", "global",
 ]  # fmt: skip
 
 
@@ -611,4 +611,33 @@ def get_modules_for_template(template: str) -> list[str]:
             "telegram",
             "final",
         ]
-    return [m["id"] for m in PROXY_GROUP_MODULES if m["id"] not in ("adult", "gemini", "google-scholar")]
+    if template == "personal":
+        return [
+            "select",
+            "auto",
+            "ad",
+            "private",
+            "cn",
+            "global",
+            "ai",
+            "gemini",
+            "anthropic",
+            "chatgpt",
+            "grok",
+            "youtube",
+            "google",
+            "microsoft",
+            "apple",
+            "github",
+            "cloud",
+            "telegram",
+            "twitter",
+            "payment",
+            "crypto",
+            "final",
+        ]
+    return [
+        m["id"]
+        for m in PROXY_GROUP_MODULES
+        if m["id"] not in ("adult", "gemini", "google-scholar", "anthropic", "chatgpt", "grok")
+    ]

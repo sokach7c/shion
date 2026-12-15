@@ -18,7 +18,7 @@ import { isPortalLinkEntry } from '@/utils/base-path';
 import { errorMessage } from '@/utils/errors';
 import { hasPermission } from '@/utils/permissions';
 
-export type AuthStatus = 'anonymous' | 'setup' | 'checking' | 'authenticated' | 'unreachable';
+export type AuthStatus = 'anonymous' | 'checking' | 'authenticated' | 'unreachable';
 export type SignOutReason = 'expired' | 'signed-out' | 'password-changed' | null;
 
 type AuthState = {
@@ -34,7 +34,6 @@ type AuthState = {
   signOutReason: SignOutReason;
   can: (required?: PermissionRequirement) => boolean;
   login: (data: LoginRequest) => Promise<AuthSession>;
-  acceptSession: (session: AuthSession) => void;
   logout: () => Promise<void>;
   forget: (reason: Exclude<SignOutReason, null>) => void;
   refreshSession: (block?: boolean) => Promise<void>;
@@ -125,10 +124,6 @@ export const useAuthStore = create<AuthState>((set, get) => {
         if (get().status === 'checking') void get().refreshSession();
       }
     },
-    acceptSession: (session) => {
-      accept(session);
-      notifyAuthChange();
-    },
     logout: async () => {
       if (changing) return;
       changing = true;
@@ -170,8 +165,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
           if (!isCurrent() || controller.signal.aborted) return;
           const statusCode = (error as { status?: number }).status;
           if (statusCode === 401 || (isPortalLinkEntry && statusCode === 404)) {
-            const needsSetup = statusCode === 401 && (error as { code?: string }).code === 'setup_required';
-            clearLocal(needsSetup ? 'setup' : 'anonymous', needsSetup ? null : get().signOutReason);
+            clearLocal('anonymous', get().signOutReason);
             return;
           }
           const failure = error instanceof Error ? error : new Error('无法验证登录状态');

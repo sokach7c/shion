@@ -14,7 +14,7 @@ from app.common.regex import compile_user_regex, is_safe_regex, regex_test
 from app.parsers.util import Json, is_int, is_record, trimmed
 from app.schemas.clash import SubscriptionCdnSettings
 from app.services.clash.builder.advanced import normalize_advanced_config, normalize_group_test_url
-from app.services.clash.builder.defaults import DEFAULTS, normalize_template_type
+from app.services.clash.builder.defaults import DEFAULTS, default_builtin_rule_edits, normalize_template_type
 from app.services.clash.builder.names import (
     DEFAULT_LOAD_BALANCE_STRATEGY,
     LOAD_BALANCE_STRATEGIES,
@@ -406,10 +406,16 @@ def build_generate_options(config: Json, nodes: list[Json], proxy_providers: Jso
     providers = (
         proxy_providers if proxy_providers is not None else build_proxy_providers(config, test_url, test_interval)
     )
+    template = normalize_template_type(config.get("template"))
     enabled_groups = _string_list(config.get("enabledGroups")) or None
     enabled_rules = _string_list(config.get("enabledRules")) or None
     custom_rules = _custom_rules(config.get("customRules"))
     model = normalize_rule_model(config)
+    builtin_rule_edits = (
+        model["builtinRuleEdits"]
+        if config.get("builtinRuleEdits") is not None
+        else default_builtin_rule_edits(template, enabled_groups)
+    )
     custom_groups = model["customProxyGroups"] or normalize_custom_proxy_groups(config.get("customProxyGroups"))
     overrides = _string_map(config.get("proxyGroupNameOverrides"))
     cn_ip = config.get("cnIpNoResolve") if isinstance(config.get("cnIpNoResolve"), bool) else None
@@ -422,7 +428,7 @@ def build_generate_options(config: Json, nodes: list[Json], proxy_providers: Jso
             "customProxyGroups": custom_groups,
             "customRules": custom_rules or [],
             "customRuleSets": model["customRuleSets"],
-            "builtinRuleEdits": model["builtinRuleEdits"],
+            "builtinRuleEdits": builtin_rule_edits,
             "proxyGroupNameOverrides": overrides,
             "experimentalCnUseCnRuleSet": experimental,
             "cnIpNoResolve": cn_ip,
@@ -463,13 +469,13 @@ def build_generate_options(config: Json, nodes: list[Json], proxy_providers: Jso
         "nodes": strip_imported_node_controls(filtered["effectiveNodes"]),
         "excludedNodeNames": [node["name"] for node in filtered["excludedNodes"]],
         "proxyProviders": providers,
-        "template": normalize_template_type(config.get("template")),
+        "template": template,
         "userConfig": {k: v for k, v in user.items() if v is not None},
         "dialerProxyGroups": normalize_dialer_groups(config.get("dialerProxyGroups")),
         "customProxyGroups": custom_groups,
         "customRuleSets": model["customRuleSets"],
         "proxyGroupAdvanced": advanced,
-        "builtinRuleEdits": model["builtinRuleEdits"],
+        "builtinRuleEdits": builtin_rule_edits,
         "proxyGroupNameOverrides": overrides,
         "proxyGroupOrder": _string_list(config.get("proxyGroupOrder")),
         "groupListeners": normalize_group_listeners(config.get("groupListeners")),

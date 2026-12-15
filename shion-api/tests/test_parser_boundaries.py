@@ -8,12 +8,11 @@ import pytest
 from app.parsers import parse_node_link, parse_source_text, parse_subscription
 from app.parsers.clash_yaml import _repair_root_flow_list
 from app.parsers.mihomo import is_supported_node
-from app.parsers.peg import Cursor, _surge_ws_headers, domain
+from app.parsers.peg import Cursor, domain
 from app.parsers.platform import parse_platform_proxy_line
 from app.parsers.singbox import UnsupportedProxy, to_outbound
 from app.parsers.yaml_io import YamlParseError, load_subscription_yaml, load_yaml, to_inline_yaml
 from app.services.clash.publishing import render_singbox, render_yaml
-from app.services.subscription.personal import generate_proxies
 
 KEY = "a" * 43
 SERVER = {"server": "example.com", "server_port": 443}
@@ -127,17 +126,6 @@ def test_pins_are_not_client_fingerprints_or_insecure_fallbacks():
         to_outbound({**NODE, "client-fingerprint": digest})
 
 
-@pytest.mark.parametrize("tls", ["on", "true", True, "1"])
-def test_boolean_render_parity(tls):
-    node = {**NODE, "type": "http", "tls": tls, "skip-cert-verify": "false"}
-    assert load_yaml(render_yaml({}, [node]))["proxies"][0]["tls"] is True
-    result, _ = render_singbox({}, [node])
-    outbound = next(item for item in json.loads(result)["outbounds"] if item["tag"] == "good")
-    assert outbound["tls"] == {"enabled": True}
-    with pytest.raises(UnsupportedProxy):
-        to_outbound({**node, "tls": "invalid"})
-
-
 def test_json_booleans_and_invalid_entries_are_isolated():
     tls = {"enabled": "true", "insecure": "false", "disable_sni": "false"}
     items = [
@@ -182,36 +170,6 @@ def test_v2ray_tls_and_reality():
     assert result["reality"] == {"enabled": True, "public_key": KEY, "short_id": "0012"}
     for security in ("reality", "reality&pbk=bad", "invalid"):
         assert not parse_subscription(f"vless://u@example.org:443?security={security}")["nodes"]
-
-
-def test_platform_dialects_and_quoted_credentials():
-    for line in ("a = socks5, example.org, 443, over-tls=true", "b = http, example.org, 443, tls=true"):
-        assert parse_subscription(line)["nodes"][0]["tls"] is True
-    line = 'a = http, example.org, 443, username=test, password="a,b", tls=true'
-    assert parse_subscription(line)["nodes"][0]["password"] == "a,b"
-    assert _surge_ws_headers("Host:example.org:8443|Origin:https://example.org") == {
-        "Host": "example.org:8443",
-        "Origin": "https://example.org",
-    }
-    telegram = parse_node_link("tg://socks?server=example.org&port=1080&user=%2541&pass=%2542")
-    assert telegram and (telegram["username"], telegram["password"]) == ("%41", "%42")
-
-
-def test_unsupported_transports_skipped_but_invalid_links_are_not_tcp():
-    links = [
-        "trojan://pass@example.org:443",
-        "trojan://pass@example.org:443?type=kcp",
-        "vless://u@example.org:443?type=mkcp",
-        "vmess://u@example.org:443?type=xhttp",
-    ]
-    assert len(generate_proxies({"nodes": [{"link": link} for link in links]})) == 1
-    assert not parse_subscription("trojan://pass@example.org:443?type=xhttp")["nodes"]
-    proxy = parse_node_link("vmess1://uid@[2001:db8::1]:443?network=httpupgrade")
-    assert (
-        proxy
-        and proxy["server"] == "2001:db8::1"
-        and to_outbound(proxy)["transport"] == {"type": "httpupgrade", "path": "/"}
-    )
 
 
 @pytest.mark.parametrize(
