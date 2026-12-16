@@ -20,7 +20,7 @@ class MyInboundsProvider(Protocol):
 
     async def list_inbounds(self, user_id: str) -> Json: ...
 
-    async def export_inbounds(self, user_id: str, keys: list[str]) -> list[Json]: ...
+    async def export_inbounds(self, user_id: str, keys: list[str]) -> Json: ...
 
 
 class ClashState:
@@ -60,9 +60,9 @@ class ClashState:
             return {"items": [], "warnings": ["个人入站导出尚未接入"]}
         return await self.my_inbounds_provider.list_inbounds(user_id)
 
-    async def export_my_inbounds(self, user_id: str, keys: list[str]) -> list[Json]:
+    async def export_my_inbounds(self, user_id: str, keys: list[str]) -> Json:
         if self.my_inbounds_provider is None:
-            return []
+            return {"keys": [], "content": ""}
         return await self.my_inbounds_provider.export_inbounds(user_id, keys)
 
 

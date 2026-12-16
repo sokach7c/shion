@@ -214,9 +214,9 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
           className="font-mono text-12"
         />
         <p className="text-12 text-fg-3">
-          {'使用 {{ client.name }}、{{ inbound.port }}、{{ protocol }} 等变量。'}
-          默认格式为 [服务商]国家-协议，国家为空时使用客户端名；无服务商时省略对应括号。 compact 过滤器去掉空白和
-          ·。重名自动追加 [2]、[3]。
+          {'使用 {{ client.name }}、{{ region_index }}、{{ protocol }} 等变量。'}
+          默认格式为 [服务商]国家01-协议（同地区自动按 01、02 递增，HY2/SS
+          简写），国家为空时使用客户端名；无服务商时省略对应括号。compact 过滤器去掉空白和 ·。重名自动追加 [2]、[3]。
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <Button

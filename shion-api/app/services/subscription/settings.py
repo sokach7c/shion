@@ -16,6 +16,7 @@ from app.services.subscription.names import (
     VARIABLES,
     compile_template,
     context_for,
+    next_region_index,
     render_name,
     unique_name,
     validate_affixes,
@@ -92,6 +93,7 @@ async def preview_names(database: Database, source: str, *, prefix: str = "", su
     compile_template(source)
     examples, warnings = [], []
     used = {"DIRECT", "REJECT", *(module["name"] for module in TEMPLATE_DATA["modules"])}
+    region_counts: dict[str, int] = {}
     async with database.session() as session:
         endpoints = await published_endpoints(session)
         count = 0
@@ -110,7 +112,16 @@ async def preview_names(database: Database, source: str, *, prefix: str = "", su
                         "names": [
                             unique_name(
                                 render_name(
-                                    source, context_for(client, inbound, host, protocol), prefix=prefix, suffix=suffix
+                                    source,
+                                    context_for(
+                                        client,
+                                        inbound,
+                                        host,
+                                        protocol,
+                                        region_index=next_region_index(region_counts, client),
+                                    ),
+                                    prefix=prefix,
+                                    suffix=suffix,
                                 ),
                                 used,
                             )

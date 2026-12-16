@@ -7,6 +7,7 @@ import { ChipToggle } from '@/components/form/controls';
 import { toast } from '@/components/ui/toast';
 import { SettingsFooter, SettingsQueryState, SettingsSection } from '@/pages/settings/settings-section';
 import { queryKeys } from '@/services/query-keys';
+import { useControllerBuild } from '@/stores/auth';
 import { errorMessage } from '@/utils/errors';
 
 const queryKey = queryKeys.agentReleases;
@@ -25,7 +26,9 @@ const section = {
   description: '配置后台定时检查 Agent 发布版本的周期。发现新版本只做提示，升级需在客户端中手动确认。',
 } as const;
 
-function IntervalForm({ intervalMinutes, onReset }: { intervalMinutes: number; onReset: () => void }) {
+function IntervalForm({ release, onReset }: { release: AgentReleaseStatus; onReset: () => void }) {
+  const intervalMinutes = release.interval_minutes;
+  const build = useControllerBuild();
   const id = useId();
   const client = useQueryClient();
   const [interval, setIntervalText] = useState(String(intervalMinutes));
@@ -69,6 +72,18 @@ function IntervalForm({ intervalMinutes, onReset }: { intervalMinutes: number; o
         />
       }
     >
+      {build && (
+        <dl aria-label="版本信息" className="grid gap-3 rounded-control bg-inset p-3 text-12 text-fg-3 sm:grid-cols-2">
+          <div>
+            <dt>当前主控版本</dt>
+            <dd className="mt-1 font-mono text-13 break-all text-fg">{build.detail}</dd>
+          </div>
+          <div>
+            <dt>最新 Agent 版本</dt>
+            <dd className="mt-1 font-mono text-13 text-fg">{release.latest_version ?? '尚未获取'}</dd>
+          </div>
+        </dl>
+      )}
       <div className="flex flex-col gap-2.5">
         <span className="text-12 font-medium text-fg-2">检查周期</span>
         <Sentence>
@@ -125,7 +140,7 @@ export function AgentUpdatesSection() {
   return (
     <IntervalForm
       key={`${seq}:${query.data.interval_minutes}`}
-      intervalMinutes={query.data.interval_minutes}
+      release={query.data}
       onReset={() => setSeq((n) => n + 1)}
     />
   );

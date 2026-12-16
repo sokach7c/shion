@@ -94,6 +94,7 @@ class ClientState:
         self.delete_listeners: list[Callable[[str], Awaitable[None]]] = []
         # Run with the machine-info write transaction; failures roll back the report.
         self.version_listeners: list[Callable[[Any, str, str | None, str], Awaitable[None]]] = []
+        self.version_committed: list[Callable[[str, str], None]] = []
 
 
 def on_disconnect(state: ClientState, listener: Callable[[str], Awaitable[None]]):
@@ -371,6 +372,9 @@ async def ingest(state: ClientState, client_id, kind, payload):
         state.seen[client_id] = max(clock, state.seen[client_id])
     if row.last_seen_at == now:
         state.persisted[client_id] = clock
+    if reported := info.get("agent_version"):
+        for notify in state.version_committed:
+            notify(client_id, reported)
 
 
 async def expire(state: ClientState):

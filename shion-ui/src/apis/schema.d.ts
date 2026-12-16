@@ -3210,6 +3210,10 @@ export interface components {
         ApiResponse_ExecutionHistory_: {
             data: components["schemas"]["ExecutionHistory"];
         };
+        /** ApiResponse[ExportedInbounds] */
+        ApiResponse_ExportedInbounds_: {
+            data: components["schemas"]["ExportedInbounds"];
+        };
         /** ApiResponse[ExternalNodeRecord] */
         ApiResponse_ExternalNodeRecord_: {
             data: components["schemas"]["ExternalNodeRecord"];
@@ -3559,11 +3563,6 @@ export interface components {
         ApiResponse_list_Definition__: {
             /** Data */
             data: components["schemas"]["Definition"][];
-        };
-        /** ApiResponse[list[ExportedInbound]] */
-        ApiResponse_list_ExportedInbound__: {
-            /** Data */
-            data: components["schemas"]["ExportedInbound"][];
         };
         /** ApiResponse[list[ExternalNodeRecord]] */
         ApiResponse_list_ExternalNodeRecord__: {
@@ -4882,12 +4881,12 @@ export interface components {
             /** Version Id */
             version_id: string;
         };
-        /** ExportedInbound */
-        ExportedInbound: {
+        /** ExportedInbounds */
+        ExportedInbounds: {
             /** Content */
             content: string;
-            /** Key */
-            key: string;
+            /** Keys */
+            keys: string[];
         };
         /** ExternalNodeRecord */
         ExternalNodeRecord: {
@@ -6886,6 +6885,10 @@ export interface components {
         };
         /** SessionRecord */
         SessionRecord: {
+            /** App Revision */
+            app_revision?: string | null;
+            /** App Version */
+            app_version?: string | null;
             /** Csrf Token */
             csrf_token: string;
             /** Expires At */
@@ -9868,7 +9871,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiResponse_list_ExportedInbound__"];
+                    "application/json": components["schemas"]["ApiResponse_ExportedInbounds_"];
                 };
             };
             /** @description Validation Error */

@@ -119,6 +119,11 @@ def normalize_saved_sources(
         for key in ("tag", "nameTemplate"):
             if _text(record.get(key)):
                 source[key] = _text(record[key])
+        raw_inbound_keys = record.get("inboundKeys")
+        if source_type == "yaml" and isinstance(raw_inbound_keys, list):
+            inbound_keys = list(dict.fromkeys(k.strip() for k in raw_inbound_keys if isinstance(k, str) and k.strip()))
+            if inbound_keys:
+                source["inboundKeys"] = inbound_keys
         last = _text(record.get("lastParsedContent"))
         if last:
             source["lastParsedContent"] = _url(last) if source_type == "url" else last

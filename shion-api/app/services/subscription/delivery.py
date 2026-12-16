@@ -13,7 +13,7 @@ from app.models.plans import PlanUsage
 from app.services.plans import relays
 from app.services.plans.access import grants
 from app.services.subscription.links import export_protocols, share_links
-from app.services.subscription.names import context_for, render_name, unique_name
+from app.services.subscription.names import context_for, next_region_index, render_name, unique_name
 from app.services.subscription.settings import TEMPLATE_DATA, client_host, published_endpoints, read_in
 
 
@@ -92,16 +92,40 @@ async def effective_grants(session, user, *, for_editor=False):
 
 
 def append_endpoint(
-    result, used_names, settings, key, client, inbound, credential, host, *, port=None, relay=None, sni_fallback=None
+    result,
+    used_names,
+    settings,
+    key,
+    client,
+    inbound,
+    credential,
+    host,
+    *,
+    port=None,
+    relay=None,
+    sni_fallback=None,
+    region_counts=None,
+    region_indices=None,
 ):
+    next_counts = dict(region_counts) if region_counts is not None else {}
+    next_used = set(used_names)
+    allocated = {}
     names = {}
     for protocol in export_protocols(inbound):
-        context = context_for(client, inbound, host, protocol, port=port, relay=relay)
+        if region_indices is not None and protocol in region_indices:
+            index = region_indices[protocol]
+        else:
+            index = next_region_index(next_counts, client)
+        allocated[protocol] = index
+        context = context_for(client, inbound, host, protocol, port=port, relay=relay, region_index=index)
         name = render_name(
             settings.node_name_template, context, prefix=settings.node_name_prefix, suffix=settings.node_name_suffix
         )
-        names[protocol] = unique_name(name, used_names)
+        names[protocol] = unique_name(name, next_used)
     links = share_links(inbound, credential, host, names, port=port, sni_fallback=sni_fallback)
+    used_names.update(next_used)
+    if region_counts is not None and region_indices is None:
+        region_counts.update(next_counts)
     nodes = [
         {"key": f"{key}:{protocol}", "name": title, "protocol": protocol, "link": link}
         for protocol, title, link in links
@@ -115,6 +139,7 @@ def append_endpoint(
             "links": [{"key": node["key"], "label": node["protocol"].upper(), "link": node["link"]} for node in nodes],
         }
     )
+    return allocated
 
 
 async def generate(plans, clients, session, user, assignment, *, require_available=True, for_editor=False):
@@ -145,6 +170,7 @@ async def generate(plans, clients, session, user, assignment, *, require_availab
 
     settings = await read_in(session)
     used_names = {"DIRECT", "REJECT", *(module["name"] for module in TEMPLATE_DATA["modules"])}
+    region_counts: dict[str, int] = {}
     for grant, identity in pairs:
         key = f"{identity.client_id}:{identity.editor_id}"
         row = endpoints.get(identity.client_id)
@@ -167,7 +193,9 @@ async def generate(plans, clients, session, user, assignment, *, require_availab
             continue
         try:
             selected = _plans_service.get_client(plans.credential_key, grant, identity, inbound)
-            append_endpoint(result, used_names, settings, key, client, inbound, selected, host)
+            region_indices = append_endpoint(
+                result, used_names, settings, key, client, inbound, selected, host, region_counts=region_counts
+            )
         except (KeyError, ValueError, TypeError):
             result["warnings"].append(f"{name}：当前协议或传输配置无法导出分享链接。")
             continue
@@ -199,6 +227,8 @@ async def generate(plans, clients, session, user, assignment, *, require_availab
                     port=forward["port"],
                     relay=relay,
                     sni_fallback=host,
+                    region_counts=region_counts,
+                    region_indices=region_indices,
                 )
             except (Invalid, KeyError, ValueError, TypeError):
                 relay_warnings.append(f"{label} 无法生成节点名称或分享链接，已跳过。")

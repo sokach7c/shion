@@ -82,7 +82,9 @@ const sourceTypes = Object.keys(sourceTypeInfo) as SourceType[];
 const EMPTY_SOURCES: SavedSource[] = [];
 
 export function sourceDisplayLabel(type: SourceType, tag: string | undefined, order: number, total: number) {
-  const base = tag?.trim() || sourceTypeInfo[type].label;
+  const custom = tag?.trim();
+  if (custom) return custom;
+  const base = sourceTypeInfo[type].label;
   return total <= 1 ? base : `${base} #${order}`;
 }
 

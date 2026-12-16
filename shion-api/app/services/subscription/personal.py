@@ -312,15 +312,12 @@ async def export_editor_inbounds(runtime_state: SubscriptionResources, uid, keys
     entries = {entry["key"]: entry for entry in result["entries"]}
     if any(key not in entries for key in keys):
         raise Conflict("所选入站的授权或可用状态已变化，请刷新列表后重新选择")
-    sources = []
-    for key in dict.fromkeys(keys):
-        entry = entries[key]
-        proxies = generate_proxies({"nodes": entry["links"]})
-        sources.append(
-            {"key": key, "content": yaml.safe_dump({"proxies": proxies}, allow_unicode=True, sort_keys=False)}
-        )
+    selected_keys = list(dict.fromkeys(keys))
+    links = [link for key in selected_keys for link in entries[key]["links"]]
+    proxies = generate_proxies({"nodes": links})
+    content = yaml.safe_dump({"proxies": proxies}, allow_unicode=True, sort_keys=False)
     await delivery.verify(runtime_state.db, uid, expected)
-    return sources
+    return {"keys": selected_keys, "content": content}
 
 
 async def download_by_user(

@@ -8,7 +8,7 @@ import {
 import { HugeiconsIcon } from '@hugeicons/react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect, useId, useRef, useState } from 'react';
-import { exportMyEditorInboundsApi, listMyEditorInboundsApi } from '@/apis/clash';
+import { exportMyEditorInboundsApi, listMyEditorInboundsApi, type SavedSource } from '@/apis/clash';
 import { Tag } from '@/components/display/cells';
 import { LoadingBlock, Spinner } from '@/components/feedback/loading';
 import { addTileClass, EmptyState, Notice } from '@/components/feedback/notice';
@@ -20,11 +20,108 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { DialogRoot } from '@/components/ui/dialog';
 import { IconInput } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
+import { detachSource } from '@/pages/clash/editor/state/draft-actions';
 import { newSource } from '@/pages/clash/editor/state/sources';
-import { useEditorStore } from '@/pages/clash/editor/state/store';
+import { type Draft, useEditorStore } from '@/pages/clash/editor/state/store';
 import { queryKeys } from '@/services/query-keys';
 import { useAuthStore } from '@/stores/auth';
 import { errorMessage, isAbortError } from '@/utils/errors';
+
+export const MY_SUBSCRIPTION_SOURCE_TAG = '我的订阅';
+
+export function myInboundsSourceId(uid: string) {
+  return `my-inbounds:${uid}`;
+}
+
+function legacyInboundPrefix(uid: string) {
+  return `my-inbound:${uid}:`;
+}
+
+export function collectImportedInboundKeys(sources: SavedSource[] | undefined, uid: string | undefined): Set<string> {
+  const keys = new Set<string>();
+  if (!uid || !sources?.length) return keys;
+  const mergedId = myInboundsSourceId(uid);
+  const legacyPrefix = legacyInboundPrefix(uid);
+  for (const source of sources) {
+    if (source.id === mergedId && Array.isArray(source.inboundKeys)) {
+      for (const key of source.inboundKeys) if (key) keys.add(key);
+    } else if (source.id.startsWith(legacyPrefix)) {
+      const key = source.id.slice(legacyPrefix.length);
+      if (key) keys.add(key);
+    }
+  }
+  return keys;
+}
+
+/** 将所选「我的入站」合并写入同一个名为「我的订阅」的 YAML 源（兼容旧版逐入站源的合并替换）。 */
+export function applyMyInboundsExport(
+  draft: Draft,
+  uid: string,
+  exported: { keys: string[]; content: string },
+): { patch: Partial<Draft>; sourceId: string } {
+  const mergedId = myInboundsSourceId(uid);
+  const legacyPrefix = legacyInboundPrefix(uid);
+  const originalSources = draft.config.sources ?? [];
+  const legacyIds = originalSources.filter((s) => s.id.startsWith(legacyPrefix)).map((s) => s.id);
+  const insertAt = originalSources.findIndex((s) => s.id === mergedId || s.id.startsWith(legacyPrefix));
+
+  let working: Draft = draft;
+  for (const legacyId of legacyIds) {
+    const detached = detachSource(working, legacyId);
+    working = {
+      config: detached.config ?? working.config,
+      nodes: detached.nodes ?? working.nodes,
+    };
+  }
+
+  const remaining = working.config.sources ?? [];
+  const existingMerged = remaining.find((s) => s.id === mergedId);
+  const nextSource: SavedSource = existingMerged
+    ? {
+        ...existingMerged,
+        type: 'yaml',
+        tag: existingMerged.tag?.trim() || MY_SUBSCRIPTION_SOURCE_TAG,
+        nameTemplate: existingMerged.nameTemplate?.trim() || '{name}',
+        content: exported.content,
+        inboundKeys: exported.keys,
+        useProxyProviders: undefined,
+        userinfoUrl: undefined,
+        userinfoUserAgent: undefined,
+        fetchClientId: undefined,
+      }
+    : {
+        ...newSource('yaml'),
+        id: mergedId,
+        tag: MY_SUBSCRIPTION_SOURCE_TAG,
+        nameTemplate: '{name}',
+        content: exported.content,
+        inboundKeys: exported.keys,
+      };
+
+  let nextSources: SavedSource[];
+  if (existingMerged) {
+    nextSources = remaining.map((s) => (s.id === mergedId ? nextSource : s));
+  } else if (insertAt >= 0) {
+    nextSources = [...remaining.slice(0, insertAt), nextSource, ...remaining.slice(insertAt)];
+  } else if (
+    remaining.length === 1 &&
+    !remaining[0].content.trim() &&
+    !remaining[0].tag?.trim() &&
+    !remaining[0].lastParsedContent
+  ) {
+    nextSources = [nextSource];
+  } else {
+    nextSources = [...remaining, nextSource];
+  }
+
+  return {
+    patch: {
+      nodes: working.nodes,
+      config: { ...working.config, sources: nextSources },
+    },
+    sourceId: mergedId,
+  };
+}
 
 export function MyInboundPicker({
   onImport,
@@ -51,22 +148,21 @@ export function MyInboundPicker({
     refetchOnWindowFocus: false,
   });
 
-  const sourceId = (key: string) => `my-inbound:${uid}:${key}`;
-  const added = new Set(sources?.map((s) => s.id));
+  const mergedId = uid ? myInboundsSourceId(uid) : '';
+  const legacyPrefix = uid ? legacyInboundPrefix(uid) : '';
+  const hasExisting = Boolean(
+    uid && sources?.some((s) => s.id === mergedId || (legacyPrefix && s.id.startsWith(legacyPrefix))),
+  );
+  const added = collectImportedInboundKeys(sources, uid);
   const items = list.data?.items ?? [];
   const needle = filter.trim().toLowerCase();
   const visible = items.filter((item) =>
     [item.name, item.host, ...item.protocols].join(' ').toLowerCase().includes(needle),
   );
-  const available = visible.filter((item) => !added.has(sourceId(item.key)));
-  const selectedInVisible = available.filter((item) => selected.includes(item.key)).length;
-  const allChecked = available.length > 0 && selectedInVisible === available.length;
+  const selectedInVisible = visible.filter((item) => selected.includes(item.key)).length;
+  const allChecked = visible.length > 0 && selectedInVisible === visible.length;
   const someChecked = selectedInVisible > 0 && !allChecked;
-  const keys = items
-    .filter((item) => selected.includes(item.key) && !added.has(sourceId(item.key)))
-    .map((item) => item.key);
-  const totalAvailable = items.filter((item) => !added.has(sourceId(item.key))).length;
-  const visibleAddedCount = visible.length - available.length;
+  const keys = items.filter((item) => selected.includes(item.key)).map((item) => item.key);
 
   const exportMutation = useMutation({
     meta: { inlineError: true },
@@ -83,22 +179,16 @@ export function MyInboundPicker({
       }
     },
     onSuccess: ({ result, session, epoch, aborted }) => {
-      if (aborted || useAuthStore.getState().sessionEpoch !== epoch) return;
+      if (aborted || !uid || useAuthStore.getState().sessionEpoch !== epoch) return;
       const current = useEditorStore.getState();
       if (current.session !== session) return;
-      const existing = current.config.sources ?? [];
-      const existingIds = new Set(existing.map((s) => s.id));
-      const fresh = result
-        .filter((row) => !existingIds.has(sourceId(row.key)))
-        .map((row) => ({
-          ...newSource('yaml'),
-          id: sourceId(row.key),
-          content: row.content,
-        }));
-      if (fresh.length) {
-        current.patchConfig({ sources: [...existing, ...fresh] });
-        onImport(fresh.map((s) => s.id));
-      }
+      let targetId = '';
+      current.update((draft) => {
+        const applied = applyMyInboundsExport(draft, uid, result);
+        targetId = applied.sourceId;
+        return applied.patch;
+      });
+      if (targetId) onImport([targetId]);
       setOpen(false);
     },
     onError: (e) => {
@@ -118,7 +208,7 @@ export function MyInboundPicker({
   }
 
   function openDialog() {
-    setSelected([]);
+    setSelected([...collectImportedInboundKeys(useEditorStore.getState().config.sources, uid)]);
     setFilter('');
     exportMutation.reset();
     setOpen(true);
@@ -132,10 +222,8 @@ export function MyInboundPicker({
   const footerMessage = busy
     ? '正在导出所选入站…'
     : keys.length > 0
-      ? `已选择 ${keys.length} 个入站，导入后将自动解析节点。`
-      : items.length > 0 && totalAvailable === 0
-        ? '当前账号的可用入站均已添加到草稿。'
-        : '勾选需要导入的入站，支持多选。';
+      ? `已选择 ${keys.length} 个入站，将合并到一个名为「${MY_SUBSCRIPTION_SOURCE_TAG}」的 YAML 配置并自动解析节点。`
+      : `勾选需要导入的入站，将合并为同一个「${MY_SUBSCRIPTION_SOURCE_TAG}」YAML 配置。`;
 
   return (
     <>
@@ -155,7 +243,7 @@ export function MyInboundPicker({
           <FormDialogBody className="gap-4">
             <ComposeHeader
               title="选择我的入站"
-              description="从当前账号的套餐授权中选择入站，作为 YAML 节点源添加到当前草稿。"
+              description={`从当前账号的套餐授权中选择入站，合并为一个名为「${MY_SUBSCRIPTION_SOURCE_TAG}」的 YAML 配置。`}
             />
 
             <IconInput
@@ -219,16 +307,16 @@ export function MyInboundPicker({
                     htmlFor={id}
                     className={cn(
                       'flex items-center gap-2 text-12 font-medium select-none',
-                      available.length && !busy ? 'cursor-pointer text-fg-2' : 'cursor-default text-fg-3',
+                      visible.length && !busy ? 'cursor-pointer text-fg-2' : 'cursor-default text-fg-3',
                     )}
                   >
                     <Checkbox
                       id={id}
                       checked={allChecked}
                       indeterminate={someChecked}
-                      disabled={busy || !available.length}
+                      disabled={busy || !visible.length}
                       onCheckedChange={(checked) => {
-                        const ids = new Set(available.map((item) => item.key));
+                        const ids = new Set(visible.map((item) => item.key));
                         setSelected((prev) =>
                           checked ? [...new Set([...prev, ...ids])] : prev.filter((key) => !ids.has(key)),
                         );
@@ -237,35 +325,32 @@ export function MyInboundPicker({
                     全选当前结果
                   </label>
                   <span className="text-11 text-fg-3 tnum">
-                    {available.length > 0 ? `可选 ${available.length} 项` : '已全部添加'}
-                    {visibleAddedCount > 0 && available.length > 0 ? ` · ${visibleAddedCount} 已添加` : ''}
+                    已选 {selectedInVisible} / {visible.length} 项
                   </span>
                 </div>
 
                 <div className="max-h-72 divide-y divide-line-subtle overflow-y-auto overscroll-contain">
                   {visible.map((item) => {
-                    const exists = added.has(sourceId(item.key));
-                    const checked = !exists && selected.includes(item.key);
+                    const included = added.has(item.key);
+                    const checked = selected.includes(item.key);
                     return (
                       <label
                         htmlFor={`${id}-${item.key}`}
                         key={item.key}
                         className={cn(
-                          'flex items-start gap-3 px-3 py-2.5 transition-colors',
-                          exists
-                            ? 'cursor-default bg-inset/30 opacity-65'
-                            : checked
-                              ? 'bg-row-selected cursor-pointer'
-                              : 'cursor-pointer hover:bg-hover',
+                          'flex cursor-pointer items-start gap-3 px-3 py-2.5 transition-colors',
+                          checked ? 'bg-row-selected' : 'hover:bg-hover',
                         )}
                       >
                         <Checkbox
                           id={`${id}-${item.key}`}
                           className="mt-0.5"
-                          disabled={busy || exists}
-                          checked={exists || checked}
+                          disabled={busy}
+                          checked={checked}
                           onCheckedChange={(next) =>
-                            setSelected((prev) => (next ? [...prev, item.key] : prev.filter((key) => key !== item.key)))
+                            setSelected((prev) =>
+                              next ? [...new Set([...prev, item.key])] : prev.filter((key) => key !== item.key),
+                            )
                           }
                         />
                         <span className="min-w-0 flex-1">
@@ -273,9 +358,9 @@ export function MyInboundPicker({
                             <span className="truncate text-13 font-medium text-fg" title={item.name}>
                               {item.name}
                             </span>
-                            {exists && (
+                            {included && (
                               <Tag tint="teal" icon={Check} className="ml-auto">
-                                已添加
+                                已在订阅
                               </Tag>
                             )}
                           </span>
@@ -324,6 +409,8 @@ export function MyInboundPicker({
                   <Spinner size={14} />
                   正在导入…
                 </>
+              ) : hasExisting ? (
+                `更新「${MY_SUBSCRIPTION_SOURCE_TAG}」${keys.length ? `（${keys.length}）` : ''}`
               ) : (
                 `导入所选${keys.length ? `（${keys.length}）` : ''}`
               )}

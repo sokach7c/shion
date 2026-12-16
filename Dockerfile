@@ -42,6 +42,8 @@ LABEL org.opencontainers.image.title="Shion" \
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    SHION_VERSION=$VERSION \
+    SHION_REVISION=$REVISION \
     SHION_REQUIRE_UI=1 \
     TZ=Asia/Shanghai
 # PostgreSQL 18 client tools (pg_dump / pg_restore) back the online backup and restore features.

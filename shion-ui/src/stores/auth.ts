@@ -1,8 +1,9 @@
 import { create } from 'zustand';
+import { useShallow } from 'zustand/react/shallow';
 import type { AuthSession, LoginRequest, User } from '@/apis/auth';
 import { getSessionApi, loginApi, logoutApi } from '@/apis/auth';
 import { toast } from '@/components/ui/toast';
-import type { Permission, PermissionRequirement } from '@/constants/permissions';
+import { PERMISSIONS, type Permission, type PermissionRequirement } from '@/constants/permissions';
 import { queryClient } from '@/lib/query-client';
 import { clearAllStoredDrafts, clearLegacyStoredDrafts } from '@/services/clash/stored-drafts';
 import {
@@ -22,6 +23,8 @@ export type AuthStatus = 'anonymous' | 'checking' | 'authenticated' | 'unreachab
 export type SignOutReason = 'expired' | 'signed-out' | 'password-changed' | null;
 
 type AuthState = {
+  appVersion: string | null;
+  appRevision: string | null;
   sessionId: string | null;
   /** Local generation for discarding responses from a previous session; not a credential. */
   sessionEpoch: number;
@@ -42,6 +45,8 @@ type AuthState = {
 };
 
 const emptySession = {
+  appVersion: null,
+  appRevision: null,
   sessionId: null,
   user: null,
   permissions: [] as readonly Permission[],
@@ -80,6 +85,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
     lastUserId = session.user.id;
     set({
       sessionId: session.session_id,
+      appVersion: session.app_version ?? null,
+      appRevision: session.app_revision ?? null,
       sessionEpoch,
       status: 'authenticated',
       user: session.user,
@@ -188,6 +195,17 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
   };
 });
+
+export function controllerBuild({ permissions, appVersion, appRevision }: AuthState) {
+  if (!permissions.includes(PERMISSIONS.systemManage) || !appVersion) return null;
+  const badge = /^\d/.test(appVersion) ? `v${appVersion}` : appVersion;
+  const detail = appRevision ? `${badge} · ${appRevision.slice(0, 8)}` : badge;
+  return { badge, detail };
+}
+
+export function useControllerBuild() {
+  return useAuthStore(useShallow(controllerBuild));
+}
 
 export function startAuthSession() {
   clearLegacyStoredDrafts();

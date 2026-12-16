@@ -445,3 +445,34 @@ def test_personal_builtin_template_groups_precedence_and_singbox():
     sb = json.loads(sb_text)
     assert sb_warnings == []
     assert any(rs["tag"] == "xai" and rs["url"].endswith("/geosite/xai.srs") for rs in sb["route"]["rule_set"])
+
+
+def test_merged_my_inbounds_yaml_source_normalization_and_naming():
+    from app.services.clash.sources.refresh import normalize_saved_sources
+    from app.services.clash.sources.source_refresh import prepare_source_nodes
+
+    sources = normalize_saved_sources(
+        [
+            {
+                "id": "my-inbounds:1",
+                "type": "yaml",
+                "tag": "我的订阅",
+                "nameTemplate": "{name}",
+                "content": "proxies:\n  - name: JP-1\n    type: ss\n",
+                "inboundKeys": ["10:a", "10:b", "10:a", ""],
+            },
+            {
+                "id": "src_url",
+                "type": "url",
+                "content": "https://example.com/sub",
+                "inboundKeys": ["10:a"],
+            },
+        ]
+    )
+    assert sources[0]["tag"] == "我的订阅"
+    assert sources[0]["nameTemplate"] == "{name}"
+    assert sources[0]["inboundKeys"] == ["10:a", "10:b"]
+    assert "inboundKeys" not in sources[1]
+
+    prepared = prepare_source_nodes([{"name": "JP-1", "type": "ss"}], tag="我的订阅", template="{name}")
+    assert prepared[0]["name"] == "JP-1"

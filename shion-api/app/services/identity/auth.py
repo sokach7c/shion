@@ -20,6 +20,7 @@ from app.common.permissions import permissions_for
 from app.core.config import ConfigError
 from app.core.database import Database
 from app.core.passwords import hash_password, verify_password
+from app.core.version import controller_revision, controller_version
 from app.models import AuthSession, User
 from app.models.base import utc_now
 from app.schemas.config import AuthConfig
@@ -156,13 +157,15 @@ async def _login(state: AuthState, username: str, password: str, now: float, pre
         await session.flush()
         await session.refresh(current)
         data = public_user(current).model_dump(mode="json")
-    return session_token, {
-        "session_id": login_session.id,
-        "csrf_token": csrf_token(state, session_token),
-        "expires_at": datetime.fromtimestamp(expires, UTC).isoformat(),
-        "user": data,
-        "permissions": permissions_for(data["role"]),
-    }
+    return session_token, session_payload(
+        {
+            "session_id": login_session.id,
+            "csrf_token": csrf_token(state, session_token),
+            "exp": expires,
+            "user": data,
+            "permissions": permissions_for(data["role"]),
+        }
+    )
 
 
 async def verify(state: AuthState, token: str, scope: str = "console") -> dict[str, Any]:
@@ -195,7 +198,10 @@ async def verify(state: AuthState, token: str, scope: str = "console") -> dict[s
 
 
 def session_payload(claims: dict[str, Any]) -> dict[str, Any]:
+    manage = "system.manage" in claims["permissions"]
     return {
+        "app_version": controller_version() if manage else None,
+        "app_revision": controller_revision() if manage else None,
         "session_id": claims["session_id"],
         "csrf_token": claims["csrf_token"],
         "expires_at": datetime.fromtimestamp(claims["exp"], UTC).isoformat(),

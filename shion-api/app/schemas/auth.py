@@ -13,6 +13,8 @@ class LoginRequest(BaseModel):
 
 
 class SessionRecord(BaseModel):
+    app_version: str | None = None
+    app_revision: str | None = None
     session_id: str
     csrf_token: str
     expires_at: str

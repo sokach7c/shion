@@ -110,6 +110,7 @@ export function useSourceActions() {
                 userinfoUrl: undefined,
                 userinfoUserAgent: undefined,
                 fetchClientId: undefined,
+                ...(type !== 'yaml' ? { inboundKeys: undefined } : {}),
               }
             : s,
         ),

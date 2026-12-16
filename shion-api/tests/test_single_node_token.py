@@ -3,7 +3,7 @@ import hashlib
 import json
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from fastapi import FastAPI, Request
@@ -16,10 +16,11 @@ from app.api.exceptions import register_exception_handlers
 from app.api.v1 import clients as clients_api
 from app.api.v1 import deps, master_migration
 from app.common.errors import Conflict, Forbidden, Invalid, NotFound
-from app.models import Client, Task
-from app.services.fleet import clients
+from app.models import Client, ClientRuntime, Task, XrayPublication, XrayVersion
+from app.services.fleet import clients, upgrades
 from app.services.fleet import master_migration as migration
 from app.services.fleet.transport import AgentRequestNotSent, MigrationRejected, PeerState
+from app.services.system.tasks import TaskFailure, TaskState
 
 
 class SingleNodeTests(MemoryCase):
@@ -155,6 +156,84 @@ class SingleNodeTests(MemoryCase):
             await asyncio.wait_for(task, 1)
         self.assert_unauthorized(socket)
         self.assertNotIn("1", self.transport.peers)
+
+    async def test_parallel_upgrades_ignore_drafts_and_complete_on_committed_heartbeat(self):
+        tasks = TaskState(self.db)
+        self.addAsyncCleanup(tasks.close)
+        state = upgrades.UpgradeState(self.db, self.clients, self.transport, Mock(), Mock(), tasks)
+        target = "1.2.3"
+        ids = [str(i) for i in range(1, 7)]
+        with Session(self.engine) as db:
+            for cid in ids[2:]:
+                db.add(
+                    Client(id=cid, name=cid, token_hash=cid * 64, token_ciphertext="unused", runtime=ClientRuntime())
+                )
+            db.add(
+                XrayVersion(
+                    client_id="1", version=2, editor={}, config="{}", digest="b" * 64, actor="test", description="draft"
+                )
+            )
+            required_row(db, XrayPublication, "20").status = "failed"
+            db.commit()
+        for cid in ids:
+            self.clients.seen[cid] = time.monotonic()
+            await clients.ingest(self.clients, cid, "heartbeat", {"agent_version": "1.0.0"})
+        occupied, release, sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        started, dispatched = set(), set()
+
+        async def hold(payload):
+            started.add(payload["id"])
+            if len(started) == 4:
+                occupied.set()
+            await release.wait()
+            return {}
+
+        async def call(cid, method, *args, **kwargs):
+            if method == "GET":
+                return {"agent_version": "1.0.0", "arch": "amd64"}
+            dispatched.add(cid)
+            if len(dispatched) == len(ids):
+                sent.set()
+            return {"failed": False}
+
+        tasks.register("hold", hold, scope=lambda p: p["id"])
+        blockers = [await tasks.enqueue("hold", "request", payload={"id": cid}) for cid in ids[:4]]
+        workers = [asyncio.create_task(tasks.execute(tid)) for tid in blockers]
+        manifest = {"version": target, "files": {"amd64": {"key": "shion-agent-linux-amd64-1.2.3"}}}
+        try:
+            await asyncio.wait_for(occupied.wait(), 2)
+            with (
+                patch.object(upgrades._agent_releases, "status", return_value={"latest_version": target}),
+                patch.object(
+                    upgrades, "release", return_value=({"config": SimpleNamespace(prefix="")}, {}, manifest)
+                ) as fetch,
+                patch.object(upgrades._system_storage, "download_url", return_value="https://storage.example/test"),
+                patch.object(self.transport, "call", side_effect=call),
+            ):
+                tids = [await upgrades.enqueue(state, cid, target, None, None) for cid in ids]
+                running = [asyncio.create_task(tasks.execute(tid)) for tid in tids]
+                workers.extend(running)
+                await asyncio.wait_for(sent.wait(), 2)
+                fetch.assert_awaited_once()
+                for cid in ids:
+                    self.assertFalse(clients.operation_lock(self.clients, cid).locked())
+                    await clients.ingest(self.clients, cid, "heartbeat", {"agent_version": "1.2.4"})
+                await asyncio.wait_for(asyncio.gather(*running), 2)
+                with Session(self.engine) as db:
+                    self.assertEqual({required_row(db, Task, tid).status for tid in tids}, {"succeeded"})
+        finally:
+            release.set()
+            for worker in workers[4:]:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+
+    async def test_reconnected_agent_still_running_previous_version_fails_fast(self):
+        state = SimpleNamespace(
+            transport=SimpleNamespace(peers={"1": object()}, call=AsyncMock(return_value={"agent_version": "1.0.0"}))
+        )
+        with patch.object(upgrades, "POLL_SECONDS", 0), self.assertRaises(TaskFailure) as caught:
+            await asyncio.wait_for(upgrades.wait_for_version(state, "1", (1, 2, 3), object(), asyncio.Event()), 1)
+        self.assertEqual(caught.exception.code, "agent_upgrade_rolled_back")
 
     async def test_upgrade_stream_and_migration_errors(self):
         path = "/api/v1/agent/master-url"

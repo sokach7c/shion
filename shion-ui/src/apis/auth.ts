@@ -26,7 +26,7 @@ export type LoginRequest = {
   turnstile_token?: string;
 };
 
-export type AuthSession = {
+export type AuthSession = Pick<Dto<'SessionRecord'>, 'app_version' | 'app_revision'> & {
   session_id: string;
   csrf_token: string;
   expires_at: string;

@@ -11,6 +11,7 @@ from unittest.mock import patch
 import httpx
 from support import SQLiteCase
 
+from app.core.version import controller_revision, controller_version
 from app.lifecycle import build_resources, close_resources, start_resources
 from app.main import create_app
 from app.models.enums import UserRole
@@ -200,6 +201,11 @@ class FullWiringTests(SQLiteCase):
         self.assertEqual(untyped, [])
 
     async def test_wired_runtime_security_settings_portal_short_link_and_clash_routes(self):
+        with patch.dict(os.environ, SHION_VERSION=" ", SHION_REVISION="unknown"):
+            self.assertEqual((controller_version(), controller_revision()), ("dev", None))
+        with patch.dict(os.environ, SHION_VERSION="<bad>", SHION_REVISION="bad/hash"):
+            self.assertEqual((controller_version(), controller_revision()), ("dev", None))
+        self.enterContext(patch.dict(os.environ, SHION_VERSION=" v2.34.567 ", SHION_REVISION=" ABCDEF123456 "))
         config = AppConfig(
             auth=AuthConfig(secret_key="database-test-secret-" * 4),
             server=ServerConfig(data_dir=str(self.root / "data")),
@@ -241,14 +247,21 @@ class FullWiringTests(SQLiteCase):
             with patch("app.api.static.__file__", str(fake_static)), patch("app.main.setup_logger"):
                 app = create_app(config)
             app.state.resources = resources
+            self.assertEqual(app.version, "2.34.567")
             # ASGITransport shares the test event loop and uses the resources already initialized above.
             client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="https://panel.example.com")
             self.addAsyncCleanup(client.aclose)
             client.headers["X-Shion-Request"] = "1"
+            for path in ("/api/v1/auth/login-options", "/openapi.json", "/portal/", "/unknown-page"):
+                public = await client.get(path)
+                self.assertNotIn("2.34.567", public.text)
+                self.assertNotIn("abcdef123456", public.text)
             login = await client.post(
                 "/api/v1/auth/login", json={"username": "wiring_admin", "password": "Password123!"}
             )
             self.assertEqual(login.status_code, 200, login.text)
+            self.assertEqual(login.json()["data"]["app_version"], "2.34.567")
+            self.assertEqual(login.json()["data"]["app_revision"], "abcdef123456")
             client.headers["X-CSRF-Token"] = login.json()["data"]["csrf_token"]
 
             sec_resp = await client.put(
@@ -305,6 +318,9 @@ class FullWiringTests(SQLiteCase):
             self.assertEqual(console_session.status_code, 200, console_session.text)
             self.assertEqual(portal_session.status_code, 200, portal_session.text)
             self.assertEqual(console_session.json()["data"]["user"]["username"], "wiring_admin")
+            self.assertEqual(console_session.json()["data"]["app_version"], "2.34.567")
+            self.assertIsNone(portal_session.json()["data"]["app_version"])
+            self.assertIsNone(portal_session.json()["data"]["app_revision"])
             self.assertEqual(portal_session.json()["data"]["user"]["id"], user["id"])
             self.assertEqual(portal_session.json()["data"]["permissions"], ["profile.view"])
             forbidden = await client.get("/api/v1/settings/security", headers={"X-Shion-Portal": "1"})
@@ -326,6 +342,8 @@ class FullWiringTests(SQLiteCase):
             signed_in = await account.post("/api/v1/auth/login", json=credentials)
             self.assertEqual(signed_in.status_code, 200, signed_in.text)
             self.assertEqual(signed_in.json()["data"]["permissions"], ["profile.view"])
+            self.assertIsNone(signed_in.json()["data"]["app_version"])
+            self.assertIsNone(signed_in.json()["data"]["app_revision"])
             account.headers["X-CSRF-Token"] = signed_in.json()["data"]["csrf_token"]
             for path in ("/api/v1/my/subscription", "/api/v1/profile", "/my-subscription", "/profile"):
                 response = await account.get(path)

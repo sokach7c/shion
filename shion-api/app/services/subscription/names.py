@@ -11,7 +11,8 @@ from app.common.errors import Invalid
 SETTING_KEY = "subscription.node_name_template"
 DEFAULT_TEMPLATE = (
     "{% if client.provider | compact %}[{{ client.provider | compact }}]{% endif %}"
-    "{{ client.country | compact | default(client.name | compact, true) }}-{{ protocol | upper }}"
+    "{{ client.country | compact | default(client.name | compact, true) }}{{ region_index }}-"
+    "{{ protocol | replace('hysteria2', 'hy2') | replace('shadowsocks', 'ss') | upper }}"
 )
 CLIENT_FIELDS = {
     "id": "客户端 ID",
@@ -77,6 +78,7 @@ VARIABLES = {
     **{f"entry.{key}": label for key, label in ENTRY_FIELDS.items()},
     **{f"relay.{key}": "中转" + (CLIENT_FIELDS | RUNTIME_FIELDS)[key] for key in RELAY_FIELDS},
     "protocol": "实际导出协议，例如 socks5、http、vless、hysteria2",
+    "region_index": "同地区两位顺序编号，例如 01、02、03",
 }
 PATHS = {
     prefix
@@ -220,7 +222,19 @@ def client_context(client):
     return {key: "" if value is None else value for key, value in result.items()}
 
 
-def context_for(client, inbound, host, protocol, *, port=None, relay=None):
+def region_key(client) -> str:
+    runtime = getattr(client, "runtime", None)
+    country = getattr(runtime, "country", None)
+    return (compact(country or "") or compact(getattr(client, "name", None) or "")).casefold()
+
+
+def next_region_index(counters: dict[str, int], client) -> str:
+    key = region_key(client)
+    counters[key] = counters.get(key, 0) + 1
+    return f"{counters[key]:02d}"
+
+
+def context_for(client, inbound, host, protocol, *, port=None, relay=None, region_index: str = "01"):
     runtime = getattr(relay, "runtime", None)
     return {
         "client": client_context(client),
@@ -236,6 +250,7 @@ def context_for(client, inbound, host, protocol, *, port=None, relay=None):
         },
         "entry": {"host": host, "port": inbound["port"] if port is None else port},
         "protocol": protocol,
+        "region_index": region_index,
     }
 
 

@@ -26,7 +26,7 @@ import { PERMISSIONS } from '@/constants/permissions';
 import { ChangePasswordDialog } from '@/features/account/change-password-dialog';
 import { getRouteNavigation, getRouteNavigationTree, isNavigationActive } from '@/layout/utils/navigation';
 import { cn } from '@/lib/utils';
-import { useAuthStore } from '@/stores/auth';
+import { useAuthStore, useControllerBuild } from '@/stores/auth';
 import { useLayoutActions } from '@/stores/layout';
 import type { NavigationItem, NavigationNode } from '@/types/router';
 import { personalSubscriptionPath } from '@/utils/base-path';
@@ -125,6 +125,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const permissions = useAuthStore((state) => state.permissions);
   const logout = useAuthStore((state) => state.logout);
   const canManage = permissions.includes(PERMISSIONS.systemManage);
+  const build = useControllerBuild();
   const navigate = useNavigate();
   const [passwordOpen, setPasswordOpen] = useState(false);
 
@@ -197,6 +198,14 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           className="flex h-8 min-w-0 flex-1 items-center rounded-control pr-2 pl-1.5 outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus)]"
         >
           <BrandLockup size={20} />
+          {build && (
+            <span
+              className="ml-2 truncate rounded-xs bg-inset px-1.5 py-0.5 font-mono text-11 text-fg-3"
+              title={`主控 ${build.detail}`}
+            >
+              {build.badge}
+            </span>
+          )}
         </Link>
         {canManage && (
           <IconButton
@@ -256,6 +265,7 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
             <>
               <div className="truncate px-2 pt-2 pb-1 text-12 font-normal text-fg-3">
                 {user ? `@${user.username}` : ''}
+                {build && <div className="mt-1 truncate font-mono text-11">主控 {build.detail}</div>}
               </div>
               <hr className="-mx-1 my-1 h-px border-0 bg-line-subtle" />
             </>

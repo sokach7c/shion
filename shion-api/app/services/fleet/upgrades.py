@@ -29,6 +29,8 @@ from app.services.fleet.transport import AgentRequestNotSent
 from app.services.fleet.upgrade_errors import REASONS, STAGES
 from app.services.system.tasks import TaskFailure, TaskState, record
 
+POLL_SECONDS = 3
+
 
 def version(value):
     if not isinstance(value, str) or not re.fullmatch(r"v?\d+\.\d+\.\d+", value):
@@ -93,10 +95,43 @@ class UpgradeState:
     ):
         self.db, self.clients, self.transport = db, clients, transport
         self.storage, self.releases, self.tasks = storage, releases, tasks
+        self.prepared: dict[str, asyncio.Task] = {}
+        self.version_events: dict[str, tuple[tuple[int, ...], asyncio.Event]] = {}
         _clients_service.on_version_report(clients, confirm_reported_version)
+        clients.version_committed.append(self.version_reported)
         tasks.register(
-            "agent.upgrade", partial(run, self), label="Agent 在线更新", timeout=660, **client_task(settle=settle)
+            "agent.upgrade",
+            partial(run, self),
+            label="Agent 在线更新",
+            timeout=660,
+            concurrency=16,
+            **client_task(settle=settle),
         )
+
+    def version_reported(self, client_id, reported):
+        waiter = self.version_events.get(client_id)
+        if waiter and (current := version(reported)) and current >= waiter[0]:
+            # Initial authentication installs the peer immediately after ingest returns.
+            asyncio.get_running_loop().call_soon(self.confirm_online, client_id, waiter[1])
+
+    def confirm_online(self, client_id, event):
+        if client_id in self.clients.seen:
+            event.set()
+
+    async def packages(self, target):
+        # Share the verified manifest and locally signed links, never the storage credentials.
+        if target not in self.prepared:
+            task = asyncio.create_task(prepare_packages(self.storage, target))
+            self.prepared[target] = task
+            self.tasks.track(task)
+            task.add_done_callback(partial(self.expire_packages, target))
+        return await asyncio.shield(self.prepared[target])
+
+    def expire_packages(self, target, task):
+        if task.cancelled() or task.exception():
+            self.prepared.pop(target, None)
+        else:
+            asyncio.get_running_loop().call_later(5, self.prepared.pop, target, None)
 
 
 async def settle(db, row, status, explicit):
@@ -134,17 +169,10 @@ async def enqueue(state: UpgradeState, client_id, expected, actor, log):
     )
 
 
-async def run(state: UpgradeState, payload):
-    async with _clients_service.operation_lock(state.clients, payload["client_id"]):
-        return await perform(state, payload)
-
-
-async def perform(state: UpgradeState, payload):
-    client_id, target = payload["client_id"], payload["version"]
-    logger.debug("Agent 升级准备：客户端={}，目标版本={}", client_id, target)
+async def prepare_packages(storage, target):
     try:
         async with asyncio.timeout(30):
-            options, signed, manifest = await release(state.storage)
+            options, signed, manifest = await release(storage)
     except Conflict:
         raise
     except Exception as exc:
@@ -153,38 +181,72 @@ async def perform(state: UpgradeState, payload):
         ) from exc
     if manifest["version"] != target:
         raise TaskFailure("agent_release_changed", "发布版本已变化，请刷新版本信息后重新发起升级")
-    try:
-        info = await state.transport.call(client_id, "GET", "/api/v1/agent/info", timeout=20)
-    except Conflict:
-        raise
-    except Exception as exc:
-        raise TaskFailure("agent_preflight_unavailable", "升级预检无法读取 Agent 版本和架构，请检查连接") from exc
-    current = version(info.get("agent_version"))
+    packages = {}
+    for arch, item in manifest["files"].items():
+        if arch not in {"amd64", "arm64"}:
+            continue
+        key = "/".join(filter(None, [options["config"].prefix, item["key"]]))
+        if not key.endswith(f"shion-agent-linux-{arch}-{target}"):
+            raise TaskFailure("agent_release_path_mismatch", "发布清单中的安装包路径与目标版本不一致")
+        try:
+            packages[arch] = {
+                "manifest": signed,
+                "download_url": await _system_storage.download_url(storage, options, key),
+                "signature_url": await _system_storage.download_url(storage, options, key + ".sig"),
+                "expires_at": int(time.time()) + 1800,
+            }
+        except Conflict:
+            raise
+        except Exception as exc:
+            raise TaskFailure("agent_download_link_failed", "升级安装包下载地址生成失败，请检查对象存储配置") from exc
+    return packages
+
+
+async def run(state: UpgradeState, payload):
+    client_id, target = payload["client_id"], payload["version"]
     target_version = version(target)
-    arch = info.get("arch")
-    if not current or not target_version or target_version <= current or arch not in {"amd64", "arm64"}:
-        raise TaskFailure("agent_upgrade_unsupported", "Agent 当前版本、目标版本或架构不支持本次升级")
-    key = "/".join(filter(None, [options["config"].prefix, manifest["files"][arch]["key"]]))
-    if not key.endswith(f"shion-agent-linux-{arch}-{target}"):
-        raise TaskFailure("agent_release_path_mismatch", "发布清单中的安装包路径与目标版本不一致")
-    logger.debug(
-        "Agent 升级预检完成：客户端={}，当前版本={}，目标版本={}，架构={}",
-        client_id,
-        ".".join(map(str, current)),
-        target,
-        arch,
-    )
+    packages = await state.packages(target)
+    confirmed = asyncio.Event()
     try:
-        body = {
-            "manifest": signed,
-            "download_url": await _system_storage.download_url(state.storage, options, key),
-            "signature_url": await _system_storage.download_url(state.storage, options, key + ".sig"),
-            "expires_at": int(time.time()) + 1800,
-        }
-    except Conflict:
-        raise
-    except Exception as exc:
-        raise TaskFailure("agent_download_link_failed", "升级安装包下载地址生成失败，请检查对象存储配置") from exc
+        previous_peer = await start_upgrade(state, client_id, target, target_version, packages, confirmed)
+        if not confirmed.is_set():
+            await wait_for_version(state, client_id, target_version, previous_peer, confirmed)
+        return {"version": target, "message": "目标版本已重新接入并确认"}
+    finally:
+        state.version_events.pop(client_id, None)
+
+
+async def start_upgrade(state, client_id, target, target_version, packages, confirmed):
+    lock = _clients_service.operation_lock(state.clients, client_id)
+    try:
+        async with asyncio.timeout(15):
+            await lock.acquire()
+    except TimeoutError as exc:
+        raise TaskFailure("maintenance_busy", "等待客户端维护操作结束超时，请稍后重试") from exc
+    try:
+        try:
+            info = await state.transport.call(client_id, "GET", "/api/v1/agent/info", timeout=20)
+        except Conflict:
+            raise
+        except Exception as exc:
+            raise TaskFailure("agent_preflight_unavailable", "升级预检无法读取 Agent 版本和架构，请检查连接") from exc
+        current = version(info.get("agent_version"))
+        arch = info.get("arch")
+        if not current or not target_version or arch not in {"amd64", "arm64"}:
+            raise TaskFailure("agent_upgrade_unsupported", "Agent 当前版本、目标版本或架构不支持本次升级")
+        if current >= target_version:
+            await _clients_service.ingest(state.clients, client_id, "system", info)
+            confirmed.set()
+            return None
+        previous_peer = state.transport.peers.get(client_id)
+        state.version_events[client_id] = (target_version, confirmed)
+        await dispatch(state, client_id, target, packages[arch])
+        return previous_peer
+    finally:
+        lock.release()
+
+
+async def dispatch(state, client_id, target, body):
     # Credentials and signed URLs stay in memory and never enter task records.
     try:
         logger.debug("Agent 升级指令发送中：客户端={}，目标版本={}", client_id, target)
@@ -204,25 +266,48 @@ async def perform(state: UpgradeState, payload):
             text for text in (STAGES.get(result.get("stage")), REASONS.get(result.get("reason"))) if text
         )
         raise TaskFailure("agent_upgrade_rejected", detail or "Agent 明确拒绝升级指令，请检查远端维护状态和版本")
-    deadline = time.monotonic() + 180
-    confirmation_failures = 0
-    while time.monotonic() < deadline:
-        await asyncio.sleep(5)
+
+
+async def wait_for_version(state, client_id, target, previous_peer, confirmed):
+    # A committed heartbeat can complete the task even while an info RPC is in flight.
+    report = asyncio.create_task(confirmed.wait())
+    probe = asyncio.create_task(poll_version(state, client_id, target, previous_peer))
+    try:
+        done, _ = await asyncio.wait((report, probe), timeout=180, return_when=asyncio.FIRST_COMPLETED)
+        if report in done:
+            return
+        if probe in done:
+            return probe.result()
+        raise TaskFailure(
+            "agent_version_unconfirmed", "180 秒内未收到目标版本的认证上报；请核对远端版本，升级不会自动重试"
+        )
+    finally:
+        report.cancel()
+        probe.cancel()
+        await asyncio.gather(report, probe, return_exceptions=True)
+
+
+async def poll_version(state, client_id, target, previous_peer):
+    old_peer = None
+    while True:
+        await asyncio.sleep(POLL_SECONDS)
+        peer = state.transport.peers.get(client_id)
+        if peer is None:
+            continue
         try:
             fresh = await state.transport.call(client_id, "GET", "/api/v1/agent/info", timeout=15)
-            if version(fresh.get("agent_version")) == version(target):
-                await _clients_service.ingest(state.clients, client_id, "system", fresh)
-                logger.debug("Agent 升级版本已确认：客户端={}，版本={}", client_id, target)
-                return {"version": target, "message": "目标版本已重新接入并确认"}
-        except Conflict:
-            raise
-        except Exception as exc:  # noqa: BLE001 - retry only read-only confirmation
-            confirmation_failures += 1
-            if confirmation_failures == 1:
-                logger.opt(exception=True).warning(
-                    "Agent 升级版本查询失败，将继续等待：客户端={}，异常={}", client_id, type(exc).__name__
+        except (ConnectionError, TimeoutError):
+            continue
+        current = version(fresh.get("agent_version"))
+        if not current or state.transport.peers.get(client_id) is not peer:
+            continue
+        if current >= target:
+            await _clients_service.ingest(state.clients, client_id, "system", fresh)
+            return
+        if peer is not previous_peer:
+            if peer is old_peer:
+                raise TaskFailure(
+                    "agent_upgrade_rolled_back",
+                    "Agent 重新接入后仍报告旧版本（升级可能已回滚），请检查客户端 Agent 日志与启动状态",
                 )
-    logger.warning(
-        "Agent 升级版本确认超时：客户端={}，目标版本={}，查询失败次数={}", client_id, target, confirmation_failures
-    )
-    raise TaskFailure("agent_version_unconfirmed", "180 秒内未收到目标版本的认证上报；请核对远端版本，升级不会自动重试")
+            old_peer = peer

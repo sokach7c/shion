@@ -66,6 +66,8 @@ export type SavedSource = {
   userinfoUserAgent?: string;
   /** 经指定节点（Agent）以固定 mihomo UA 拉取；未设置时由主控直连。 */
   fetchClientId?: string;
+  /** 合并导入自「我的入站」的入站标识列表（仅 YAML 源使用）。 */
+  inboundKeys?: string[];
   subscriptionUserInfo?: UserInfo;
   lastParsedContent?: string;
   lastParsedTag?: string;
@@ -403,7 +405,7 @@ export function listMyEditorInboundsApi(signal?: AbortSignal) {
 }
 
 export function exportMyEditorInboundsApi(keys: string[], signal?: AbortSignal) {
-  return requestClient.post<{ key: string; content: string }[]>(
+  return requestClient.post<{ keys: string[]; content: string }>(
     '/clash/editor/my-inbounds/export',
     { keys },
     { signal },

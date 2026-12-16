@@ -287,7 +287,7 @@ export function ClientCard({
             </h2>
             {/* 收藏、状态与操作按钮同一行垂直居中；负外边距保持名称行高度不变。 */}
             <div className="-my-1.5 -mr-1 ml-auto flex shrink-0 items-center gap-0.5">
-              {hasDraft && <span className="text-11 text-amber">有草稿</span>}
+              {!selection && hasDraft && <span className="text-11 text-amber">有草稿</span>}
               {selection ? <SelectionNote selection={selection} /> : <ClientFavorite client={server} />}
               <span className="px-1.5">
                 <ClientStatusLabel status={server.status} />
@@ -465,7 +465,7 @@ export function ClientCard({
           <span className={cn('truncate font-mono text-11', server.agentVersion ? 'text-fg-2' : 'text-fg-3')}>
             {server.agentVersion ? `Agent ${server.agentVersion}` : 'Agent 版本未上报'}
           </span>
-          {upgradable && (
+          {!selection && upgradable && (
             <button
               type="button"
               onClick={() => setUpgrading(true)}

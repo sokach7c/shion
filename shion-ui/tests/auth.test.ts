@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { AuthSession } from '@/apis/auth';
 import { writeStoredDraft } from '@/pages/clash/editor/state/draft-storage';
 import { clearAllStoredDrafts } from '@/services/clash/stored-drafts';
-import { startAuthSession, useAuthStore } from '@/stores/auth';
+import { controllerBuild, startAuthSession, useAuthStore } from '@/stores/auth';
 import { AUTH_FORBIDDEN_EVENT, setAuthContext } from '@/utils/auth';
 
 const api = vi.hoisted(() => ({ getSessionApi: vi.fn(), loginApi: vi.fn(), logoutApi: vi.fn() }));
@@ -27,6 +27,18 @@ async function signedIn() {
   api.getSessionApi.mockResolvedValue(session);
   await useAuthStore.getState().refreshSession();
 }
+it('exposes the sidebar badge and settings revision only for a managing session', async () => {
+  const build = { app_version: '0.1.5', app_revision: 'abcde0123456' };
+  api.getSessionApi.mockResolvedValueOnce({ ...session, ...build, permissions: ['system.manage'] });
+  await useAuthStore.getState().refreshSession();
+  const admin = useAuthStore.getState();
+  expect(controllerBuild(admin)).toEqual({ badge: 'v0.1.5', detail: 'v0.1.5 · abcde012' });
+  expect(controllerBuild({ ...admin, appVersion: 'dev', appRevision: null })?.detail).toBe('dev');
+  expect(controllerBuild({ ...admin, permissions: ['profile.view'] })).toBeNull();
+  admin.forget('signed-out');
+  expect(useAuthStore.getState()).toMatchObject({ appVersion: null, appRevision: null });
+});
+
 it('keeps the authenticated outlet and form state during ordinary 403 refresh', async () => {
   await signedIn();
   stop = startAuthSession();

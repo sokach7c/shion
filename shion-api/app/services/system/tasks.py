@@ -100,6 +100,8 @@ class TaskHandler:
     label: str
     retryable: bool = False
     timeout: int = 300
+    # A per-kind limit opts this handler into a dedicated pool.
+    concurrency: int | None = None
     # 按任务内容计算执行上限（秒），参数为 (session, payload)；在开始执行前的只读会话内调用，缺省使用 timeout。
     deadline: Callable[[Any, dict], Awaitable[int]] | None = None
     # 锁范围：同一 kind 内按返回值互斥；默认整类任务互斥。
@@ -124,9 +126,10 @@ UnfinishedListener = Callable[[str, str, str, str], Awaitable[None]]
 class TaskState:
     def __init__(self, db: Database):
         self.db = db
-        self.slot_owners: set[asyncio.Task] = set()
+        self.slot_owners: set[tuple[asyncio.Task, asyncio.Semaphore]] = set()
         self.active: set[asyncio.Task] = set()
         self.slots = asyncio.Semaphore(4)
+        self.pools: dict[str, asyncio.Semaphore] = {}
         self.closing = False
         self.handlers: dict[str, TaskHandler] = {}
         self.listeners: list[UnfinishedListener] = []
@@ -136,7 +139,12 @@ class TaskState:
     def register(self, kind: str, run: Callable[[dict], Awaitable[dict]], *, label: str | None = None, **options):
         if kind in self.handlers:
             raise RuntimeError(f"任务处理器重复登记：{kind}")
-        self.handlers[kind] = TaskHandler(run, label or kind, **options)
+        handler = TaskHandler(run, label or kind, **options)
+        if handler.concurrency is not None:
+            if handler.concurrency < 1:
+                raise ValueError("任务并发数必须为正数")
+            self.pools[kind] = asyncio.Semaphore(handler.concurrency)
+        self.handlers[kind] = handler
 
     def label(self, kind: str) -> str:
         handler = self.handlers.get(kind)
@@ -296,14 +304,22 @@ class TaskState:
 
     async def execute(self, task_id):
         current = asyncio.current_task()
-        nested = current in self.slot_owners
+        outermost = current not in self.active
+        acquired = None
         if current:
             self.active.add(current)
         try:
-            # Sequential child tasks retain the parent's slot; reacquiring can deadlock a full pool.
-            async with nullcontext() if nested else self.slots:
-                if current:
-                    self.slot_owners.add(current)
+            # Never wait for a slot with a transaction open. Recheck status under the task lock below.
+            async with self.db.session() as session:
+                task_kind = await session.scalar(select(Task.kind).where(Task.id == task_id))
+            if task_kind is None:
+                return
+            pool = self.pools.get(task_kind, self.slots)
+            nested = (current, pool) in self.slot_owners
+            async with nullcontext() if nested else pool:
+                if current and not nested:
+                    acquired = (current, pool)
+                    self.slot_owners.add(acquired)
                 async with self.db.session(write=True, lock_key=f"task:{task_id}") as session:
                     row = await session.get(Task, task_id)
                     if row is None or row.status != "pending":
@@ -387,9 +403,10 @@ class TaskState:
         finally:
             if self.running_tasks.get(task_id) is current:
                 self.running_tasks.pop(task_id, None)
-            if current and not nested:
+            if acquired:
+                self.slot_owners.discard(acquired)
+            if current and outermost:
                 self.active.discard(current)
-                self.slot_owners.discard(current)
 
     async def _finish_row(self, session: AsyncSession, row, status, result, error_code, error_message):
         if row.error_code == "cancelled_by_admin":

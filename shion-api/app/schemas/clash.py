@@ -149,8 +149,8 @@ class EditorInbounds(BaseModel):
     warnings: list[str]
 
 
-class ExportedInbound(BaseModel):
-    key: str
+class ExportedInbounds(BaseModel):
+    keys: list[str]
     content: str
 
 

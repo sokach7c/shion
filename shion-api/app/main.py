@@ -32,6 +32,7 @@ from app.core.database import Database
 from app.core.ids import start_ids, stop_ids
 from app.core.logging import setup_logger
 from app.core.vault import configure, resolve_secret_key
+from app.core.version import controller_version
 from app.lifecycle import build_resources, close_resources, start_resources
 from app.schemas.config import AppConfig
 
@@ -70,7 +71,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                         stop_ids()
 
     app = FastAPI(
-        title="Shion API", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+        title="Shion API",
+        version=controller_version(),
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     app.state.config = config
     register_exception_handlers(app)

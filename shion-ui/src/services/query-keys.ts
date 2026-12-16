@@ -58,7 +58,6 @@ export const queryKeys = {
     trafficRange: (id: string, range: string) => ['clients', id, 'traffic', range] as const,
     events: (id: string, page: number) => ['clients', id, 'events', page] as const,
     agentUpgrade: (id: string) => ['clients', id, 'agent-upgrade'] as const,
-    agentUpgradeBatch: (ids: string[]) => ['clients', 'agent-upgrade-batch', ids] as const,
     xray: (id: string) => ['clients', id, 'xray'] as const,
     xrayResources: (id: string, revision = 0) => ['clients', id, 'xray-resources', revision] as const,
     xraySpeed: (id: string, range: string) => ['clients', id, 'xray-speed', range] as const,

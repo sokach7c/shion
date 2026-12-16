@@ -1004,6 +1004,133 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             with self.assertRaises(Invalid):
                 render_name("node", {}, prefix=invalid)
 
+    async def test_default_node_name_template_and_region_index(self):
+        from app.services.subscription import personal, settings
+        from app.services.subscription.names import DEFAULT_TEMPLATE, context_for, render_name
+
+        jp = SimpleNamespace(
+            id="20",
+            name="tokyo-1",
+            provider="DMIT",
+            tags=[],
+            show_ipv6=False,
+            runtime=SimpleNamespace(country="日本"),
+        )
+        sg = SimpleNamespace(
+            id="21",
+            name="sg-1",
+            provider="",
+            tags=[],
+            show_ipv6=False,
+            runtime=SimpleNamespace(country="新加坡"),
+        )
+        fallback = SimpleNamespace(
+            id="22",
+            name="东京 A",
+            provider="",
+            tags=[],
+            show_ipv6=False,
+            runtime=SimpleNamespace(country=""),
+        )
+        self.assertEqual(
+            render_name(DEFAULT_TEMPLATE, context_for(jp, INBOUND, "jp.example", "vless", region_index="01")),
+            "[DMIT]日本01-VLESS",
+        )
+        self.assertEqual(
+            render_name(DEFAULT_TEMPLATE, context_for(jp, INBOUND, "jp.example", "hysteria2", region_index="02")),
+            "[DMIT]日本02-HY2",
+        )
+        self.assertEqual(
+            render_name(DEFAULT_TEMPLATE, context_for(sg, INBOUND, "sg.example", "shadowsocks", region_index="01")),
+            "新加坡01-SS",
+        )
+        self.assertEqual(
+            render_name(DEFAULT_TEMPLATE, context_for(fallback, INBOUND, "tk.example", "trojan", region_index="01")),
+            "东京A01-TROJAN",
+        )
+
+        jp_inbounds = [
+            {**INBOUND, "id": "jp1", "tag": "JP-VLESS", "protocol": "vless", "port": 443},
+            {
+                **INBOUND,
+                "id": "jp2",
+                "tag": "JP-HY2",
+                "protocol": "hysteria",
+                "port": 8443,
+                "security": "tls",
+                "tls": {"serverName": "jp.example", "alpn": []},
+            },
+        ]
+        sg_inbounds = [
+            {
+                **INBOUND,
+                "id": "sg1",
+                "tag": "SG-SS",
+                "protocol": "shadowsocks",
+                "port": 8388,
+                "ss": {"method": "aes-256-gcm"},
+            }
+        ]
+        async with self.db.session(write=True) as session:
+            existing = await session.get(Client, "10")
+            assert existing
+            existing.enabled = False
+            session.add(
+                Client(
+                    id="20",
+                    name="tokyo-1",
+                    provider="DMIT",
+                    domain="jp.example",
+                    token_hash="c" * 64,
+                    token_ciphertext="unused",
+                    runtime=ClientRuntime(id="20", country="日本"),
+                )
+            )
+            session.add(
+                Client(
+                    id="21",
+                    name="sg-1",
+                    provider="",
+                    domain="sg.example",
+                    token_hash="d" * 64,
+                    token_ciphertext="unused",
+                    runtime=ClientRuntime(id="21", country="新加坡"),
+                )
+            )
+            for cid, inbounds in (("20", jp_inbounds), ("21", sg_inbounds)):
+                session.add(
+                    XrayVersion(
+                        client_id=cid,
+                        version=1,
+                        editor={"inbounds": inbounds},
+                        config="{}",
+                        digest="e" * 64,
+                        actor="test",
+                        description="",
+                    )
+                )
+                session.add(XrayPublication(client_id=cid, version=1, status="applied", report={}))
+        pid = await service.save_plan(
+            self.state,
+            PlanPayload.model_validate(
+                {"name": "MultiRegion", "inbounds": [{"key": "20:jp1"}, {"key": "20:jp2"}, {"key": "21:sg1"}]}
+            ),
+        )
+        await service.assign(self.state, "1", Assignment.model_validate({"plan_id": pid, **period()}))
+        self.clients.seen["20"] = time.monotonic()
+        self.clients.seen["21"] = time.monotonic()
+        state = personal.SubscriptionResources(self.db, self.state, self.clients)
+        exported = await personal.export(state, "1")
+        self.assertEqual(
+            [node["name"] for node in exported["nodes"]],
+            ["[DMIT]日本01-VLESS", "[DMIT]日本02-HY2", "新加坡01-SS"],
+        )
+        preview = await settings.preview_names(self.db, DEFAULT_TEMPLATE)
+        self.assertEqual(
+            [name for item in preview["examples"] for name in item["names"]],
+            ["Japan01-TROJAN", "[DMIT]日本01-VLESS", "[DMIT]日本02-HY2"],
+        )
+
     async def test_subscription_export_settings_and_link_expiry(self):
         from app.services.subscription import personal, settings
 
@@ -1021,8 +1148,9 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
         self.clients.seen["10"] = time.monotonic()
         editor = await personal.editor_inbounds(state, "1")
         self.assertEqual(editor["items"][0]["name"], expected)
-        sources = await personal.export_editor_inbounds(state, "1", [editor["items"][0]["key"]])
-        self.assertEqual(yaml.safe_load(sources[0]["content"])["proxies"][0]["name"], expected)
+        exported = await personal.export_editor_inbounds(state, "1", [editor["items"][0]["key"]])
+        self.assertEqual(exported["keys"], [editor["items"][0]["key"]])
+        self.assertEqual(yaml.safe_load(exported["content"])["proxies"][0]["name"], expected)
         with patch.object(link_origin, "subscription_origin", AsyncMock(return_value="https://shion.example.com")):
             first = await personal.links(state, "1")
             second = await personal.links(state, "1")

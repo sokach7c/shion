@@ -38,34 +38,41 @@ export function agentUpgradeConfirmed(data: AgentUpgradeInfo | undefined) {
   );
 }
 
+export function upgradePolling(info?: AgentUpgradeInfo, taskId?: string) {
+  const op = info?.operation;
+  if (taskId && (!op || BigInt(op.id) < BigInt(taskId))) return 3000;
+  return op && ['pending', 'running'].includes(op.status) ? 3000 : false;
+}
+
 export function useAgentUpgrade(id: string, online: boolean) {
   const cache = useQueryClient();
+  const submitted = useRef<string | undefined>(undefined);
   const query = useQuery({
     queryKey: queryKeys.clients.agentUpgrade(id),
     queryFn: ({ signal }) => getClientUpgradeInfoApi(id, signal),
     refetchInterval: (q) => {
-      if (q.state.error) return false;
-      const operation = q.state.data?.operation;
-      if (operation && ['pending', 'running'].includes(operation.status)) return 3000;
-      return online ? 30_000 : false;
+      return upgradePolling(q.state.data, submitted.current) || (online ? 30_000 : false);
     },
     refetchIntervalInBackground: false,
   });
   const mutation = useMutation({
     mutationFn: (version: string) => startClientUpgradeApi(id, version),
-    onSuccess: () => {
+    onSuccess: (result) => {
+      submitted.current = result.task_id;
       toast.success('升级任务已提交，等待目标版本确认');
       void cache.invalidateQueries({ queryKey: queryKeys.clients.agentUpgrade(id) });
       void cache.invalidateQueries({ queryKey: queryKeys.clients.all });
     },
   });
   const data = query.data;
-  const busy = Boolean(data?.operation && ['pending', 'running'].includes(data.operation.status));
+  const busy = Boolean(upgradePolling(data, mutation.data?.task_id));
   const opStatus = data?.operation?.status;
   const prevBusyRef = useRef(false);
   useEffect(() => {
-    if (prevBusyRef.current && !busy && opStatus) {
+    if ((prevBusyRef.current || submitted.current) && !busy && opStatus) {
+      submitted.current = undefined;
       void cache.invalidateQueries({ queryKey: queryKeys.clients.all });
+      void cache.invalidateQueries({ queryKey: queryKeys.tasks.all });
     }
     prevBusyRef.current = busy;
   }, [busy, opStatus, cache]);

@@ -100,7 +100,7 @@ async def my_inbounds(claims: Admin, clash: ClashStateDep):
 
 @router.post(
     "/editor/my-inbounds/export",
-    response_model=ApiResponse[list[dto.ExportedInbound]],
+    response_model=ApiResponse[dto.ExportedInbounds],
 )
 async def export_my_inbounds(payload: EditorInboundSelection, claims: Admin, clash: ClashStateDep):
     return ok(await clash.export_my_inbounds(claims["sub"], payload.keys))
