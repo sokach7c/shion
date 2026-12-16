@@ -9,6 +9,7 @@ if TYPE_CHECKING:
 
 
 import json
+import operator
 import time
 from datetime import datetime
 from decimal import Decimal
@@ -31,6 +32,8 @@ from app.services.observability.registry import interval_seconds
 from app.services.observability.settings import probes_in, settings_in
 from app.services.system.notifications import NotificationState
 from app.services.system.tasks import record
+
+COMPARISONS = {"gt": operator.gt, "gte": operator.ge, "lt": operator.lt, "lte": operator.le}
 
 
 def public_record(row):
@@ -285,11 +288,7 @@ async def evaluate(state: AlertState):
                     bad = (
                         p["value"] == "1"
                         if rule.metric == "offline"
-                        else (
-                            Decimal(p["value"]) > Decimal(rule.threshold)
-                            if rule.operator == "gt"
-                            else Decimal(p["value"]) < Decimal(rule.threshold)
-                        )
+                        else COMPARISONS[rule.operator](Decimal(p["value"]), rule.threshold)
                     )
                     if bad:
                         st.healthy_since = None

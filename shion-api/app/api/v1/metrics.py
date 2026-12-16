@@ -91,7 +91,9 @@ async def client_summary(
     return ok(await summary.client_summary(db, client_id, range, start=start, end=end))
 
 
-@router.get("/clients/{client_id}/history", response_model=ApiResponse[dto.MetricHistory])
+@router.get(
+    "/clients/{client_id}/history", response_model=ApiResponse[dto.MetricHistory], response_model_exclude_unset=True
+)
 async def client_history(
     db: DatabaseDep,
     client_id: ID,
@@ -109,7 +111,7 @@ async def display_reset(db: DatabaseDep, client_id: ID):
     return ok(await queries.display_reset(db, client_id, "interface"))
 
 
-@router.post("/query", response_model=ApiResponse[dto.MetricHistory])
+@router.post("/query", response_model=ApiResponse[dto.MetricHistory], response_model_exclude_unset=True)
 async def query(db: DatabaseDep, payload: dto.MetricQuery):
     return ok(await queries.history(db, payload))
 
@@ -146,7 +148,9 @@ async def user_traffic(
 
 
 @router.get(
-    "/clients/{client_id}/inbounds/{inbound_id}/users/{user_id}/history", response_model=ApiResponse[dto.MetricHistory]
+    "/clients/{client_id}/inbounds/{inbound_id}/users/{user_id}/history",
+    response_model=ApiResponse[dto.MetricHistory],
+    response_model_exclude_unset=True,
 )
 async def user_history(
     db: DatabaseDep,
@@ -160,7 +164,9 @@ async def user_history(
     return ok(await users.user_history(db, client_id, inbound_id, user_id, range, start=start, end=end))
 
 
-@router.get("/users/{user_id}/history", response_model=ApiResponse[dto.MetricHistory])
+@router.get(
+    "/users/{user_id}/history", response_model=ApiResponse[dto.MetricHistory], response_model_exclude_unset=True
+)
 async def user_traffic_history(
     db: DatabaseDep,
     user_id: ID,

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from support import MemoryCase
 
 from app.common.errors import Conflict, Invalid
-from app.models import XrayVersion
+from app.models import Base, Plan, PlanInbound, XrayVersion
 from app.schemas.xray_editor import Editor
 from app.services.xray import config
 from app.services.xray import service as xray
@@ -139,6 +139,7 @@ class EditorTests(MemoryCase):
         payload["inbounds"] = [inbound_payload(id="inbound")]
         first = await self.save_editor(payload)
         self.assertEqual(first["editor"]["inbounds"][0]["ip_filter"], {"mode": "off", "entries": []})
+        self.assertFalse(first["editor"]["inbounds"][0]["forbid_direct_use"])
         payload["inbounds"][0]["ip_filter"] = {
             "mode": "allow",
             "entries": ["::ffff:192.0.2.1", "2001:db8::1/64", "GeoIP:CN", "geoip:cn"],
@@ -153,6 +154,44 @@ class EditorTests(MemoryCase):
                 row.editor["inbounds"][0]["ipFilter"],
                 {"mode": "allow", "entries": ["192.0.2.1/32", "2001:db8::/64", "geoip:cn"]},
             )
+
+    async def test_route_only_inbound_requires_detaching_all_plans(self):
+        Base.metadata.create_all(self.engine, tables=[Base.metadata.tables[key] for key in ("plans", "plan_inbounds")])
+        payload = editor_payload()
+        payload["inbounds"] = [inbound_payload(id="inbound")]
+        first = await self.save_editor(payload)
+        with Session(self.engine) as session:
+            for pid, name in [("51", "Standard"), ("52", "Premium")]:
+                session.add(
+                    Plan(
+                        id=pid,
+                        name=name,
+                        description="",
+                        group_name="",
+                        is_favorite=False,
+                        cycle_days=30,
+                        is_reset=False,
+                        reset_day=1,
+                    )
+                )
+                session.add(PlanInbound(plan_id=pid, inbound_id="102"))
+            session.commit()
+        payload["inbounds"][0]["forbid_direct_use"] = True
+        with self.assertRaises(Conflict) as caught:
+            await xray.save(self.state, "1", first["version"], payload, "restrict", "tester")
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("Standard", caught.exception.detail)
+        self.assertIn("Premium", caught.exception.detail)
+        with Session(self.engine) as session:
+            session.query(PlanInbound).delete()
+            session.commit()
+        saved = await xray.save(self.state, "1", first["version"], payload, "restrict", "tester")
+        self.assertTrue(saved["editor"]["inbounds"][0]["forbid_direct_use"])
+        self.assertEqual(saved["config"], first["config"])
+        with Session(self.engine) as session:
+            row = session.scalar(select(XrayVersion).where(XrayVersion.version == saved["version"]))
+            assert row
+            self.assertTrue(row.editor["inbounds"][0]["forbidDirectUse"])
 
     async def test_inbound_filter_errors(self):
         payload = editor_payload()

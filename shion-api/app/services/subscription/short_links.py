@@ -60,14 +60,6 @@ def short_url(origin: str, token: str, *, target: SubscriptionTarget | None = No
     return f"{base}?target={target}" if target else base
 
 
-def shared_file_path(path: str) -> str:
-    return f"/f/{quote(path, safe='/')}"
-
-
-def shared_file_url(origin: str, path: str) -> str:
-    return origin.rstrip("/") + shared_file_path(path)
-
-
 def portal_url(origin: str, token: str) -> str:
     return f"{origin.rstrip('/')}/portal/?token={token}"
 

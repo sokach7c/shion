@@ -92,11 +92,11 @@ class ProbeSummary(BaseModel):
     failure_rate: str | None
 
 
-MonitoringRange = Literal["1h", "6h", "24h", "3d", "7d"]
+MonitoringRange = Literal["1h", "6h", "24h", "3d", "7d", "30d"]
 
 
 class ClientSummary(BaseModel):
-    range: Literal["1h", "6h", "24h", "3d", "7d", "custom"]
+    range: Literal["1h", "6h", "24h", "3d", "7d", "30d", "custom"]
     start: str
     end: str
     coverage_start: str

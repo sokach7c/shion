@@ -35,7 +35,7 @@ TEMPLATE_PRESETS: dict[str, Json] = {
     "personal": {
         "id": "personal",
         "name": "个人版",
-        "description": "标准版 + 独立 AI 分组 + 推特、云服务、支付平台与加密货币",
+        "description": "标准版 + 独立 AI 分组 + Spotify、推特、云服务、支付平台与加密货币",
     },
     "full": {"id": "full", "name": "完整版", "description": "全部功能 + 扩展规则集，适合高级用户"},
 }

@@ -159,7 +159,7 @@ export default function AnalyticsPage() {
     <PageContainer
       crumbs={[{ label: '数据分析' }]}
       title="数据分析"
-      description={`按客户端查看监控观测与用户流量，最长可选 7 天；当前为${windowLabel(window)}。观测流量与套餐计费用量分开核算。`}
+      description={`按客户端查看监控观测与用户流量，最长可选 365 天；当前为${windowLabel(window)}。观测流量与套餐计费用量分开核算。`}
       extra={
         <div className="flex flex-wrap items-center justify-end gap-2">
           <span className="text-12 text-fg-3 tnum max-sm:hidden" aria-live="polite">

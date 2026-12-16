@@ -18,6 +18,8 @@ const metricIcons: Record<string, IconSvgElement> = {
   'disk.usage': HardDrive,
   'system.load': Activity,
   'probe.rtt': Speed,
+  'probe.loss_rate': Activity,
+  'probe.failure_rate': Activity,
 };
 export const metricIcon = (metric: string) =>
   metricIcons[metric] ?? (metric.includes('rate') || metric.includes('connections') ? Transfer : Activity);

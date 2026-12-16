@@ -263,7 +263,9 @@ run_image() {
   fi
   prefix=$(sed -n 's/^SHION_ROUTE_PREFIX=\(.*\)$/\1/p' "$dir/.env")
   curl -fsS "http://127.0.0.1:$port/" >/dev/null || fail '伪装首页不可访问'
-  curl -fsS "http://127.0.0.1:$port/$prefix/api/v1/auth/login-options" | grep -q '"data"' || fail '主控 API 不可访问'
+  local response
+  response=$(curl -fsS "http://127.0.0.1:$port/$prefix/api/v1/auth/login-options") || fail '主控 API 不可访问'
+  grep -q '"data"' <<< "$response" || fail '主控 API 不可访问'
   status=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/_shion_health")
   [[ $status == 404 ]] || fail "外部访问 /_shion_health 应返回 404（实际 $status）"
 }

@@ -62,7 +62,7 @@ def validate_rule_ids_and_targets(rules: list[Json], rule_sets: list[Json]) -> N
 RULE_ORDER = [
     "ad", "private", "gemini", "anthropic", "chatgpt", "grok", "ai", "cn", "youtube", "google-scholar",
     "education", "cloud", "google", "telegram", "github", "microsoft", "apple", "twitter", "meta", "discord",
-    "social-other", "netflix", "disney", "streaming-west", "streaming-asia", "steam", "gaming-pc",
+    "social-other", "netflix", "disney", "spotify", "streaming-west", "streaming-asia", "steam", "gaming-pc",
     "gaming-console", "dev-tools", "storage", "payment", "crypto", "news", "shopping", "adult", "global",
 ]  # fmt: skip
 
@@ -604,6 +604,7 @@ def get_modules_for_template(template: str) -> list[str]:
             "global",
             "ai",
             "youtube",
+            "spotify",
             "google",
             "microsoft",
             "apple",
@@ -625,6 +626,7 @@ def get_modules_for_template(template: str) -> list[str]:
             "chatgpt",
             "grok",
             "youtube",
+            "spotify",
             "google",
             "microsoft",
             "apple",
@@ -639,5 +641,5 @@ def get_modules_for_template(template: str) -> list[str]:
     return [
         m["id"]
         for m in PROXY_GROUP_MODULES
-        if m["id"] not in ("adult", "gemini", "google-scholar", "anthropic", "chatgpt", "grok")
+        if m["id"] not in ("adult", "gemini", "google-scholar", "anthropic", "chatgpt", "grok", "spotify")
     ]

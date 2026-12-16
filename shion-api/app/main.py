@@ -21,7 +21,6 @@ from app.api.v1 import (
     my_subscription,
     plans,
     profile,
-    shared_files,
     system_settings,
     tools,
     users,
@@ -88,7 +87,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         alerts.router,
         my_subscription.router,
         plans.router,
-        shared_files.router,
         profile.router,
         users.router,
         clients.router,
@@ -103,7 +101,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         app.include_router(router, prefix="/api/v1")
 
     app.include_router(links.router)
-    app.include_router(shared_files.public_router)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):

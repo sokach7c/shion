@@ -37,27 +37,37 @@ export function metricUnit(catalog: MetricCatalog | undefined, metric: string) {
 
 const durationText = (seconds: number) => (seconds ? `持续 ${seconds / 60} 分钟` : '立即');
 
+const operatorSymbols: Record<Rule['operator'], string> = { gt: '>', gte: '≥', lt: '<', lte: '≤' };
+
+export function thresholdText(
+  catalog: MetricCatalog | undefined,
+  rule: Pick<Rule, 'metric' | 'operator' | 'threshold'>,
+) {
+  if (rule.metric === 'offline') return '离线';
+  const unit = metricUnit(catalog, rule.metric);
+  return `${operatorSymbols[rule.operator]} ${rule.threshold}${unit === '%' ? '%' : unit ? ` ${unit}` : ''}`;
+}
+
 /** Human condition, e.g. "CPU 使用率 > 80% 持续 3 分钟". */
 export function conditionText(
   catalog: MetricCatalog | undefined,
   rule: Pick<Rule, 'metric' | 'operator' | 'threshold' | 'duration'>,
 ) {
   if (rule.metric === 'offline') return `客户端离线 ${durationText(rule.duration)}`;
-  const unit = metricUnit(catalog, rule.metric);
-  return `${metricName(catalog, rule.metric)} ${rule.operator === 'gt' ? '>' : '<'} ${rule.threshold}${unit === '%' ? '%' : unit ? ` ${unit}` : ''} ${durationText(rule.duration)}`;
+  return `${metricName(catalog, rule.metric)} ${thresholdText(catalog, rule)} ${durationText(rule.duration)}`;
 }
 
 /** 告警记录的条件快照（`gt 80; 180s`）拆为阈值与持续时间；无法解析时原样返回。 */
 export function eventCondition(catalog: MetricCatalog | undefined, event: Pick<AlertEvent, 'metric' | 'condition'>) {
-  const match = /^(gt|lt) (\S+); (\d+)s$/.exec(event.condition.trim());
+  const match = /^(gte?|lte?) (\S+); (\d+)s$/.exec(event.condition.trim());
   if (!match) return { threshold: event.condition, duration: '' };
   const seconds = Number(match[3]);
-  const unit = metricUnit(catalog, event.metric);
   return {
-    threshold:
-      event.metric === 'offline'
-        ? '离线'
-        : `${match[1] === 'gt' ? '>' : '<'} ${match[2]}${unit === '%' ? '%' : unit ? ` ${unit}` : ''}`,
+    threshold: thresholdText(catalog, {
+      metric: event.metric,
+      operator: match[1] as Rule['operator'],
+      threshold: match[2],
+    }),
     duration: durationText(seconds),
   };
 }

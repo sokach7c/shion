@@ -2,13 +2,15 @@
 
 import calendar
 import time
+from bisect import bisect_right
 from datetime import UTC, datetime
 from decimal import Decimal
+from itertools import batched
 from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.errors import Conflict, Invalid, NotFound, TooLarge
@@ -27,7 +29,7 @@ from app.services.observability.common import (
     stamp,
     storage_resolution,
 )
-from app.services.observability.registry import CATALOG, METRICS, definition, interval_seconds
+from app.services.observability.registry import CATALOG, METRICS, PROBE_RATE_ENGINES, definition, interval_seconds
 from app.services.observability.settings import STEPS, load_policy, settings_in, windows
 from app.services.plans.ledger import monthly_totals
 
@@ -163,6 +165,34 @@ async def latest(db: Database, query):
         return result
 
 
+def probe_rate_points(rounds):
+    points = []
+    for (_, at), pair in sorted(rounds.items()):
+        sent, received = pair.get("probe.sent"), pair.get("probe.received")
+        source = sent or received
+        value = None
+        if (
+            sent
+            and received
+            and sent["status"] == received["status"] == "ok"
+            and sent["value"] is not None
+            and received["value"] is not None
+        ):
+            attempts, successes = Decimal(sent["value"]), Decimal(received["value"])
+            if attempts > 0 and 0 <= successes <= attempts:
+                value = numeric((attempts - successes) * 100 / attempts)
+        points.append(
+            dict(
+                tags=source["tags"],
+                value_at=at,
+                value=value,
+                status="ok" if value is not None else "unavailable",
+                historical=all(p.get("historical") for p in pair.values()),
+            )
+        )
+    return points
+
+
 async def alert_points(db, cid, name, probe_revision, inbounds):
     now = int(time.time() * 1000)
     async with db.session() as session:
@@ -174,105 +204,150 @@ async def alert_points(db, cid, name, probe_revision, inbounds):
             if name.startswith("probe.")
             else {}
         )
-        query = selection([cid], [name], tags)
+        engine = PROBE_RATE_ENGINES.get(name)
+        if engine:
+            tags["engine"] = engine
+        query = selection([cid], ["probe.sent", "probe.received"] if engine else [name], tags)
         if name.startswith("xray."):
             query = query.where(MetricSeries.tags["object_id"].as_string().in_(inbounds))
         freshness = max(90, interval_seconds(settings, name) * 3) * 1000
         query = query.where(MetricSeries.sampled_at >= stamp(now - freshness))
         rows = await session.stream_scalars(query.execution_options(yield_per=512))
         result = []
+        rounds = {}
         async for row in rows:
             current = status(
-                clients.get(cid), states.get(cid), settings, definition(name).group, row.status, row.sampled_at, now
+                clients.get(cid),
+                states.get(cid),
+                settings,
+                definition(row.metric_name).group,
+                row.status,
+                row.sampled_at,
+                now,
             )
             if current == "stale" and now - ms(row.sampled_at) <= interval_seconds(settings, name) * 3000:
                 current = row.status
+            samples = []
             if current == "ok":
                 for at, value in (row.alert_samples or [])[:-1]:
-                    result.append(dict(tags=row.tags, value=value, status="ok", value_at=stamp(at), historical=True))
-            result.append(dict(tags=row.tags, value=numeric(row.latest_value), status=current, value_at=row.sampled_at))
-        return result
+                    samples.append(dict(tags=row.tags, value=value, status="ok", value_at=stamp(at), historical=True))
+            samples.append(
+                dict(tags=row.tags, value=numeric(row.latest_value), status=current, value_at=row.sampled_at)
+            )
+            if engine:
+                for sample in samples:
+                    rounds.setdefault((row.tags_hash, sample["value_at"]), {})[row.metric_name] = sample
+            else:
+                result.extend(samples)
+        return probe_rate_points(rounds) if engine else result
 
 
-async def bucket_batches(db: AsyncSession, series, start, end, step, now, policy, *, rates=False):
-    for offset in range(0, len(series), 128):
-        batch = series[offset : offset + 128]
-        deltas = {}
-        if rates:
-            keys = [(item.entity_id, definition(item.metric_name).delta_name, item.tags_hash) for item in batch]
-            deltas = {
-                (item.entity_id, item.metric_name, item.tags_hash): item
-                for item in await db.scalars(
-                    select(MetricSeries).where(
-                        tuple_(MetricSeries.entity_id, MetricSeries.metric_name, MetricSeries.tags_hash).in_(keys)
-                    )
+def uncovered_ranges(ranges, covered, resolution):
+    """Subtract clean buckets from each series, keeping contiguous gaps as a single range."""
+    missing = []
+    for sid, intervals in ranges.items():
+        starts = iter(sorted(covered.get(sid, [])))
+        bucket = next(starts, None)
+        for start, end in intervals:
+            cursor = start
+            while bucket is not None and bucket < end:
+                if cursor < bucket:
+                    missing.append((sid, cursor, bucket))
+                cursor = bucket + resolution
+                bucket = next(starts, None)
+            if cursor < end:
+                missing.append((sid, cursor, end))
+    return missing
+
+
+def retained_ranges(ranges, cutoffs, dirty_parents, step, level):
+    """Keep expired children only inside pending parent buckets, even across a long gap."""
+    for sid, lower, upper in ranges:
+        lower = max(lower, cutoffs[sid][step] // level * level)
+        if lower >= upper:
+            continue
+        cutoff = cutoffs[sid][level] // level * level
+        parents = dirty_parents.get(sid, ())
+        if lower < cutoff and parents:
+            index = bisect_right(parents, lower - step)
+            while index < len(parents) and parents[index] < min(cutoff, upper):
+                parent = parents[index]
+                yield sid, max(lower, parent), min(upper, parent + step, cutoff)
+                index += 1
+        if max(lower, cutoff) < upper:
+            yield sid, max(lower, cutoff), upper
+
+
+async def bucket_batches(db: AsyncSession, series, start, end, step, now, policy):
+    levels = STEPS[: STEPS.index(step) + 1]
+    for batch in batched(series, 128):
+        cutoffs = {
+            item.id: {level: now - keep for level, keep in windows(policy, item.metric_name).items()} for item in batch
+        }
+        ranges = [
+            (sid, max(start, cutoff[step] // step * step), end)
+            for sid, cutoff in cutoffs.items()
+            if cutoff[step] < min(now, end)
+        ]
+        dirty = set()
+        if ranges and len(levels) > 1:
+            jobs = await db.scalars(
+                select(MetricRollupJob).where(
+                    MetricRollupJob.series_id.in_([sid for sid, _, _ in ranges]),
+                    MetricRollupJob.resolution_ms <= step,
+                    MetricRollupJob.bucket_start_ms >= start,
+                    MetricRollupJob.bucket_start_ms < end,
                 )
-            }
-        ids = [item.id for item in [*batch, *deltas.values()]]
-        pending = {}
-        for job in await db.scalars(
-            select(MetricRollupJob).where(
-                MetricRollupJob.series_id.in_(ids),
-                MetricRollupJob.bucket_start_ms < end,
-                MetricRollupJob.bucket_start_ms + MetricRollupJob.resolution_ms > start,
             )
-        ):
-            pending.setdefault(job.series_id, set()).add((job.resolution_ms, job.bucket_start_ms))
-        grouped = {}
-        rows = await db.stream_scalars(
-            select(MetricRollup)
-            .where(
-                MetricRollup.series_id.in_(ids),
-                MetricRollup.resolution_ms <= step,
-                MetricRollup.bucket_start_ms < end,
-                MetricRollup.bucket_start_ms >= start,
-            )
-            .order_by(MetricRollup.resolution_ms.desc(), MetricRollup.bucket_start_ms)
-            .execution_options(yield_per=1000)
-        )
-        async for row in rows:
-            if row.last_sample_at and ms(row.last_sample_at) >= end:
-                continue
-            grouped.setdefault(row.series_id, []).append(row)
+            for job in jobs:
+                # A dirty child also invalidates every ancestor, even before its parent job is queued.
+                for level in levels:
+                    if level >= job.resolution_ms:
+                        dirty.add((job.series_id, level, job.bucket_start_ms // level * level))
 
-        def buckets(item):
-            if not item:
-                return []
-            keep = windows(policy, item.metric_name)[step]
-            if not keep:
-                return []
-            pieces = [
-                piece for piece in grouped.get(item.id, []) if piece.bucket_start_ms + piece.resolution_ms > now - keep
-            ]
-            return clean_buckets(pieces, pending.get(item.id, set()))
+        dirty_parents = {}
+        for sid, level, bucket in dirty:
+            if level == step:
+                dirty_parents.setdefault(sid, []).append(bucket)
+        for parents in dirty_parents.values():
+            parents.sort()
 
+        selected = {item.id: [] for item in batch}
+        for level in reversed(levels):
+            if not ranges:
+                break
+            intervals = {}
+            covered = {}
+            for chunk in batched(retained_ranges(ranges, cutoffs, dirty_parents, step, level), 128):
+                bounds = {}
+                for sid, lower, upper in chunk:
+                    intervals.setdefault(sid, []).append((lower, upper))
+                    bounds.setdefault((lower, upper), []).append(sid)
+                scopes = [
+                    and_(
+                        MetricRollup.series_id.in_(ids),
+                        MetricRollup.bucket_start_ms >= lower,
+                        MetricRollup.bucket_start_ms < upper,
+                    )
+                    for (lower, upper), ids in bounds.items()
+                ]
+                rows = await db.stream_scalars(
+                    select(MetricRollup)
+                    .where(MetricRollup.resolution_ms == level, or_(*scopes))
+                    .execution_options(yield_per=1000)
+                )
+                async for row in rows:
+                    sid, bucket = row.series_id, row.bucket_start_ms
+                    if (sid, level, bucket) in dirty or row.last_sample_at and ms(row.last_sample_at) >= end:
+                        continue
+                    selected[sid].append(row)
+                    if len(selected[sid]) > 50000:
+                        raise TooLarge("历史查询数据量过大，请缩小范围")
+                    covered.setdefault(sid, []).append(bucket)
+            if level != STEPS[0]:
+                ranges = uncovered_ranges(intervals, covered, level)
         for item in batch:
-            delta_name = definition(item.metric_name).delta_name
-            delta = deltas.get((item.entity_id, delta_name, item.tags_hash)) if delta_name else None
-            yield item, buckets(item), buckets(delta)
-
-
-def clean_buckets(rows, pending):
-    """Use clean coarse buckets, descending into children only for pending parents."""
-    if len(rows) > 50000:
-        raise TooLarge("历史查询数据量过大，请缩小范围")
-    selected = []
-    covered = set()
-    # All label variants of the same time bucket are selected together.
-    grouped = {}
-    for row in rows:
-        grouped.setdefault((row.resolution_ms, row.bucket_start_ms), []).append(row)
-    for (resolution, bucket), values in grouped.items():
-        if any(
-            dirty_step <= resolution and bucket <= dirty_start < bucket + resolution
-            for dirty_step, dirty_start in pending
-        ):
-            continue
-        if any((parent, bucket // parent * parent) in covered for parent in STEPS if parent > resolution):
-            continue
-        selected.extend(values)
-        covered.add((resolution, bucket))
-    return selected
+            yield item, selected[item.id]
 
 
 def coverage_incomplete(buckets: dict[int, bool], start: int, end: int, step: int) -> bool:
@@ -316,9 +391,7 @@ async def history(db: Database, query) -> dict[str, Any]:
         if len(series) > 4096:
             raise TooLarge("请缩小序列范围")
         availability = []
-        async for identity, pieces, delta_rows in bucket_batches(
-            session, series, start, end, storage_step, now, policy, rates="rate" in query.aggregations
-        ):
+        async for identity, pieces in bucket_batches(session, series, start, end, storage_step, now, policy):
             keep = windows(policy, identity.metric_name)[storage_step]
             availability.append(
                 {
@@ -330,9 +403,6 @@ async def history(db: Database, query) -> dict[str, Any]:
                     "reason": "retention_disabled" if not keep else "outside_retention" if start < now - keep else None,
                 }
             )
-            rates = {}
-            for piece in delta_rows:
-                rates.setdefault(piece.bucket_start_ms // step * step, []).append(piece)
             groups = {}
             for row in pieces:
                 groups.setdefault(row.bucket_start_ms // step * step, []).append(row)
@@ -358,18 +428,7 @@ async def history(db: Database, query) -> dict[str, Any]:
                     if provisional
                     else "complete"
                 )
-                values = {
-                    key: numeric(aggregate.value(stats, key))
-                    for key in query.aggregations
-                    if key not in ("rate", "count")
-                }
-                if "rate" in query.aggregations:
-                    delta_stats = aggregate.combine(rates.get(bucket, []))
-                    values["rate"] = (
-                        numeric(delta_stats["sum"] * 1000 / delta_stats["coverage_ms"])
-                        if delta_stats["coverage_ms"]
-                        else None
-                    )
+                values = {key: numeric(aggregate.value(stats, key)) for key in query.aggregations if key != "count"}
                 items.append(
                     dict(
                         series_id=identity.id,
@@ -420,7 +479,7 @@ async def history(db: Database, query) -> dict[str, Any]:
 async def display_reset(db: Database, cid, kind, identity=None, log_id=None):
     prefix = "network." if kind == "interface" else f"xray.{kind}."
     names = [name for name in METRICS if name.startswith(prefix) and name.endswith(".total")]
-    async with db.session(write=True, lock_key="monitoring") as session:
+    async with db.session(write=True, lock_key=f"client:{cid}", shared_lock_key="monitoring") as session:
         settings, clients, states = await context(session, [cid])
         if cid not in clients:
             raise NotFound("客户端不存在")
@@ -466,7 +525,7 @@ async def traffic_batch(db: Database, ids):
                 )
             totals: dict[str, Decimal | None] = {"rx": None, "tx": None}
             display, complete = [], True
-            async for series, rows, _ in bucket_batches(
+            async for series, rows in bucket_batches(
                 session, [r for r in deltas if r.entity_id == cid], ms(start), ms(now), 3600000, ms(now), policy
             ):
                 # Month boundaries are Shanghai midnight, aligned to UTC hourly buckets.

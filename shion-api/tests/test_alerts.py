@@ -13,10 +13,11 @@ from sqlalchemy import func, select
 
 from app.models import AlertEvent, AlertRule, AlertState, Notification, Task
 from app.schemas.alerts import AlertTemplates, EventRecord, RuleInput
+from app.schemas.metrics import ProbeSettings
 from app.services.observability import alert_templates as templates
 from app.services.observability import alerts as service
 from app.services.observability import metrics as metric_service
-from app.services.observability import queries
+from app.services.observability import queries, settings
 from app.services.system import notifications
 
 
@@ -94,6 +95,61 @@ class AlertTests(MonitoringCase):
             stored = await session.get(AlertRule, rule["id"])
             assert stored is not None
             self.assertEqual(stored.threshold, Decimal(80))
+
+    async def test_probe_rates_detect_total_loss_and_recover_only_from_valid_rounds(self):
+        await self.rule(name="TCP", metric="probe.failure_rate")
+        await self.rule(name="ICMP", metric="probe.loss_rate", operator="gte", threshold="100")
+        tags = self.configuration["targets"][0]["tags"]
+
+        async def observe(seconds, received):
+            status = "ok" if received is not None else "error"
+            points = [
+                self.point(
+                    "probe.sent", "5" if received is not None else None, seconds=seconds, tags=tags, status=status
+                ),
+                self.point("probe.received", received, seconds=seconds, tags=tags, status=status),
+                self.point("probe.rtt", None, seconds=seconds, tags=tags, status="unavailable"),
+            ]
+            self.assertEqual((await self.report(points))["result"], "accepted")
+            await self.evaluate(seconds)
+
+        await observe(0, "0")
+        await self.evaluate(1)
+        await observe(2, None)
+        async with self.db.session() as session:
+            event = (await session.scalars(select(AlertEvent))).one()
+            self.assertEqual((event.metric, event.value, event.status), ("probe.failure_rate", "100", "firing"))
+            self.assertEqual((await session.scalars(select(AlertState.status))).one(), "unknown")
+            self.assertEqual(templates.value_display(event.metric, event.value), "100.0%")
+        await observe(3, "4")
+        async with self.db.session() as session:
+            event = (await session.scalars(select(AlertEvent))).one()
+            self.assertEqual((event.status, event.recovery_value), ("recovered", "20"))
+
+        await settings.update_probes(self.metrics, ProbeSettings(engine="icmp_echo"))
+        config = await self.dispatch("sync")
+        self.revision = config["config_revision"]
+        tags = config["targets"][0]["tags"]
+        await observe(4, "0")
+        async with self.db.session() as session:
+            firing = await session.scalars(select(AlertEvent.metric).where(AlertEvent.status == "firing"))
+            self.assertEqual(list(firing), ["probe.loss_rate"])
+        await observe(5, "1")
+        async with self.db.session() as session:
+            event = (await session.scalars(select(AlertEvent).where(AlertEvent.metric == "probe.loss_rate"))).one()
+            self.assertEqual((event.status, event.recovery_value), ("recovered", "80"))
+            self.assertIn(">=", templates.condition_display(event.metric, event.condition))
+
+    async def test_inclusive_low_threshold_recovers_only_above_boundary(self):
+        await self.rule(operator="lte", threshold="20")
+        await self.sample("20", 0)
+        await self.evaluate(0)
+        await self.sample("20.01", 3)
+        await self.evaluate(3)
+        async with self.db.session() as session:
+            event = (await session.scalars(select(AlertEvent))).one()
+            self.assertEqual((event.value, event.status, event.recovery_value), ("20", "recovered", "20.01"))
+            self.assertIn("<=", templates.condition_display(event.metric, event.condition))
 
     async def test_no_samples_and_stale_samples_never_mean_zero_or_recovery(self):
         await self.rule()

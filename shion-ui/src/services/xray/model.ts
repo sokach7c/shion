@@ -143,6 +143,7 @@ export function usesUserAuthorization(protocol: InboundProtocol) {
 export function userAuthorizedInbound(inbound: XrayInbound): XrayInbound {
   return {
     ...inbound,
+    forbidDirectUse: inbound.forbidDirectUse ?? false,
     ipFilter: inbound.ipFilter ?? { mode: 'off', entries: [] },
     clients: [],
     accounts: [],
@@ -296,6 +297,7 @@ export function createInbound(
   const keys = generateX25519KeyPair();
   const base: XrayInbound = {
     id: newId('in'),
+    forbidDirectUse: false,
     ipFilter: { mode: 'off', entries: [] },
     tag: uniqueTag(
       `${protocol}-in`,

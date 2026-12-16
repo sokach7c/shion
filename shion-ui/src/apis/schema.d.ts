@@ -2680,60 +2680,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/shared-files": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Files */
-        get: operations["list_files_api_v1_shared_files_get"];
-        put?: never;
-        /** Create File */
-        post: operations["create_file_api_v1_shared_files_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/shared-files/directory": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /** Set Directory Visibility */
-        patch: operations["set_directory_visibility_api_v1_shared_files_directory_patch"];
-        trace?: never;
-    };
-    "/api/v1/shared-files/{file_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get File */
-        get: operations["get_file_api_v1_shared_files__file_id__get"];
-        put?: never;
-        post?: never;
-        /** Delete File */
-        delete: operations["delete_file_api_v1_shared_files__file_id__delete"];
-        options?: never;
-        head?: never;
-        /** Update File */
-        patch: operations["update_file_api_v1_shared_files__file_id__patch"];
-        trace?: never;
-    };
     "/api/v1/tasks": {
         parameters: {
             query?: never;
@@ -3136,7 +3082,7 @@ export interface components {
          * AlertOperator
          * @enum {string}
          */
-        AlertOperator: "gt" | "lt";
+        AlertOperator: "gt" | "gte" | "lt" | "lte";
         /** AlertTemplates */
         AlertTemplates: {
             /**
@@ -3461,14 +3407,6 @@ export interface components {
         ApiResponse_SessionRecord_: {
             data: components["schemas"]["SessionRecord"];
         };
-        /** ApiResponse[SharedDirectoryResult] */
-        ApiResponse_SharedDirectoryResult_: {
-            data: components["schemas"]["SharedDirectoryResult"];
-        };
-        /** ApiResponse[SharedFileDetail] */
-        ApiResponse_SharedFileDetail_: {
-            data: components["schemas"]["SharedFileDetail"];
-        };
         /** ApiResponse[SiteReport] */
         ApiResponse_SiteReport_: {
             data: components["schemas"]["SiteReport"];
@@ -3646,11 +3584,6 @@ export interface components {
         ApiResponse_list_MaintenanceProgress__: {
             /** Data */
             data: components["schemas"]["MaintenanceProgress"][];
-        };
-        /** ApiResponse[list[SharedFileSummary]] */
-        ApiResponse_list_SharedFileSummary__: {
-            /** Data */
-            data: components["schemas"]["SharedFileSummary"][];
         };
         /** ApiResponse[list[SiteView]] */
         ApiResponse_list_SiteView__: {
@@ -4352,7 +4285,7 @@ export interface components {
              * Range
              * @enum {string}
              */
-            range: "1h" | "6h" | "24h" | "3d" | "7d" | "custom";
+            range: "1h" | "6h" | "24h" | "3d" | "7d" | "30d" | "custom";
             /** Resolution Ms */
             resolution_ms: number;
             /** Start */
@@ -5113,6 +5046,8 @@ export interface components {
         };
         /** HistoryPoint */
         HistoryPoint: {
+            /** Avg */
+            avg?: string | null;
             /** Client Id */
             client_id: string;
             /** Count */
@@ -5127,6 +5062,10 @@ export interface components {
             gap_count: string;
             /** Incomplete */
             incomplete: boolean;
+            /** Max */
+            max?: string | null;
+            /** Min */
+            min?: string | null;
             /** Name */
             name: string;
             /** Provisional */
@@ -5142,14 +5081,14 @@ export interface components {
             resolution_ms: number;
             /** Series Id */
             series_id: string;
+            /** Sum */
+            sum?: string | null;
             /** Tags */
             tags: {
                 [key: string]: string;
             };
             /** Time */
             time: string;
-        } & {
-            [key: string]: string | null;
         };
         /** HistorySettings */
         HistorySettings: {
@@ -5228,6 +5167,11 @@ export interface components {
              * @enum {string}
              */
             flow: "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443";
+            /**
+             * Forbid Direct Use
+             * @default false
+             */
+            forbid_direct_use: boolean;
             /** Id */
             id: string;
             ip_filter?: components["schemas"]["IPFilter"];
@@ -5518,7 +5462,7 @@ export interface components {
         /** MetricQuery */
         MetricQuery: {
             /** Aggregations */
-            aggregations?: string[];
+            aggregations?: ("sum" | "avg" | "min" | "max" | "count")[];
             /** Client Ids */
             client_ids: string[];
             /** End */
@@ -5636,6 +5580,16 @@ export interface components {
         };
         /** NodeNamePreview */
         NodeNamePreview: {
+            /**
+             * Node Name Prefix
+             * @default
+             */
+            node_name_prefix: string;
+            /**
+             * Node Name Suffix
+             * @default
+             */
+            node_name_suffix: string;
             /** Node Name Template */
             node_name_template: string;
         };
@@ -7027,126 +6981,6 @@ export interface components {
             /** Password */
             password: string;
         };
-        /** SharedDirectoryResult */
-        SharedDirectoryResult: {
-            /** Updated */
-            updated: number;
-        };
-        /** SharedDirectoryVisibility */
-        SharedDirectoryVisibility: {
-            /** Enabled */
-            enabled: boolean;
-            /** Prefix */
-            prefix: string;
-        };
-        /** SharedFileCreate */
-        SharedFileCreate: {
-            /**
-             * Content
-             * @default
-             */
-            content: string;
-            /**
-             * Description
-             * @default
-             */
-            description: string;
-            /**
-             * Enabled
-             * @default true
-             */
-            enabled: boolean;
-            /** Format */
-            format?: ("yaml" | "json" | "plaintext") | null;
-            /**
-             * Name
-             * @default
-             */
-            name: string;
-            /** Path */
-            path: string;
-        };
-        /** SharedFileDetail */
-        SharedFileDetail: {
-            /** Content */
-            content: string;
-            /** Content Sha256 */
-            content_sha256: string;
-            /** Created At */
-            created_at: string;
-            /** Description */
-            description: string;
-            /** Enabled */
-            enabled: boolean;
-            /**
-             * Format
-             * @enum {string}
-             */
-            format: "yaml" | "json" | "plaintext";
-            /** Id */
-            id: string;
-            /** Last Accessed At */
-            last_accessed_at: string | null;
-            /** Name */
-            name: string;
-            /** Path */
-            path: string;
-            /** Public Path */
-            public_path: string;
-            /** Size Bytes */
-            size_bytes: number;
-            /** Updated At */
-            updated_at: string;
-            /** Url */
-            url: string;
-        };
-        /** SharedFileSummary */
-        SharedFileSummary: {
-            /** Content Sha256 */
-            content_sha256: string;
-            /** Created At */
-            created_at: string;
-            /** Description */
-            description: string;
-            /** Enabled */
-            enabled: boolean;
-            /**
-             * Format
-             * @enum {string}
-             */
-            format: "yaml" | "json" | "plaintext";
-            /** Id */
-            id: string;
-            /** Last Accessed At */
-            last_accessed_at: string | null;
-            /** Name */
-            name: string;
-            /** Path */
-            path: string;
-            /** Public Path */
-            public_path: string;
-            /** Size Bytes */
-            size_bytes: number;
-            /** Updated At */
-            updated_at: string;
-            /** Url */
-            url: string;
-        };
-        /** SharedFileUpdate */
-        SharedFileUpdate: {
-            /** Content */
-            content?: string | null;
-            /** Description */
-            description?: string | null;
-            /** Enabled */
-            enabled?: boolean | null;
-            /** Format */
-            format?: ("yaml" | "json" | "plaintext") | null;
-            /** Name */
-            name?: string | null;
-            /** Path */
-            path?: string | null;
-        };
         /** SiteAccess */
         SiteAccess: {
             /** Address */
@@ -7556,6 +7390,16 @@ export interface components {
             /** Node Name Default Template */
             node_name_default_template: string;
             /**
+             * Node Name Prefix
+             * @default
+             */
+            node_name_prefix: string;
+            /**
+             * Node Name Suffix
+             * @default
+             */
+            node_name_suffix: string;
+            /**
              * Node Name Template
              * @default
              */
@@ -7620,6 +7464,16 @@ export interface components {
              * @default 30
              */
             link_minutes: number;
+            /**
+             * Node Name Prefix
+             * @default
+             */
+            node_name_prefix: string;
+            /**
+             * Node Name Suffix
+             * @default
+             */
+            node_name_suffix: string;
             /**
              * Node Name Template
              * @default
@@ -12562,7 +12416,7 @@ export interface operations {
     client_history_api_v1_monitoring_clients__client_id__history_get: {
         parameters: {
             query?: {
-                range?: "1h" | "6h" | "24h" | "3d" | "7d";
+                range?: "1h" | "6h" | "24h" | "3d" | "7d" | "30d";
                 group?: "all" | "system" | "network" | "probe" | "inbound" | "users";
                 object_id?: string | null;
                 start?: string | null;
@@ -12599,7 +12453,7 @@ export interface operations {
     user_history_api_v1_monitoring_clients__client_id__inbounds__inbound_id__users__user_id__history_get: {
         parameters: {
             query?: {
-                range?: "1h" | "6h" | "24h" | "3d" | "7d";
+                range?: "1h" | "6h" | "24h" | "3d" | "7d" | "30d";
                 start?: string | null;
                 end?: string | null;
             };
@@ -12636,7 +12490,7 @@ export interface operations {
     client_summary_api_v1_monitoring_clients__client_id__summary_get: {
         parameters: {
             query?: {
-                range?: "1h" | "6h" | "24h" | "3d" | "7d";
+                range?: "1h" | "6h" | "24h" | "3d" | "7d" | "30d";
                 start?: string | null;
                 end?: string | null;
             };
@@ -12727,7 +12581,7 @@ export interface operations {
                 client_id?: string | null;
                 inbound_id?: string | null;
                 user_id?: string | null;
-                range?: "1h" | "6h" | "24h" | "3d" | "7d";
+                range?: "1h" | "6h" | "24h" | "3d" | "7d" | "30d";
                 start?: string | null;
                 end?: string | null;
                 search?: string;
@@ -12764,7 +12618,7 @@ export interface operations {
     user_traffic_history_api_v1_monitoring_users__user_id__history_get: {
         parameters: {
             query?: {
-                range?: "1h" | "6h" | "24h" | "3d" | "7d";
+                range?: "1h" | "6h" | "24h" | "3d" | "7d" | "30d";
                 start?: string | null;
                 end?: string | null;
             };
@@ -14514,189 +14368,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_LeaseSettings_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_files_api_v1_shared_files_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_list_SharedFileSummary__"];
-                };
-            };
-        };
-    };
-    create_file_api_v1_shared_files_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SharedFileCreate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_SharedFileDetail_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    set_directory_visibility_api_v1_shared_files_directory_patch: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SharedDirectoryVisibility"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_SharedDirectoryResult_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_file_api_v1_shared_files__file_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                file_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_SharedFileDetail_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_file_api_v1_shared_files__file_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                file_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_NoneType_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_file_api_v1_shared_files__file_id__patch: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                file_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SharedFileUpdate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiResponse_SharedFileDetail_"];
                 };
             };
             /** @description Validation Error */

@@ -5,6 +5,7 @@ import time
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
 import httpx
 from sqlalchemy import delete, func, select
@@ -21,6 +22,10 @@ from app.models import (
     Client,
     ClientRuntime,
     InboundIdentity,
+    MetricIngestState,
+    MetricRollup,
+    MetricRollupJob,
+    MetricSeries,
     Setting,
     Task,
     User,
@@ -30,6 +35,7 @@ from app.models import (
     XrayPublication,
     XrayVersion,
 )
+from app.models.base import utc_now
 from app.models.fake_sites import ClientFakeSite
 from app.models.plans import (
     ClientAuthorization,
@@ -48,6 +54,7 @@ from app.services.clash.builder.validation import ClashError
 from app.services.fleet import clients
 from app.services.identity import auth, users
 from app.services.identity.security import PUBLIC_HEADERS
+from app.services.observability import metrics
 from app.services.plans.usage import new_usage
 from app.services.system.settings import write_setting
 from app.services.xray import service as xray
@@ -313,6 +320,27 @@ class CleanupTests(SQLiteCase):
             self.assertEqual(list(await session.scalars(select(UserPlanOverride))), [])
             self.assertEqual(list(await session.scalars(select(XrayVersion.client_id))), ["11"])
             self.assertEqual(await session.scalar(select(func.count()).select_from(ClientRuntime)), 1)
+
+    async def test_client_removal_isolates_metric_history_and_pending_jobs(self):
+        envelope = {"version": 5, "request_id": "probe"}
+        for cid in ("10", "11"):
+            config = await metrics.dispatch(self.resources.metrics, cid, envelope, action="sync")
+            report = {
+                **envelope,
+                "report_epoch": str(uuid4()),
+                "config_revision": config["config_revision"],
+                "points": [{"name": "cpu.usage", "status": "ok", "sampled_at": utc_now(), "value": cid}],
+            }
+            reply = await metrics.dispatch(self.resources.metrics, cid, report, action="report")
+            self.assertEqual(reply["result"], "accepted")
+        async with self.db.session() as session:
+            retained = await session.scalar(select(MetricSeries.id).where(MetricSeries.entity_id == "11"))
+        await clients.remove(self.resources.clients, "10")
+        async with self.db.session() as session:
+            self.assertEqual(list(await session.scalars(select(MetricIngestState.client_id))), ["11"])
+            self.assertEqual(list(await session.scalars(select(MetricSeries.id))), [retained])
+            for model in (MetricRollup, MetricRollupJob):
+                self.assertEqual(list(await session.scalars(select(model.series_id))), [retained])
 
     async def test_client_cleanup_failure_rolls_back_all_deletions(self):
         await self.seed_client_cleanup()

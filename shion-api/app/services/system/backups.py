@@ -45,7 +45,6 @@ EXCLUDED_METRIC_TABLES: tuple[str, ...] = (
     "metric_rollups",
     "metric_rollup_jobs",
     "metric_series",
-    "metric_labels",
     "metric_ingest_states",
     "metric_maintenance_states",
 )

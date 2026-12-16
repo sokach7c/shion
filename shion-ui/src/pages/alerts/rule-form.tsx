@@ -34,17 +34,25 @@ import type { MetricCatalog, Rule } from '@/services/alerts/model';
 import { queryKeys } from '@/services/query-keys';
 import { errorMessage } from '@/utils/errors';
 import { groupOf, metricIcon, ruleGroups } from './meta';
-import { conditionText, durationOptions, MAX_RULE_CLIENTS, metricName, metricUnit, ruleBody } from './model';
+import {
+  conditionText,
+  durationOptions,
+  MAX_RULE_CLIENTS,
+  metricName,
+  metricUnit,
+  ruleBody,
+  thresholdText,
+} from './model';
 import { TemplateEditor } from './template-editor';
 
 type Scope = 'all' | 'some';
 
-function validate(draft: Rule, scope: Scope): string | null {
+function validate(draft: Rule, scope: Scope, metrics: MetricCatalog): string | null {
   const name = draft.name.trim();
   if (name.length > 100) return '规则名称最多 100 个字符。';
   if (draft.metric !== 'offline') {
     if (!/^\d+(\.\d{1,2})?$/.test(draft.threshold.trim())) return '阈值须为非负数，最多两位小数。';
-    if (draft.metric.endsWith('.usage') && Number(draft.threshold) > 100) return '使用率阈值范围为 0–100。';
+    if (metricUnit(metrics, draft.metric) === '%' && Number(draft.threshold) > 100) return '百分比阈值范围为 0–100。';
   }
   if (scope === 'some' && draft.client_ids.length === 0) return '请至少选择一个节点，或改为全部节点。';
   if (draft.client_ids.length > MAX_RULE_CLIENTS) return `最多指定 ${MAX_RULE_CLIENTS} 个节点。`;
@@ -148,12 +156,11 @@ function ClientPicker({ value, onChange }: { value: string[]; onChange: (ids: st
 /** 未填写名称时的建议名称，例如「CPU 使用率 > 80%」「节点离线」。 */
 export function suggestedName(metrics: MetricCatalog, draft: Pick<Rule, 'metric' | 'operator' | 'threshold'>) {
   if (draft.metric === 'offline') return '节点离线';
-  const unit = metricUnit(metrics, draft.metric);
-  const value = draft.threshold.trim() || '?';
-  return `${metricName(metrics, draft.metric)} ${draft.operator === 'gt' ? '>' : '<'} ${value}${unit === '%' ? '%' : unit ? ` ${unit}` : ''}`;
+  const condition = thresholdText(metrics, { ...draft, threshold: draft.threshold.trim() || '?' });
+  return `${metricName(metrics, draft.metric)} ${condition}`;
 }
 
-const thresholdPresets = ['50', '70', '80', '90', '95'];
+const thresholdPresets = ['50', '70', '80', '90', '95', '100'];
 const durationSegments = durationOptions.map((o) => ({
   value: o.value,
   label: o.value === '0' ? '立即' : `${Number(o.value) / 60} 分`,
@@ -277,7 +284,7 @@ function RuleFields({
 }) {
   const offline = draft.metric === 'offline';
   const unit = metricUnit(metrics, draft.metric);
-  const usage = draft.metric.endsWith('.usage');
+  const percentage = unit === '%';
   const custom = Object.values(draft.notification_templates ?? {}).filter((v) => v?.trim()).length;
   return (
     <>
@@ -319,7 +326,9 @@ function RuleFields({
                   onChange={(operator) => set({ operator })}
                   options={[
                     { value: 'gt', label: '大于' },
+                    { value: 'gte', label: '大于等于' },
                     { value: 'lt', label: '小于' },
+                    { value: 'lte', label: '小于等于' },
                   ]}
                 />
                 <InlineInput
@@ -331,7 +340,7 @@ function RuleFields({
                 />
                 {unit && <span className="text-fg-3">{unit}</span>}
               </Sentence>
-              {usage && (
+              {percentage && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-11 text-fg-3">常用</span>
                   {thresholdPresets.map((value) => (
@@ -455,7 +464,7 @@ export function RuleForm({
 
   async function save() {
     if (busy) return;
-    const problem = validate(draft, scope);
+    const problem = validate(draft, scope, metrics);
     if (problem) {
       setError(problem);
       return;

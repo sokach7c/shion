@@ -17,7 +17,7 @@ import { MAX_MONITORING_RANGE_MS, ranges, windowLabel } from '@/services/monitor
 type Ymd = { y: number; m: number; d: number };
 
 const DAY_MS = 86_400_000;
-const MAX_DAYS = 7;
+const MAX_DAYS = MAX_MONITORING_RANGE_MS / DAY_MS;
 const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
 
 const pad = (value: number) => String(value).padStart(2, '0');
@@ -84,8 +84,8 @@ function initialDraft(value: MonitoringWindow) {
 }
 
 /**
- * 监控时间范围选择器：支持快捷相对时间（近 1 小时 ~ 近 7 天）、自然日快捷项（今天 / 昨天）
- * 以及手动日历 + 时分选择，严格限制最大跨度为 7 天且不可超过当前时间。
+ * 监控时间范围选择器：支持快捷相对时间（近 1 小时 ~ 近 30 天）、自然日快捷项（今天 / 昨天）
+ * 以及手动日历 + 时分选择，严格限制最大跨度为 365 天且不可超过当前时间。
  */
 export function TimeRangePicker({
   value,
@@ -203,7 +203,7 @@ function RangePanel({
     let nextEndMm = secondIsToday ? nowMm : '59';
 
     if (spanDays === MAX_DAYS) {
-      // 跨 7 个自然日时对齐首尾时分，使初次点选默认落在 7 天合法上限内。
+      // 达到跨度上限时对齐首尾时分。
       if (secondIsToday) {
         nextStartHh = nowHh;
         nextStartMm = nowMm;

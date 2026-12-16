@@ -80,6 +80,7 @@ class Sniffing(Model):
 
 class Inbound(Model):
     id: str = Field(min_length=1, max_length=120)
+    forbid_direct_use: bool = Field(default=False, serialization_alias="forbidDirectUse")
     route_generation: int = Field(default=1, ge=1, le=2**31 - 1, serialization_alias="routeGeneration")
     tag: str = Field(pattern=r"^[\w.@-]+$", max_length=120)
     remark: str

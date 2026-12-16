@@ -9,7 +9,6 @@ from sqlalchemy import (
     CheckConstraint,
     Index,
     Integer,
-    LargeBinary,
     String,
     UniqueConstraint,
 )
@@ -26,7 +25,6 @@ class MetricSeries(EntityMixin, Base):
     entity_id: Mapped[str] = mapped_column(SnowflakeID(), comment="客户端身份")
     tags_hash: Mapped[str] = mapped_column(String(64), comment="稳定标签摘要")
     tags: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), comment="稳定标签")
-    label_id: Mapped[str | None] = mapped_column(SnowflakeID(), comment="最新展示标签")
     latest_value: Mapped[Decimal | None] = mapped_column(MetricDecimal(), comment="最新有效值")
     alert_samples: Mapped[list | None] = mapped_column(JSON, comment="告警连续性评估短窗样本")
     sampled_at: Mapped[str | None] = mapped_column(UTCText(), comment="最后采样时间")
@@ -44,13 +42,6 @@ class MetricSeries(EntityMixin, Base):
     )
 
 
-class MetricLabels(EntityMixin, Base):
-    __tablename__ = "metric_labels"
-    labels_hash: Mapped[str] = mapped_column(String(64), unique=True, comment="展示标签摘要")
-    labels: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), comment="非身份标签")
-    __table_args__ = (CheckConstraint("length(labels_hash) = 64", name="ck_metric_labels_hash"),)
-
-
 class MetricRollup(Base):
     """High-volume time buckets keyed by their natural identity: no surrogate ID or timestamps."""
 
@@ -59,20 +50,15 @@ class MetricRollup(Base):
     resolution_ms: Mapped[int] = mapped_column(
         BigInteger, primary_key=True, autoincrement=False, comment="聚合粒度毫秒"
     )
-    label_id: Mapped[str] = mapped_column(SnowflakeID(), primary_key=True, autoincrement=False, comment="展示标签")
     bucket_start_ms: Mapped[int] = mapped_column(
         BigInteger, primary_key=True, autoincrement=False, comment="UTC桶起点毫秒"
     )
     count: Mapped[int] = mapped_column(BigInteger, default=0, comment="有效样本数")
     sum: Mapped[Decimal] = mapped_column(MetricDecimal(), default=Decimal(0), comment="数值和")
-    sum_sq: Mapped[Decimal] = mapped_column(MetricDecimal(), default=Decimal(0), comment="数值平方和")
     min_value: Mapped[Decimal | None] = mapped_column(MetricDecimal(), comment="最小值")
     max_value: Mapped[Decimal | None] = mapped_column(MetricDecimal(), comment="最大值")
-    first_value: Mapped[Decimal | None] = mapped_column(MetricDecimal(), comment="首个数值")
-    last_value: Mapped[Decimal | None] = mapped_column(MetricDecimal(), comment="末个数值")
     first_sample_at: Mapped[str | None] = mapped_column(UTCText(), comment="首个有效采样时间")
     last_sample_at: Mapped[str | None] = mapped_column(UTCText(), comment="末个有效采样时间")
-    digest: Mapped[bytes | None] = mapped_column(LargeBinary, comment="百分位摘要")
     coverage_ms: Mapped[int] = mapped_column(BigInteger, default=0, comment="有效覆盖毫秒")
     gap_count: Mapped[int] = mapped_column(Integer, default=0, comment="采样缺口数")
     error_count: Mapped[int] = mapped_column(Integer, default=0, comment="采样错误数")
@@ -80,8 +66,6 @@ class MetricRollup(Base):
     estimated: Mapped[bool] = mapped_column(Boolean, default=False, comment="含区间分摊")
     __table_args__ = (
         Index("ix_metric_rollups_time", "resolution_ms", "bucket_start_ms"),
-        Index("ix_metric_rollups_series_time", "series_id", "resolution_ms", "bucket_start_ms"),
-        Index("ix_metric_rollups_label_id", "label_id"),
         CheckConstraint("resolution_ms IN (60000,300000,3600000,86400000)", name="ck_metric_rollups_resolution"),
         CheckConstraint(
             "bucket_start_ms >= 0 AND bucket_start_ms % resolution_ms = 0", name="ck_metric_rollups_bucket"
@@ -95,7 +79,6 @@ class MetricRollup(Base):
 
 class MetricIngestState(TimestampMixin, Base):
     __tablename__ = "metric_ingest_states"
-    label_window: Mapped[dict | None] = mapped_column(JSON, comment="展示标签预算窗口")
     client_id: Mapped[str] = mapped_column(SnowflakeID(), primary_key=True, autoincrement=False, comment="客户端")
     config_revision: Mapped[str] = mapped_column(SnowflakeID(), comment="目标配置修订")
     applied_revision: Mapped[str | None] = mapped_column(SnowflakeID(), comment="确认配置修订")

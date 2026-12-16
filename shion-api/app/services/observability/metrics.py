@@ -7,6 +7,7 @@ from functools import partial
 
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.services.xray.service as _xray_service
@@ -72,7 +73,7 @@ async def dispatch(state: MetricsState, cid, payload, *, action):
         return {**reply, "error": "unsupported_protocol"}
     if isinstance(message, MetricReport):
         return await report(state, cid, message, reply)
-    async with state.db.session(write=True, lock_key="monitoring") as session:
+    async with state.db.session(write=True, lock_key=f"client:{cid}", shared_lock_key="monitoring") as session:
         client = await session.get(Client, cid)
         if client is None or not client.enabled:
             raise Forbidden("客户端已停用")
@@ -103,9 +104,7 @@ async def report(state: MetricsState, cid, message: MetricReport, reply):
     state.drained.clear()
     try:
         async with asyncio.timeout(15):
-            # One domain scope protects shared labels and rollup jobs on PG as well
-            # as SQLite; no network operations or awaits outside SQL in this lock.
-            async with state.db.session(write=True, lock_key="monitoring") as session:
+            async with state.db.session(write=True, lock_key=f"client:{cid}", shared_lock_key="monitoring") as session:
                 client = await session.get(Client, cid)
                 if client is None or not client.enabled:
                     raise Forbidden("客户端已停用")
@@ -129,6 +128,10 @@ async def report(state: MetricsState, cid, message: MetricReport, reply):
         return {**reply, "result": "accepted"}
     except ValueError:
         return {**reply, "result": "rejected"}
+    except DBAPIError as error:
+        if getattr(error.orig, "sqlstate", None) != "55P03":  # PostgreSQL lock_not_available
+            raise
+        return {**reply, "result": "backpressure"}
     except TimeoutError:
         return {**reply, "result": "backpressure"}
     finally:

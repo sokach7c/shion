@@ -74,7 +74,7 @@ class MonitoringCase(SQLiteCase):
             self.metrics, "1", {"version": 5, "request_id": "request", **fields}, action=action
         )
 
-    def point(self, name="cpu.usage", value="50", *, seconds=0, tags=None, **fields):
+    def point(self, name="cpu.usage", value: str | None = "50", *, seconds=0, tags=None, **fields):
         return {
             "name": name,
             "tags": tags or {},

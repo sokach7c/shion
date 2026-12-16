@@ -130,7 +130,7 @@ function Block({ title, aside, children }: { title: string; aside?: ReactNode; c
   );
 }
 
-/** 聚合流水线中不可配置的一级（原始采样、日聚合）。 */
+/** 日聚合按指标期限保留。 */
 function FixedTier({ label, value, hint }: { label: string; value: string; hint: string }) {
   return (
     <div className="flex min-w-0 flex-col gap-1 rounded-control bg-inset/60 px-3 py-2.5 shadow-[inset_0_0_0_1px_var(--line-subtle)]">
@@ -257,7 +257,7 @@ function StorageForm({ initial, metrics }: { initial: MetricStorageSettings; met
               name={preset.name}
               summary={
                 preset.values.default_retention_days === 0
-                  ? '默认历史关闭 · 10 分钟实时'
+                  ? '默认历史关闭 · 保留实时采集'
                   : `${preset.values.default_retention_days} 天默认 · 分钟聚合 ${humanize(preset.values.minute_retention_minutes)}`
               }
               isDefault={preset.name === '均衡'}
@@ -275,12 +275,8 @@ function StorageForm({ initial, metrics }: { initial: MetricStorageSettings; met
       </Block>
 
       <Block title="聚合保留">
-        {/* 从原始采样到日聚合的流水线，箭头表示逐级汇总。 */}
-        <ol className="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(5,minmax(0,1fr))]">
-          <li className="contents">
-            <FixedTier label="原始采样" value="10 分钟" hint="仅内存，重启后重新积累" />
-          </li>
-          {tiers.map((tier) => {
+        <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {tiers.map((tier, index) => {
             const minutes = tier.unit === '小时' ? storage[tier.key] * 60 : storage[tier.key];
             const bad = outOfRange(tier.key, tier.min, tier.max) || orderError === tier.key;
             return (
@@ -291,11 +287,13 @@ function StorageForm({ initial, metrics }: { initial: MetricStorageSettings; met
                   bad && 'shadow-[inset_0_0_0_1px_var(--data-rose)]',
                 )}
               >
-                <HugeiconsIcon
-                  icon={ArrowRight}
-                  className="absolute top-1/2 -left-2 z-[1] size-3 -translate-y-1/2 rounded-full bg-surface text-fg-4 max-sm:hidden"
-                  aria-hidden
-                />
+                {index > 0 && (
+                  <HugeiconsIcon
+                    icon={ArrowRight}
+                    className="absolute top-1/2 -left-2 z-[1] size-3 -translate-y-1/2 rounded-full bg-surface text-fg-4 max-sm:hidden"
+                    aria-hidden
+                  />
+                )}
                 <label htmlFor={`${id}-${tier.key}`} className="text-12 font-medium text-fg-2">
                   {tier.label}
                 </label>
@@ -392,9 +390,7 @@ function StorageForm({ initial, metrics }: { initial: MetricStorageSettings; met
                               >
                                 {metric.name}
                               </label>
-                              <p className="truncate text-11 text-fg-4">
-                                {metric.kind === 'counter' ? '计数' : '瞬时'} · {metric.unit || '无单位'}
-                              </p>
+                              <p className="truncate text-11 text-fg-4">{metric.unit || '无单位'}</p>
                             </div>
                             {override ? (
                               <Pill tone={days === 0 ? 'rose' : 'accent'}>{days === 0 ? '关闭' : '已覆盖'}</Pill>
@@ -463,11 +459,16 @@ export function MetricStorageSection() {
         />
       </SettingsSection>
     );
+  const metrics = catalog.data.filter((metric) => metric.kind !== 'counter');
+  const names = new Set(metrics.map((metric) => metric.name));
+  const overrides = Object.fromEntries(
+    Object.entries(storage.data.metrics.overrides).filter(([name]) => names.has(name)),
+  );
   return (
     <StorageForm
       key={`${storage.data.storage.revision}:${storage.data.metrics.revision}`}
-      initial={storage.data}
-      metrics={catalog.data}
+      initial={{ ...storage.data, metrics: { ...storage.data.metrics, overrides } }}
+      metrics={metrics}
     />
   );
 }

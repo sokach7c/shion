@@ -15,7 +15,6 @@ from .fake_sites import ClientFakeSite
 from .infrastructure import Log, Notification, Schedule, Setting, Task
 from .metric_store import (
     MetricIngestState,
-    MetricLabels,
     MetricMaintenanceState,
     MetricRollup,
     MetricRollupJob,
@@ -31,7 +30,6 @@ from .plans import (
     UserPlan,
     UserPlanOverride,
 )
-from .shared_files import SharedFile
 from .subscription_links import SubscriptionLink
 from .tools import ClientToolExecution
 from .users import User
@@ -40,7 +38,6 @@ from .xray import InboundIdentity, XrayPublication, XrayVersion
 
 __all__ = [
     "MetricSeries",
-    "MetricLabels",
     "MetricRollup",
     "MetricIngestState",
     "MetricMaintenanceState",
@@ -79,7 +76,6 @@ __all__ = [
     "UserCredential",
     "UserPlan",
     "UserPlanOverride",
-    "SharedFile",
     "SubscriptionLink",
     "WarpAccount",
     "WarpOperation",

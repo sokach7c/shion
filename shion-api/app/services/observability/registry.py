@@ -47,7 +47,9 @@ def _definitions():
     for prefix, group, tags in traffic:
         for direction in ("rx", "tx") if group == "network" else ("uplink", "downlink"):
             name = f"{prefix}.{direction}"
-            yield MetricDefinition(f"{name}.total", group, "bytes", "counter", tags, delta_name=f"{name}.delta")
+            yield MetricDefinition(
+                f"{name}.total", group, "bytes", "counter", tags, retention_days=0, delta_name=f"{name}.delta"
+            )
             yield MetricDefinition(f"{name}.rate", group, "bytes/s", tags=tags)
             yield MetricDefinition(
                 f"{name}.delta", group, "bytes", tags=tags, retention_days=35 if group == "network" else 7
@@ -97,8 +99,18 @@ def validate_tags(name: str, tags: dict[str, str]) -> None:
                 raise ValueError("invalid_metric_identity")
 
 
+# Derived only while evaluating alerts. The wire protocol and storage catalog contain the source counts.
+PROBE_RATE_ENGINES = {"probe.loss_rate": "icmp_echo", "probe.failure_rate": "tcp_connect"}
+
+
+def alert_definition(name: str) -> MetricDefinition:
+    if name in PROBE_RATE_ENGINES:
+        return MetricDefinition(name, "probe", "%", tags=METRICS["probe.sent"].tags, sample_clock="probe")
+    return definition(name)
+
+
 def interval_seconds(settings, name):
-    spec = definition(name)
+    spec = alert_definition(name)
     return max(
         settings["report_interval_seconds"],
         settings[spec.sample_clock + "_interval_seconds"],

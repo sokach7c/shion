@@ -83,11 +83,6 @@ export const queryKeys = {
     executions: (certId: string, offset: number) => ['certificates', certId, 'executions', offset] as const,
   },
 
-  sharedFiles: {
-    all: ['shared-files'] as const,
-    list: ['shared-files', 'list'] as const,
-    detail: (id: string | null) => ['shared-files', 'detail', id] as const,
-  },
   plans: {
     sourceIPs: (user: string, key: string, after?: string) =>
       ['plans', 'source-ips', user, key, ...(after === undefined ? [] : [after])] as const,

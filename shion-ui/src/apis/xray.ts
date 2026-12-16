@@ -98,6 +98,7 @@ export type VersionItem = {
  * Keep this whitelist aligned with the backend schemas/xray_dto.py EDITOR_FIELDS.
  */
 const editorFields = {
+  forbidDirectUse: 'forbid_direct_use',
   ipFilter: 'ip_filter',
   serviceName: 'service_name',
   serverName: 'server_name',

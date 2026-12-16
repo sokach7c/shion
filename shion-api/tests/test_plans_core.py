@@ -1,16 +1,20 @@
 """Offline Batch 3 tests: real SQLite transactions and isolated HTTP applications."""
 
 import asyncio
+import base64
 import itertools
 import json
+import time
 import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import unquote, urlsplit
 
 import pytest
+import yaml
 from pydantic import ValidationError
 from sqlalchemy import Table, event, select, text
 from sqlalchemy.dialects import postgresql, sqlite
@@ -38,7 +42,7 @@ from app.models import plans as models
 from app.models.subscription_links import SubscriptionLink
 from app.schemas.config import DatabaseConfig
 from app.schemas.plans import Assignment, PlanPatch, PlanPayload, ReleaseSource, Reset
-from app.schemas.subscription import SubscriptionTemplateSettings
+from app.schemas.subscription import NodeNamePreview, SubscriptionTemplateSettings
 from app.schemas.users import UserUpdate
 from app.services.identity import auth, users
 from app.services.identity.auth import AuthState
@@ -469,6 +473,60 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             ),
         )
         return pid, aid
+
+    async def test_route_only_inbound_blocks_stale_grants_and_exports_but_keeps_route_credential(self):
+        from app.services.subscription import personal, settings
+        from app.services.xray import resources
+
+        await self.assigned()
+        initial = await authorization(self.state, "10")
+        self.assertTrue(initial["entries"][0]["clients"])
+        # Model a stale grant against a newer publication with the same native config digest.
+        ref = {"kind": "inbound", "clientId": "10", "resourceId": "in1"}
+        inbound = {
+            **INBOUND,
+            "forbidDirectUse": True,
+            "security": "tls",
+            "tls": {"serverName": "", "alpn": [], "fingerprint": ""},
+            "ss": {"method": ""},
+        }
+        async with self.db.session(write=True) as session:
+            session.add(Client(id="11", name="caller", token_hash="b" * 64, token_ciphertext="unused"))
+            for cid, version, editor in [
+                ("10", 2, {"inbounds": [inbound]}),
+                ("11", 1, {"outbounds": [{"enabled": True, "target": ref}]}),
+            ]:
+                session.add(
+                    XrayVersion(
+                        client_id=cid,
+                        version=version,
+                        editor=editor,
+                        config="{}",
+                        digest="a" * 64,
+                        actor="test",
+                        description="",
+                    )
+                )
+                session.add(XrayPublication(client_id=cid, version=version, status="applied", report={}))
+        with self.assertRaises(Invalid) as caught:
+            await service.save_plan(
+                self.state, PlanPayload.model_validate({"name": "Extra", "inbounds": [{"key": "10:in1"}]})
+            )
+        self.assertEqual(caught.exception.status_code, 422)
+        compiled = await authorization(self.state, "10")
+        self.assertNotEqual(initial["revision"], compiled["revision"])
+        entry = compiled["entries"][0]
+        self.assertEqual((entry["clients"], entry["policies"]), ([], []))
+        async with self.db.session() as session:
+            target = await resources.target(
+                resources.ResourceState(self.db, self.clients, Mock()), session, "11", ref, "proxy"
+            )
+        self.assertEqual(target["proxy"]["settings"]["password"], entry["route_client"]["password"])
+        self.clients.seen["10"] = time.monotonic()
+        state = personal.SubscriptionResources(self.db, self.state, self.clients)
+        self.assertEqual((await personal.export(state, "1"))["nodes"], [])
+        self.assertEqual((await personal.editor_inbounds(state, "1"))["items"], [])
+        self.assertEqual((await settings.preview_names(self.db, "node"))["examples"], [])
 
     async def test_three_layer_limits_and_monotonic_assignment_versions(self):
         payload = PlanPayload.model_validate(
@@ -926,11 +984,45 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             self.assertEqual(usage.period_start, policy["baseline_period_start"])
             self.assertEqual(usage.state, "active")
 
+    def test_node_name_affixes_preserve_spacing_and_relay_budget(self):
+        from app.services.subscription.names import render_name, unique_name
+
+        relay = {"relay": {"id": "2", "name": "Hong Kong"}}
+        name = render_name("日本-VLESS", relay, prefix=" [Shion] ", suffix=" - VIP ")
+        self.assertEqual(name, "[Shion] 日本-VLESS·HongKong中转 - VIP")
+        self.assertEqual(unique_name(name, {name}), name + "[2]")
+        long = render_name("X" * 200, relay, prefix="[VIP] ", suffix=" !")
+        self.assertEqual(len(long), 200)
+        self.assertTrue(long.startswith("[VIP] X") and long.endswith("·HongKong中转 !"))
+        with self.assertRaises(Invalid):
+            render_name("X" * 200, {}, suffix="!")
+        for invalid in ("X" * 65, "\nname", "name\x7f"):
+            with self.assertRaises(ValidationError):
+                SubscriptionTemplateSettings(node_name_prefix=invalid)
+            with self.assertRaises(ValidationError):
+                NodeNamePreview(node_name_template="node", node_name_suffix=invalid)
+            with self.assertRaises(Invalid):
+                render_name("node", {}, prefix=invalid)
+
     async def test_subscription_export_settings_and_link_expiry(self):
         from app.services.subscription import personal, settings
 
         await self.assigned()
         state = personal.SubscriptionResources(self.db, self.state, self.clients)
+        payload = SubscriptionTemplateSettings(
+            node_name_template="日本-{{ protocol | upper }}", node_name_prefix=" [VIP] ", node_name_suffix=" - A "
+        )
+        expected = "[VIP] 日本-TROJAN - A"
+        preview = await settings.preview_names(
+            self.db, payload.node_name_template, prefix=payload.node_name_prefix, suffix=payload.node_name_suffix
+        )
+        self.assertEqual(preview["examples"][0]["names"], [expected])
+        await settings.update(self.db, payload)
+        self.clients.seen["10"] = time.monotonic()
+        editor = await personal.editor_inbounds(state, "1")
+        self.assertEqual(editor["items"][0]["name"], expected)
+        sources = await personal.export_editor_inbounds(state, "1", [editor["items"][0]["key"]])
+        self.assertEqual(yaml.safe_load(sources[0]["content"])["proxies"][0]["name"], expected)
         with patch.object(link_origin, "subscription_origin", AsyncMock(return_value="https://shion.example.com")):
             first = await personal.links(state, "1")
             second = await personal.links(state, "1")
@@ -939,16 +1031,21 @@ class PlansCoreCase(IsolatedAsyncioTestCase):
             self.assertEqual(await personal.resolve(state, token), "1")
             output = await personal.export(state, "1")
             self.assertEqual(len(output["nodes"]), 1, output)
+            self.assertEqual(output["nodes"][0]["name"], expected)
             self.assertTrue(output["nodes"][0]["link"].startswith("trojan://"))
             for target in ["base64", "clash", "singbox"]:
                 content, kind, _ = await personal.download_by_user(state, "1", target)
                 self.assertTrue(content)
                 self.assertTrue(kind)
+                if target == "base64":
+                    self.assertEqual(unquote(urlsplit(base64.b64decode(content).decode()).fragment), expected)
+                elif target == "clash":
+                    self.assertEqual(yaml.safe_load(content)["proxies"][0]["name"], expected)
             content, kind, headers = await personal.download_by_user(state, "1", "singbox", attachment=True)
             self.assertEqual(kind, "application/json")
             self.assertIn(".json", headers["content-disposition"])
             singbox = json.loads(content)
-            self.assertTrue(any(item["type"] == "trojan" for item in singbox["outbounds"]))
+            self.assertIn(expected, [item["tag"] for item in singbox["outbounds"] if item["type"] == "trojan"])
             await personal.ensure_link(state, "1", rotate=True)
             with self.assertRaises(NotFound):
                 await personal.resolve(state, token)

@@ -120,16 +120,16 @@ check_system_time() {
       synced=$val
     else
       status_out=$(timedatectl status 2>/dev/null || true)
-      if printf '%s\n' "$status_out" | grep -Eiq '(System clock|NTP) synchronized:[[:space:]]*yes'; then
+      if grep -Eiq '(System clock|NTP) synchronized:[[:space:]]*yes' <<< "$status_out"; then
         synced='yes'
-      elif printf '%s\n' "$status_out" | grep -Eiq '(System clock|NTP) synchronized:[[:space:]]*no'; then
+      elif grep -Eiq '(System clock|NTP) synchronized:[[:space:]]*no' <<< "$status_out"; then
         synced='no'
       fi
     fi
   elif command -v chronyc >/dev/null 2>&1; then
     chrony_out=$(chronyc tracking 2>/dev/null || true)
     if [[ -n $chrony_out ]]; then
-      if printf '%s\n' "$chrony_out" | grep -Eiq 'Leap status[[:space:]]*:[[:space:]]*Not synchronised|Reference ID[[:space:]]*:[[:space:]]*00000000'; then
+      if grep -Eiq 'Leap status[[:space:]]*:[[:space:]]*Not synchronised|Reference ID[[:space:]]*:[[:space:]]*00000000' <<< "$chrony_out"; then
         synced='no'
       else
         synced='yes'

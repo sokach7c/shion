@@ -420,7 +420,7 @@ export function UserTrafficDialog({
       className="max-h-[min(920px,calc(100vh-48px))]"
       icon={<IconWell icon={ChartLine} />}
       title={`用户流量${user ? ` · ${user.username}` : ''}`}
-      description="Agent 观测到的用户 × 入站流量，最长可选 7 天；与套餐计费用量分开核算。"
+      description="Agent 观测到的用户 × 入站流量，最长可选 365 天；与套餐计费用量分开核算。"
       bodyClassName="flex flex-col gap-4 pb-5 [&>*]:shrink-0"
       footer={
         <>

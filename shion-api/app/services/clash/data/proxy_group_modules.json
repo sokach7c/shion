@@ -468,6 +468,22 @@
   ]
  },
  {
+  "id": "spotify",
+  "name": "🎵 Spotify",
+  "emoji": "🎵",
+  "category": "media",
+  "description": "Spotify 音乐流媒体",
+  "groupType": "select",
+  "rules": [
+   {
+    "id": "spotify",
+    "name": "Spotify",
+    "behavior": "domain",
+    "path": "geosite/spotify.mrs"
+   }
+  ]
+ },
+ {
   "id": "streaming-west",
   "name": "📺 欧美流媒体",
   "emoji": "📺",

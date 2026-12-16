@@ -50,7 +50,7 @@ async def client_summary(db: Database, cid, range_name="24h", start=None, end=No
                 select(MetricSeries).where(MetricSeries.entity_id == cid, MetricSeries.metric_name.in_(names))
             )
         )
-        async for series, rows, _ in bucket_batches(session, identities, start_ms, end_ms, storage_step, now, policy):
+        async for series, rows in bucket_batches(session, identities, start_ms, end_ms, storage_step, now, policy):
             if not rows:
                 if not series.metric_name.startswith("probe."):
                     groups.setdefault(series.metric_name, []).append(combine([]))

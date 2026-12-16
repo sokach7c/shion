@@ -263,7 +263,7 @@ def configuration(cid, editor, active, identities, usages, routes, credential_ke
         user = grant.user
         identity = identities[grant.inbound_id]
         eid = identity.editor_id
-        if eid not in entries:
+        if eid not in entries or inbounds[eid].get("forbidDirectUse"):
             continue
         inbound, entry = inbounds[eid], entries[eid]
         usage = usages.get((user.id, identity.id))

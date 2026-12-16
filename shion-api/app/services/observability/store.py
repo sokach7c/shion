@@ -8,7 +8,7 @@ from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import InboundIdentity, User
-from app.models.metric_store import MetricLabels, MetricRollup, MetricRollupJob, MetricSeries
+from app.models.metric_store import MetricRollup, MetricRollupJob, MetricSeries
 from app.schemas.alerts import METRICS as ALERT_METRICS
 from app.services.observability import aggregate
 from app.services.observability.common import ms, split_interval, stamp
@@ -63,21 +63,9 @@ async def series_in(db: AsyncSession, cid, name, tags, cache):
     return row
 
 
-async def label_in(db: AsyncSession, labels, cache):
-    digest = identity(labels)
-    row = cache["labels"].get(digest)
-    if row is None:
-        row = MetricLabels(labels_hash=digest, labels=labels)
-        db.add(row)
-        await db.flush()
-        cache["labels"][digest] = row
-    return row.id
-
-
 async def add_sample(
     db: AsyncSession,
     series,
-    label_id,
     at,
     value,
     *,
@@ -89,26 +77,22 @@ async def add_sample(
     cache,
 ):
     bucket = at // 60000 * 60000
-    key = (series.id, label_id, bucket)
+    key = (series.id, bucket)
     row = cache["buckets"].get(key)
     if row is None:
-        row = MetricRollup(
-            series_id=series.id, label_id=label_id, resolution_ms=60000, bucket_start_ms=bucket, **aggregate.empty()
-        )
+        row = MetricRollup(series_id=series.id, resolution_ms=60000, bucket_start_ms=bucket, **aggregate.empty())
         db.add(row)
         cache["buckets"][key] = row
     if value is not None:
         row.count += 1
         row.sum += value
-        row.sum_sq += value * value
         row.min_value = min(row.min_value, value) if row.min_value is not None else value
         row.max_value = max(row.max_value, value) if row.max_value is not None else value
         timestamp = stamp(at)
         if row.first_sample_at is None or timestamp < row.first_sample_at:
-            row.first_sample_at, row.first_value = timestamp, value
+            row.first_sample_at = timestamp
         if row.last_sample_at is None or timestamp > row.last_sample_at:
-            row.last_sample_at, row.last_value = timestamp, value
-        row.digest = aggregate.digest_merge([row.digest], [value])
+            row.last_sample_at = timestamp
     row.coverage_ms = min(60000, row.coverage_ms + span)
     row.gap_count += int(gap)
     row.error_count += int(error)
@@ -140,11 +124,6 @@ async def validate_points(db: AsyncSession, cid, report, settings, probes, now):
     rounds = {}
     for point in report.points:
         spec = definition(point.name)
-        if point.labels and not (
-            (spec.group == "network" and set(point.labels) == {"interface_name"})
-            or (point.name.startswith("disk.") and set(point.labels) == {"filesystem_name"})
-        ):
-            raise ValueError("invalid_metric_labels")
         if point.name in {"probe.sent", "probe.received"} and point.status == "ok":
             rounds.setdefault((identity(point.tags), point.sampled_at), set()).add(point.name)
         if (
@@ -173,13 +152,6 @@ async def validate_points(db: AsyncSession, cid, report, settings, probes, now):
 
 async def write_report(db: AsyncSession, state, report, settings, probes, now):
     await validate_points(db, state.client_id, report, settings, probes, now)
-    label_hashes = {identity(point.labels) for point in report.points if point.labels}
-    if label_hashes:
-        recent = {digest: seen for digest, seen in (state.label_window or {}).items() if seen > now - 3600000}
-        recent.update(dict.fromkeys(label_hashes, now))
-        if len(recent) > 256:
-            raise ValueError("label_budget_exceeded")
-        state.label_window = recent
     policy = await load_policy(db)
     # 预算只计本次实际新增的原始序列及其派生 delta 序列（已存在的组合不重复计数）。
     created = set()
@@ -208,17 +180,8 @@ async def write_report(db: AsyncSession, state, report, settings, probes, now):
     )
     if (count or 0) + len(created) > 65536:
         raise ValueError("series_budget_exceeded")
-    labels = (
-        list(
-            await db.scalars(
-                select(MetricLabels).where(MetricLabels.labels_hash.in_({identity(p.labels) for p in report.points}))
-            )
-        )
-        if report.points
-        else []
-    )
     buckets, jobs = [], []
-    series_ids = [row.id for row in existing]
+    series_ids = [row.id for row in existing if days(policy, row.metric_name)]
     for offset in range(0, len(series_ids), 400):
         selected = series_ids[offset : offset + 400]
         buckets.extend(
@@ -234,8 +197,7 @@ async def write_report(db: AsyncSession, state, report, settings, probes, now):
     # Transaction-local identity maps avoid one SQL query per point; nothing survives a report.
     cache = {
         "series": {(r.metric_name, r.tags_hash): r for r in existing},
-        "labels": {r.labels_hash: r for r in labels},
-        "buckets": {(r.series_id, r.label_id, r.bucket_start_ms): r for r in buckets},
+        "buckets": {(r.series_id, r.bucket_start_ms): r for r in buckets},
         "jobs": {(r.series_id, r.resolution_ms, r.bucket_start_ms) for r in jobs},
     }
     with localcontext() as ctx:
@@ -246,9 +208,8 @@ async def write_report(db: AsyncSession, state, report, settings, probes, now):
             at = ms(point.sampled_at)
             if row.sampled_at and at <= ms(row.sampled_at):
                 continue
-            label_id = await label_in(db, point.labels, cache)
             value = Decimal(point.value) if point.value is not None else None
-            if point.name in ALERT_METRICS:
+            if point.name in ALERT_METRICS or point.name in {"probe.sent", "probe.received"}:
                 samples = [entry for entry in row.alert_samples or [] if entry[0] >= at - 90000]
                 samples.append([at, point.value])
                 row.alert_samples = samples[-128:]
@@ -283,7 +244,7 @@ async def write_report(db: AsyncSession, state, report, settings, probes, now):
                     value - row.counter_value if valid and value is not None and row.counter_value is not None else None
                 )
                 delta = await series_in(db, state.client_id, spec.delta_name, point.tags, cache)
-                delta.latest_value, delta.sampled_at, delta.label_id = amount, stamp(at), label_id
+                delta.latest_value, delta.sampled_at = amount, stamp(at)
                 delta.status = "ok" if valid else "unavailable"
                 if amount is not None:
                     row.display_value += amount
@@ -297,7 +258,6 @@ async def write_report(db: AsyncSession, state, report, settings, probes, now):
                         await add_sample(
                             db,
                             delta,
-                            label_id,
                             min(at, bucket + 60000) - 1 if span else at,
                             Decimal(part) if part is not None else None,
                             span=span,
@@ -309,10 +269,8 @@ async def write_report(db: AsyncSession, state, report, settings, probes, now):
                         )
                 row.counter_value, row.counter_epoch, row.monotonic_ms = value, point.counter_epoch, point.monotonic_ms
             if days(policy, point.name):
-                await add_sample(
-                    db, row, label_id, at, value, gap=gap, error=point.status != "ok", reset=reset, cache=cache
-                )
-            row.latest_value, row.sampled_at, row.label_id, row.status = value, stamp(at), label_id, point.status
+                await add_sample(db, row, at, value, gap=gap, error=point.status != "ok", reset=reset, cache=cache)
+            row.latest_value, row.sampled_at, row.status = value, stamp(at), point.status
         groups = dict(state.group_status)
         for key, reading in report.group_status.items():
             previous = groups.get(key)

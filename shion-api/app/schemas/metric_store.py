@@ -17,7 +17,6 @@ class StrictModel(BaseModel):
 class MetricPoint(StrictModel):
     name: str = Field(min_length=1, max_length=191)
     tags: dict[str, str] = Field(default_factory=dict, max_length=16)
-    labels: dict[str, str] = Field(default_factory=dict, max_length=16)
     sampled_at: AwareDatetime
     status: Literal["ok", "unavailable", "error", "unsupported", "disabled"]
     value: str | None = Field(default=None, pattern=r"^-?(0|[1-9][0-9]{0,37})(\.[0-9]{1,6})?$")
@@ -31,8 +30,6 @@ class MetricPoint(StrictModel):
             raise ValueError("valid samples require a value; failed samples must not contain one")
         if self.value is not None and not Decimal(self.value).is_finite():
             raise ValueError("nonfinite value")
-        if any(not key or len(key) > 64 or len(value) > 256 for key, value in self.labels.items()):
-            raise ValueError("invalid labels")
 
         validate_tags(self.name, self.tags)
         spec = definition(self.name)

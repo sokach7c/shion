@@ -94,6 +94,13 @@ async def validate_drafts(db: AsyncSession, replacements, *, previous=None, publ
     for cid, editor in replacements.items():
         before = previous[cid].editor if cid in previous else {}
         validate_local(editor)
+        forbidden = {item["id"] for item in editor.get("inbounds", []) if item.get("forbidDirectUse")}
+        if forbidden:
+            plans = await inbound_plan_usages(db, cid, forbidden)
+            if plans:
+                raise Conflict(
+                    "入站仍被套餐引用，无法禁止直接使用；" + "；".join(f"套餐 {plan['name']}" for plan in plans)
+                )
         after_forwards = relays.by_id(editor)
         await relays.protect_removal(
             db,

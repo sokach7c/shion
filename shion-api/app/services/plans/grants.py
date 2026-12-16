@@ -161,6 +161,8 @@ async def write_plan(session: AsyncSession, row, values):
         inbound = next((i for i in version.editor["inbounds"] if i["id"] == eid), None) if version else None
         if not inbound or inbound["protocol"] not in PROTOCOLS:
             raise Invalid("入站不存在或不支持用户授权")
+        if inbound.get("forbidDirectUse"):
+            raise Invalid("该入站已禁止直接使用，不能在套餐中选择")
         identity = await session.scalar(
             select(InboundIdentity).where(InboundIdentity.client_id == cid, InboundIdentity.editor_id == eid)
         )

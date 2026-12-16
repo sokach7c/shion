@@ -38,7 +38,7 @@ async def inbounds(
     now = int(time.time() * 1000)
     async with db.session() as session:
         policy = await load_policy(session)
-        # Include the active bucket for presets, or resolve explicit [start, end) capped at 7 days.
+        # Include the active bucket for presets, or resolve explicit [start, end) capped at 365 days.
         start_ms, end_ms, step, _ = resolve_window(range_name, start, end, now_ms=now, storage=policy[0])
         if uid and await session.get(User, uid) is None:
             raise NotFound("用户不存在")
@@ -117,7 +117,7 @@ async def inbounds(
         storage_step = storage_resolution(step)
         accumulated = {}
         identities = list(await session.scalars(statement))
-        async for series, rows, _ in bucket_batches(session, identities, start_ms, end_ms, storage_step, now, policy):
+        async for series, rows in bucket_batches(session, identities, start_ms, end_ms, storage_step, now, policy):
             key = (series.entity_id, series.tags["object_id"], series.tags["user_id"])
             stats = combine(rows)
             accumulated.setdefault(key, {})[series.metric_name.split(".")[-2]] = stats

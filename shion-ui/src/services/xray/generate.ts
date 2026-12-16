@@ -59,9 +59,11 @@ export function inboundOptions(client: ClientAsset, state: XrayVersionState): In
     enabled: inbound.enable,
     serverEnabled: client.enabled,
     online: client.status === 'pending' ? null : state.online,
-    authError: supportsPlanAuthorization(inbound.protocol)
-      ? ''
-      : `${protocolLabels[inbound.protocol]} 不支持按用户授权`,
+    authError: inbound.forbidDirectUse
+      ? '已禁止直接使用'
+      : supportsPlanAuthorization(inbound.protocol)
+        ? ''
+        : `${protocolLabels[inbound.protocol]} 不支持按用户授权`,
     sync: state.latest === state.runningVersion ? 'applied' : state.online ? 'pending' : 'blocked',
   }));
 }

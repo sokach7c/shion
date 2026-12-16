@@ -273,4 +273,8 @@ async def save_user_subscription_settings(database: DatabaseDep, payload: Subscr
 
 @router.post("/settings/user-subscription/node-name-preview", response_model=ApiResponse[NodeNamePreviewResult])
 async def preview_subscription_node_names(database: DatabaseDep, payload: NodeNamePreview):
-    return ok(await subscription_settings.preview_names(database, payload.node_name_template))
+    return ok(
+        await subscription_settings.preview_names(
+            database, payload.node_name_template, prefix=payload.node_name_prefix, suffix=payload.node_name_suffix
+        )
+    )

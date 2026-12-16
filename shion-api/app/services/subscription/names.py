@@ -170,7 +170,18 @@ def compile_template(source: str):
         raise Invalid("节点名称模板无法编译") from None
 
 
-def render_name(source: str, context: dict) -> str:
+def valid_affix(value: str) -> bool:
+    return len(value) <= 64 and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+
+
+def validate_affixes(prefix: str, suffix: str) -> None:
+    if not valid_affix(prefix) or not valid_affix(suffix):
+        raise Invalid("节点名称前后缀各限 64 字符，不能包含换行或控制字符")
+
+
+def render_name(source: str, context: dict, *, prefix: str = "", suffix: str = "") -> str:
+    validate_affixes(prefix, suffix)
+    prefix, suffix = prefix.lstrip(), suffix.rstrip()
     try:
         parts, size = [], 0
         template, uses_relay = compile_template(source)
@@ -179,13 +190,19 @@ def render_name(source: str, context: dict) -> str:
             if size > 1024:
                 raise Invalid("节点名称渲染结果过长")
             parts.append(part)
-        result = "".join(parts).strip()
-        if not result or len(result) > 200:
+        base = "".join(parts).strip()
+        if not base or len(base) > 200:
             raise Invalid("节点名称渲染结果须为 1–200 字符，请精简模板")
         relay = context.get("relay")
         if relay and relay["id"] and not uses_relay:
-            suffix = f"·{compact(relay['name'])}中转"
-            result = result[: 200 - len(suffix)] + suffix
+            budget = 200 - len(prefix) - len(suffix)
+            # Leave one character for the base even with two full-length affixes.
+            relay_name = compact(relay["name"])[: budget - len("·中转") - 1]
+            marker = f"·{relay_name}中转"
+            base = base[: budget - len(marker)] + marker
+        result = f"{prefix}{base}{suffix}".strip()
+        if len(result) > 200:
+            raise Invalid("节点名称含前后缀后不能超过 200 字符")
         if any(ord(char) < 32 or ord(char) == 127 for char in result):
             raise Invalid("节点名称不能包含换行或控制字符，请使用 Jinja 空白控制语法")
         return result

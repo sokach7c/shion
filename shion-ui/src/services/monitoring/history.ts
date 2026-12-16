@@ -9,14 +9,15 @@ import type {
 import type { ChartRow } from '@/components/charts/charts';
 import { type HistoryColumn, type HistoryMeasure, historyValue, metricRows } from '@/services/monitoring/model';
 
-export const MAX_MONITORING_RANGE_MS = 7 * 86_400_000;
+export const MAX_MONITORING_RANGE_MS = 365 * 86_400_000;
 
 export const ranges = [
   { value: '1h', label: '1 小时', fullLabel: '近 1 小时', ms: 3_600_000 },
   { value: '6h', label: '6 小时', fullLabel: '近 6 小时', ms: 6 * 3_600_000 },
   { value: '24h', label: '24 小时', fullLabel: '近 24 小时', ms: 86_400_000 },
   { value: '3d', label: '3 天', fullLabel: '近 3 天', ms: 3 * 86_400_000 },
-  { value: '7d', label: '7 天', fullLabel: '近 7 天', ms: MAX_MONITORING_RANGE_MS },
+  { value: '7d', label: '7 天', fullLabel: '近 7 天', ms: 7 * 86_400_000 },
+  { value: '30d', label: '30 天', fullLabel: '近 30 天', ms: 30 * 86_400_000 },
 ] as const;
 
 export const rangeLabel = (range: MonitoringRange) => ranges.find((item) => item.value === range)?.label ?? range;
@@ -53,7 +54,7 @@ function windowSpanMs(window: MonitoringWindow) {
   return Number.isFinite(span) && span > 0 ? span : 86_400_000;
 }
 
-/** 解析 URL 参数中的时间窗口；非法或超出 7 天时回退到默认预设。 */
+/** 解析 URL 参数中的时间窗口；非法或超出允许跨度时回退到默认预设。 */
 export function parseWindowParams(params: URLSearchParams, fallback: MonitoringRange = '1h'): MonitoringWindow {
   const start = params.get('start');
   const end = params.get('end');

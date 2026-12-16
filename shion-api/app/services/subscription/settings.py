@@ -18,6 +18,7 @@ from app.services.subscription.names import (
     context_for,
     render_name,
     unique_name,
+    validate_affixes,
 )
 
 BUILTIN_TEMPLATES = TEMPLATE_TYPES
@@ -79,13 +80,15 @@ async def get(database: Database):
 
 
 async def update(database: Database, payload: SubscriptionTemplateSettings):
+    validate_affixes(payload.node_name_prefix, payload.node_name_suffix)
     compile_template(payload.node_name_template)
     await _system_settings.write_setting(database, SETTINGS_KEY, payload)
     return await get(database)
 
 
-async def preview_names(database: Database, source: str):
+async def preview_names(database: Database, source: str, *, prefix: str = "", suffix: str = ""):
     """Preview up to three real published inbounds without deriving any credentials."""
+    validate_affixes(prefix, suffix)
     compile_template(source)
     examples, warnings = [], []
     used = {"DIRECT", "REJECT", *(module["name"] for module in TEMPLATE_DATA["modules"])}
@@ -94,7 +97,7 @@ async def preview_names(database: Database, source: str):
         count = 0
         for client, _, version in endpoints.values():
             for inbound in version.editor.get("inbounds", []):
-                if not inbound.get("enable"):
+                if not inbound.get("enable") or inbound.get("forbidDirectUse"):
                     continue
                 host = client_host(client)
                 if not host:
@@ -105,7 +108,12 @@ async def preview_names(database: Database, source: str):
                         "source": f"{client.name}[{inbound['tag']}]",
                         "entry": "直连",
                         "names": [
-                            unique_name(render_name(source, context_for(client, inbound, host, protocol)), used)
+                            unique_name(
+                                render_name(
+                                    source, context_for(client, inbound, host, protocol), prefix=prefix, suffix=suffix
+                                ),
+                                used,
+                            )
                             for protocol in export_protocols(inbound)
                         ],
                     }

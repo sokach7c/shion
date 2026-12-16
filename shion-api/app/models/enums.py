@@ -88,7 +88,9 @@ class PublicationStatus(StrEnum):
 
 class AlertOperator(StrEnum):
     GT = "gt"
+    GTE = "gte"
     LT = "lt"
+    LTE = "lte"
 
 
 class AlertStateStatus(StrEnum):

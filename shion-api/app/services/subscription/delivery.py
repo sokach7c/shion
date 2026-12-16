@@ -92,12 +92,15 @@ async def effective_grants(session, user, *, for_editor=False):
 
 
 def append_endpoint(
-    result, used_names, template, key, client, inbound, credential, host, *, port=None, relay=None, sni_fallback=None
+    result, used_names, settings, key, client, inbound, credential, host, *, port=None, relay=None, sni_fallback=None
 ):
     names = {}
     for protocol in export_protocols(inbound):
         context = context_for(client, inbound, host, protocol, port=port, relay=relay)
-        names[protocol] = unique_name(render_name(template, context), used_names)
+        name = render_name(
+            settings.node_name_template, context, prefix=settings.node_name_prefix, suffix=settings.node_name_suffix
+        )
+        names[protocol] = unique_name(name, used_names)
     links = share_links(inbound, credential, host, names, port=port, sni_fallback=sni_fallback)
     nodes = [
         {"key": f"{key}:{protocol}", "name": title, "protocol": protocol, "link": link}
@@ -140,7 +143,7 @@ async def generate(plans, clients, session, user, assignment, *, require_availab
     forwards = {cid: relays.by_id(endpoints[cid][2].editor) for cid in relay_clients if cid in endpoints}
     relay_warnings = []
 
-    name_template = (await read_in(session)).node_name_template
+    settings = await read_in(session)
     used_names = {"DIRECT", "REJECT", *(module["name"] for module in TEMPLATE_DATA["modules"])}
     for grant, identity in pairs:
         key = f"{identity.client_id}:{identity.editor_id}"
@@ -153,7 +156,7 @@ async def generate(plans, clients, session, user, assignment, *, require_availab
         if not client or not publication or not inbound:
             result["warnings"].append(f"{name}：缺少已发布的节点配置，无法导出。")
             continue
-        if not client.enabled or not inbound.get("enable"):
+        if not client.enabled or not inbound.get("enable") or inbound.get("forbidDirectUse"):
             continue
         if require_available and (not _clients_service.is_online(clients, client) or publication.status != "applied"):
             result["warnings"].append(f"{name}：节点停用、离线或配置尚未发布，暂不导出。")
@@ -164,7 +167,7 @@ async def generate(plans, clients, session, user, assignment, *, require_availab
             continue
         try:
             selected = _plans_service.get_client(plans.credential_key, grant, identity, inbound)
-            append_endpoint(result, used_names, name_template, key, client, inbound, selected, host)
+            append_endpoint(result, used_names, settings, key, client, inbound, selected, host)
         except (KeyError, ValueError, TypeError):
             result["warnings"].append(f"{name}：当前协议或传输配置无法导出分享链接。")
             continue
@@ -187,7 +190,7 @@ async def generate(plans, clients, session, user, assignment, *, require_availab
                 append_endpoint(
                     result,
                     used_names,
-                    name_template,
+                    settings,
                     f"{key}:relay:{cid}:{fid}",
                     client,
                     inbound,

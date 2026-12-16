@@ -8,7 +8,7 @@ from functools import lru_cache
 from jinja2 import StrictUndefined, TemplateError, TemplateSyntaxError, nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-from app.services.observability.registry import definition
+from app.services.observability.registry import alert_definition
 from app.services.system.notifications import message_text
 
 VARIABLES = {
@@ -178,7 +178,7 @@ def value_display(metric: str, value: str | None) -> str:
     number = Decimal(value)
     if metric == "offline":
         return "在线" if number == 0 else "离线"
-    unit = definition(metric).unit
+    unit = alert_definition(metric).unit
     if unit == "%":
         return f"{number:.1f}%"
     if unit in {"bytes", "bytes/s"}:
@@ -209,9 +209,11 @@ def condition_display(metric: str, condition: str) -> str:
     seconds = int(duration.removesuffix("s"))
     if metric == "offline":
         return f"持续 {duration_display(seconds)}"
-    symbol = {"gt": ">", "lt": "<"}[operator]
+    symbol = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[operator]
     threshold_display = (
-        number_text(Decimal(threshold)) + "%" if definition(metric).unit == "%" else value_display(metric, threshold)
+        number_text(Decimal(threshold)) + "%"
+        if alert_definition(metric).unit == "%"
+        else value_display(metric, threshold)
     )
     return f"{symbol} {threshold_display}" + (f" 持续 {duration_display(seconds)}" if seconds else "")
 

@@ -1,9 +1,10 @@
 import { afterEach, expect, it } from 'vitest';
 import { editorFromDto, editorToDto, type XrayVersionState } from '@/apis/xray';
 import { queryClient } from '@/lib/query-client';
+import type { ClientAsset } from '@/services/clients/model';
 import { cleanFilter } from '@/services/plans/model';
 import { listenerConflict } from '@/services/xray/diff';
-import { buildOutbound, generateConfig } from '@/services/xray/generate';
+import { buildOutbound, generateConfig, inboundOptions } from '@/services/xray/generate';
 import {
   createInbound,
   createOutbound,
@@ -45,6 +46,24 @@ it('defaults historical and new inbounds to off and validates source filters', (
   inbound.ipFilter = { mode: 'deny', entries: Array(257).fill('geoip:cn') };
   expect(validateInbound(inbound, [])).toMatchObject({ field: 'ipFilter', message: expect.stringContaining('256') });
   expect(cleanFilter({ mode: 'off', entries: ['geoip:cn'] })).toEqual({ mode: 'off', entries: [] });
+});
+
+it('preserves route-only inbounds in drafts and excludes them from plan selection', () => {
+  const inbound = createInbound('vmess', [], false);
+  inbound.port = 443;
+  expect(inbound.forbidDirectUse).toBe(false);
+  delete inbound.forbidDirectUse;
+  expect(userAuthorizedInbound(inbound).forbidDirectUse).toBe(false);
+  const editor = { ...defaultXrayConfig(), inbounds: [{ ...inbound, forbidDirectUse: true }] };
+  const dto = editorToDto(editor);
+  expect(dto.inbounds[0].forbid_direct_use).toBe(true);
+  const saved = editorFromDto(dto);
+  expect(userAuthorizedInbound(saved.inbounds[0]).forbidDirectUse).toBe(true);
+  const client = { id: '1', name: 'Tokyo', enabled: true, domain: 'example.org' } as ClientAsset;
+  const [option] = inboundOptions(client, { ...baseline(1), editor: saved });
+  expect(option.enabled).toBe(true);
+  expect(option.authError).toBeTruthy();
+  expect(generateConfig(saved).json.inbounds).toEqual(generateConfig({ ...editor, inbounds: [inbound] }).json.inbounds);
 });
 
 it('round-trips mixed inbound source entries through the editor DTO', () => {

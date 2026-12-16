@@ -25,9 +25,9 @@ from app.services.clash.builder.rules import (
 # Clash 客户端中的分组排列顺序
 PROXY_GROUP_ORDER = [
     "select", "auto", "ad", "ai", "gemini", "anthropic", "chatgpt", "grok", "youtube", "google", "microsoft",
-    "apple", "telegram", "twitter", "meta", "discord", "social-other", "netflix", "disney", "streaming-west",
-    "streaming-asia", "steam", "gaming-pc", "gaming-console", "github", "cloud", "dev-tools", "storage",
-    "payment", "crypto", "google-scholar", "education", "news", "shopping", "adult", "private", "cn",
+    "apple", "telegram", "twitter", "meta", "discord", "social-other", "netflix", "disney", "spotify",
+    "streaming-west", "streaming-asia", "steam", "gaming-pc", "gaming-console", "github", "cloud", "dev-tools",
+    "storage", "payment", "crypto", "google-scholar", "education", "news", "shopping", "adult", "private", "cn",
     "global", "final",
 ]  # fmt: skip
 

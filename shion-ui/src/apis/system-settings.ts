@@ -29,19 +29,7 @@ export type StorageUpdate = Omit<StorageSettings, 'access_key_configured' | 'sec
  */
 export type ClientLocation = Dto<'GeoLocation'>;
 
-export type UserSubscriptionSettings = {
-  template: string;
-  templates: string[];
-  link_minutes: number;
-  node_name_template: string;
-  node_name_default_template: string;
-  node_name_variables: Record<string, string>;
-};
-
-export type NodeNamePreview = {
-  examples: { source: string; entry: string; names: string[] }[];
-  warnings: string[];
-};
+export type UserSubscriptionSettings = Dto<'SubscriptionSettingsView'>;
 
 export type NotificationPolicy = {
   notifications_enabled: boolean;
@@ -117,16 +105,12 @@ export function getUserSubscriptionSettingsApi(signal?: AbortSignal) {
   return requestClient.get<UserSubscriptionSettings>('/settings/user-subscription', undefined, { signal });
 }
 
-export function saveUserSubscriptionSettingsApi(
-  data: Pick<UserSubscriptionSettings, 'template' | 'link_minutes' | 'node_name_template'>,
-) {
+export function saveUserSubscriptionSettingsApi(data: Dto<'SubscriptionTemplateSettings'>) {
   return requestClient.put<UserSubscriptionSettings>('/settings/user-subscription', data);
 }
 
-export function previewSubscriptionNodeNamesApi(nodeNameTemplate: string) {
-  return requestClient.post<NodeNamePreview>('/settings/user-subscription/node-name-preview', {
-    node_name_template: nodeNameTemplate,
-  });
+export function previewSubscriptionNodeNamesApi(data: Dto<'NodeNamePreview'>) {
+  return requestClient.post<Dto<'NodeNamePreviewResult'>>('/settings/user-subscription/node-name-preview', data);
 }
 
 export function getNotificationSettingsApi(signal?: AbortSignal) {

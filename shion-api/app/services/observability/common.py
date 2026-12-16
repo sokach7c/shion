@@ -9,7 +9,7 @@ from app.models.storage_types import parse_utc, utc_timestamp
 
 DAY = 86400000
 HOUR = 3600000
-MAX_RANGE_MS = 7 * DAY
+MAX_RANGE_MS = 365 * DAY
 STORAGE_STEPS = (60000, 300000, HOUR, DAY)
 QUERY_STEPS = (60000, 300000, 900000, 1800000, HOUR, 2 * HOUR, 4 * HOUR, DAY)
 RANGES = {
@@ -18,6 +18,7 @@ RANGES = {
     "24h": (DAY, 900000),
     "3d": (3 * DAY, HOUR),
     "7d": (7 * DAY, 2 * HOUR),
+    "30d": (30 * DAY, 4 * HOUR),
 }
 
 
@@ -27,7 +28,7 @@ def storage_resolution(step: int) -> int:
 
 
 def choose_step(span_ms: int) -> int:
-    """Pick an adaptive chart bucket window so 1h–7d ranges stay around 48–96 points."""
+    """Pick a chart resolution before applying storage retention limits."""
     if span_ms <= 90 * 60000:
         return 60000
     if span_ms <= 8 * HOUR:
@@ -38,7 +39,11 @@ def choose_step(span_ms: int) -> int:
         return 1800000
     if span_ms <= 4 * DAY:
         return HOUR
-    return 2 * HOUR
+    if span_ms <= 7 * DAY:
+        return 2 * HOUR
+    if span_ms <= 30 * DAY:
+        return 4 * HOUR
+    return DAY
 
 
 def ms(value):
@@ -52,7 +57,7 @@ def stamp(value):
 
 
 def resolve_window(range_name, start=None, end=None, *, now_ms=None, storage=None, min_step=0):
-    """Resolve preset or custom [start, end) window capped at 7 days.
+    """Resolve preset or custom [start, end) window capped at 365 days.
 
     Returns `(start_ms, end_ms, step_ms, range_label)`.
     """
@@ -67,7 +72,7 @@ def resolve_window(range_name, start=None, end=None, *, now_ms=None, storage=Non
             raise Invalid("查询结束时间不能位于未来")
         span = end_ms - start_ms
         if span > MAX_RANGE_MS:
-            raise Invalid("时间范围最多 7 天")
+            raise Invalid("时间范围最多 365 天")
         step = choose_step(span)
         range_name = "custom"
     else:

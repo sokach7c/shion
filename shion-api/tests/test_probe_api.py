@@ -226,6 +226,13 @@ class ConsoleAPITests(MonitoringCase):
                         self.assertEqual(set(response.json()), {"data"})
                 sampling = (await http.get("/settings/monitoring")).json()["data"]
                 policy = (await http.get("/settings/monitoring/storage")).json()["data"]
+                invalid_policy = {
+                    **policy,
+                    "metrics": {**policy["metrics"], "overrides": {"network.rx.total": {"retention_days": 5}}},
+                }
+                response = await http.put("/settings/monitoring/storage", json=invalid_policy)
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.json()["error_code"], "invalid_metric_retention")
                 for url, payload in [
                     ("/settings/monitoring", sampling),
                     ("/settings/monitoring/storage", policy),
@@ -236,18 +243,26 @@ class ConsoleAPITests(MonitoringCase):
                 config = await self.dispatch("sync")
                 self.revision = config["config_revision"]
                 await self.report([])
+                query = {
+                    "client_ids": ["1"],
+                    "names": ["network.rx.total"],
+                    "start": self.at.isoformat(),
+                    "end": datetime.now(UTC).isoformat(),
+                }
+                response = await http.post("/monitoring/query", json=query)
+                self.assertEqual(response.status_code, 200, response.text)
+                history = response.json()["data"]
+                self.assertEqual(history["items"], [])
+                self.assertEqual(history["availability"][0]["reason"], "retention_disabled")
+                query.update(names=["cpu.usage", "network.rx.delta"], aggregations=["sum"])
+                response = await http.post("/monitoring/query", json=query)
+                points = {p["name"]: p for p in response.json()["data"]["items"]}
+                self.assertEqual(points["cpu.usage"]["sum"], "90")
+                self.assertIsNone(points["network.rx.delta"]["sum"])
+                self.assertNotIn("avg", points["cpu.usage"])
                 bodies = [
                     ("/monitoring/clients/latest", {"client_ids": ["1"]}),
                     ("/monitoring/clients/traffic", {"client_ids": ["1"]}),
-                    (
-                        "/monitoring/query",
-                        {
-                            "client_ids": ["1"],
-                            "names": ["network.rx.total"],
-                            "start": self.at.isoformat(),
-                            "end": datetime.now(UTC).isoformat(),
-                        },
-                    ),
                     ("/monitoring/clients/1/display-reset", None),
                     ("/clients/1/xray/metrics/display-reset", {"scope": "inbound", "object_id": "102"}),
                     ("/alerts/templates/preview", {"templates": {}, "phase": "trigger"}),

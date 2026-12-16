@@ -2,10 +2,11 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.links import SubscriptionFormat
 from app.schemas.plans import AssignmentView, PlanView
+from app.services.subscription.names import valid_affix
 
 
 class SubscriptionNode(BaseModel):
@@ -26,14 +27,26 @@ class SubscriptionLinks(BaseModel):
     public_url_configured: bool
 
 
-class SubscriptionTemplateSettings(BaseModel):
+class NodeNameAffixes(BaseModel):
+    node_name_prefix: str = Field(default="", max_length=64)
+    node_name_suffix: str = Field(default="", max_length=64)
+
+    @field_validator("node_name_prefix", "node_name_suffix")
+    @classmethod
+    def validate_affix(cls, value: str) -> str:
+        if not valid_affix(value):
+            raise ValueError("节点名称前后缀不能包含换行或控制字符")
+        return value
+
+
+class SubscriptionTemplateSettings(NodeNameAffixes):
     model_config = ConfigDict(extra="forbid")
     template: Literal["minimal", "standard", "personal", "full"] = "personal"
     node_name_template: str = Field(default="", max_length=4000)
     link_minutes: int = Field(default=30, ge=0, le=525600, strict=True)
 
 
-class NodeNamePreview(BaseModel):
+class NodeNamePreview(NodeNameAffixes):
     node_name_template: str = Field(min_length=1, max_length=4000)
 
 

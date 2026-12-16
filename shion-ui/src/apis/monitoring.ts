@@ -16,28 +16,7 @@ export type LatestMetric = {
   value_at: string | null;
 };
 
-export type MetricPoint = {
-  series_id: string;
-  client_id: string;
-  name: string;
-  tags: MetricTags;
-  time: string;
-  resolution_ms: number;
-  count: string;
-  avg?: string | null;
-  sum?: string | null;
-  min?: string | null;
-  max?: string | null;
-  last?: string | null;
-  quality: 'collecting' | 'partial' | 'error' | 'complete';
-  incomplete: boolean;
-  provisional: boolean;
-  coverage_ms: number;
-  estimated: boolean;
-  gap_count: string;
-  reset_count: string;
-  error_count: string;
-};
+export type MetricPoint = Dto<'HistoryPoint'>;
 
 export type MetricHistory = Dto<'MetricHistory'>;
 
@@ -133,7 +112,7 @@ export function saveNetworkProbeSettingsApi(body: Pick<ProbeSettings, 'province'
   return requestClient.put<ProbeSettings>('/settings/monitoring/probes', body);
 }
 
-export type MonitoringRange = '1h' | '6h' | '24h' | '3d' | '7d';
+export type MonitoringRange = Exclude<Dto<'ClientSummary'>['range'], 'custom'>;
 export type MonitoringWindow =
   { kind: 'preset'; range: MonitoringRange } | { kind: 'custom'; start: string; end: string };
 

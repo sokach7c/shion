@@ -42,6 +42,8 @@ async def load_policy(db):
 
 
 def days(policy, name):
+    if METRICS[name].kind == "counter":
+        return 0
     storage, metrics = policy
     override = metrics.overrides.get(name)
     return (
@@ -144,6 +146,8 @@ async def storage_settings(db: Database):
 async def update_storage_settings(db: Database, payload):
     if set(payload.metrics.overrides) - METRICS.keys():
         raise Invalid("包含未知指标", code="unknown_metric")
+    if any(METRICS[name].kind == "counter" for name in payload.metrics.overrides):
+        raise Invalid("累计计数器仅保留实时值，请为对应增量设置保留期限", code="invalid_metric_retention")
     async with db.session(write=True, lock_key="monitoring") as session:
         previous, metrics = await load_policy(session)
         if payload.storage.revision != previous.revision or payload.metrics.revision != metrics.revision:

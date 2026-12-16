@@ -6,10 +6,12 @@ from sqlalchemy import CursorResult, delete, exists, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import Database
+from app.models import User
 from app.models.base import utc_now
-from app.models.metric_store import MetricLabels, MetricMaintenanceState, MetricRollup, MetricRollupJob, MetricSeries
+from app.models.metric_store import MetricMaintenanceState, MetricRollup, MetricRollupJob, MetricSeries
 from app.services.observability.aggregate import combine
-from app.services.observability.settings import STEPS, load_policy, windows
+from app.services.observability.common import stamp
+from app.services.observability.settings import STEPS, load_policy, probes_in, windows
 from app.services.observability.store import dirty_parent
 
 
@@ -38,18 +40,15 @@ async def materialize(db: AsyncSession, job):
             )
         )
     )
-    groups = {}
-    for row in rows:
-        groups.setdefault(row.label_id, []).append(row)
     await db.execute(
         delete(MetricRollup).where(
             MetricRollup.series_id == sid, MetricRollup.resolution_ms == step, MetricRollup.bucket_start_ms == start
         )
     )
-    for label, children in groups.items():
-        values = combine(children)
+    if rows:
+        values = combine(rows)
         values["coverage_ms"] = min(step, values["coverage_ms"])
-        db.add(MetricRollup(series_id=sid, label_id=label, resolution_ms=step, bucket_start_ms=start, **values))
+        db.add(MetricRollup(series_id=sid, resolution_ms=step, bucket_start_ms=start, **values))
     await dirty_parent(db, sid, step, start)
     await db.delete(job)
     return True
@@ -74,6 +73,39 @@ async def maintain(db: Database):
     while time.monotonic() < deadline:
         if not await cleanup_batch(db):
             break
+
+
+async def retire_series(session: AsyncSession, series: list[MetricSeries], now: int):
+    # Allow three maximum probe intervals, including the ten-minute report replay window.
+    cutoff = stamp(now - 900_000)
+    probes = {}
+    users = {}
+    for item in series:
+        if (item.sampled_at or item.created_at) >= cutoff:
+            continue
+        if item.metric_name.startswith("probe.") and item.tags.get("target_revision"):
+            probes[item.id] = item.tags["target_revision"]
+        elif item.metric_name.startswith("xray.user_inbound.") and item.tags.get("user_id"):
+            users[item.id] = item.tags["user_id"]
+
+    retired = []
+    if probes:
+        current = (await probes_in(session))["revision"]
+        if current is not None:
+            retired.extend(sid for sid, revision in probes.items() if revision != current)
+    if users:
+        live = set(await session.scalars(select(User.id).where(User.id.in_(set(users.values())))))
+        retired.extend(sid for sid, uid in users.items() if uid not in live)
+    if retired:
+        await session.execute(
+            delete(MetricSeries)
+            .where(
+                MetricSeries.id.in_(retired),
+                ~exists(select(MetricRollup.series_id).where(MetricRollup.series_id == MetricSeries.id)),
+                ~exists(select(MetricRollupJob.series_id).where(MetricRollupJob.series_id == MetricSeries.id)),
+            )
+            .execution_options(synchronize_session=False)
+        )
 
 
 async def cleanup_batch(db: Database):
@@ -103,7 +135,6 @@ async def cleanup_batch(db: Database):
                 expired = (
                     select(MetricRollup.bucket_start_ms)
                     .where(*scope, true() if keep == 0 else MetricRollup.bucket_start_ms + step <= now - keep)
-                    .distinct()
                     .order_by(MetricRollup.bucket_start_ms)
                     .limit(batch_size)
                 )
@@ -113,20 +144,12 @@ async def cleanup_batch(db: Database):
                     .execution_options(synchronize_session=False)
                 )
                 backlog |= isinstance(removed, CursorResult) and removed.rowcount >= batch_size
+        await retire_series(session, series, now)
         progress.cursor = {
             "series_id": series[-1].id if len(series) == 32 else None,
             "batch_size": min(4096, batch_size * 2) if backlog else max(256, batch_size // 2),
         }
         progress.completed_at = utc_now()
-        unused = (
-            select(MetricLabels.id)
-            .where(
-                ~exists(select(MetricSeries.id).where(MetricSeries.label_id == MetricLabels.id)),
-                ~exists(select(MetricRollup.series_id).where(MetricRollup.label_id == MetricLabels.id)),
-            )
-            .limit(batch_size)
-        )
-        await session.execute(delete(MetricLabels).where(MetricLabels.id.in_(unused)))
         return backlog or len(series) == 32
 
 

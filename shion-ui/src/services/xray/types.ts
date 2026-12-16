@@ -72,6 +72,7 @@ export type Account = { key: string; user: string; pass: string };
 
 export type XrayInbound = {
   id: string;
+  forbidDirectUse?: boolean;
   routeGeneration?: number;
   ipFilter?: IPFilter;
   tag: string;

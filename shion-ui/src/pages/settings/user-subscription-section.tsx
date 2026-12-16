@@ -14,7 +14,7 @@ import { Notice } from '@/components/feedback/notice';
 import { InlineInput, optionChip, optionIdle, optionOn, Sentence } from '@/components/form/compose';
 import { RadioDot } from '@/components/form/controls';
 import { Button } from '@/components/ui/button';
-import { Textarea } from '@/components/ui/input';
+import { Input, Textarea } from '@/components/ui/input';
 import { toast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
 import { SettingsFooter, SettingsQueryState, SettingsSection, SettingsStatus } from '@/pages/settings/settings-section';
@@ -43,8 +43,9 @@ const templateInfo: Record<string, { label: string; detail: string; scope: strin
   },
   personal: {
     label: '个人',
-    detail: '在标准版基础上增加 Gemini、Anthropic、ChatGPT、Grok 独立分组，并启用推特、云服务、支付平台与加密货币。',
-    scope: '22 个分组',
+    detail:
+      '在标准版基础上增加 Gemini、Anthropic、ChatGPT、Grok 独立分组，并启用 Spotify、推特、云服务、支付平台与加密货币。',
+    scope: '23 个分组',
   },
   full: {
     label: '完整',
@@ -86,20 +87,31 @@ function TemplateOption({ name, checked, current }: { name: string; checked: boo
   );
 }
 
+function invalidAffix(value: string) {
+  return value.length > 64 || Array.from(value).some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127);
+}
+
 function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () => void }) {
   const cache = useQueryClient();
   const [template, setTemplate] = useState(settings.template);
   const [minutes, setMinutes] = useState(String(settings.link_minutes));
   const [nameTemplate, setNameTemplate] = useState(settings.node_name_template);
+  const [prefix, setPrefix] = useState(settings.node_name_prefix);
+  const [suffix, setSuffix] = useState(settings.node_name_suffix);
+  const naming = { node_name_template: nameTemplate, node_name_prefix: prefix, node_name_suffix: suffix };
   const linkMinutes = Number(minutes);
   const invalid = !/^\d+$/.test(minutes) || linkMinutes < 0 || linkMinutes > 525600;
   const invalidName = !nameTemplate.trim() || nameTemplate.length > 4000;
+  const invalidAffixes = invalidAffix(prefix) || invalidAffix(suffix);
   const preview = useMutation({ mutationFn: previewSubscriptionNodeNamesApi });
-  const currentPreview = preview.variables === nameTemplate ? preview.data : undefined;
+  const matchesPreview =
+    preview.variables?.node_name_template === nameTemplate &&
+    preview.variables.node_name_prefix === prefix &&
+    preview.variables.node_name_suffix === suffix;
+  const currentPreview = matchesPreview ? preview.data : undefined;
   const save = useMutation({
     meta: { inlineError: true },
-    mutationFn: () =>
-      saveUserSubscriptionSettingsApi({ template, link_minutes: linkMinutes, node_name_template: nameTemplate }),
+    mutationFn: () => saveUserSubscriptionSettingsApi({ template, link_minutes: linkMinutes, ...naming }),
     onSuccess: (saved) => {
       cache.setQueryData(queryKey, saved);
       toast.success('用户订阅设置已保存');
@@ -108,12 +120,14 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
   const dirty =
     template !== settings.template ||
     linkMinutes !== settings.link_minutes ||
-    nameTemplate !== settings.node_name_template;
+    nameTemplate !== settings.node_name_template ||
+    prefix !== settings.node_name_prefix ||
+    suffix !== settings.node_name_suffix;
   const known = settings.templates.includes(settings.template);
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!save.isPending && dirty && !invalid && !invalidName) save.mutate();
+    if (!save.isPending && dirty && !invalid && !invalidName && !invalidAffixes) save.mutate();
   }
 
   return (
@@ -134,7 +148,9 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
               ? '有效期须为 0–525600 分钟的整数（0 表示不限制）。'
               : invalidName
                 ? '节点名称模板须为 1–4000 字符。'
-                : save.error?.message
+                : invalidAffixes
+                  ? '节点名称前后缀各限 64 字符，不能包含换行或控制字符。'
+                  : save.error?.message
           }
           message="有效期用于新生成或重新启用的外链，设为 0 表示长期有效。模板修改影响之后的导出。"
           onReset={onReset}
@@ -163,6 +179,30 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
       </div>
       <fieldset disabled={save.isPending} className="flex min-w-0 flex-col gap-3">
         <legend className="mb-2 text-12 font-medium text-fg-2">节点名称模板</legend>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label htmlFor="node-name-prefix" className="flex min-w-0 flex-col gap-1.5 text-12 text-fg-2">
+            节点名称前缀（可选）
+            <Input
+              id="node-name-prefix"
+              value={prefix}
+              onChange={(event) => setPrefix(event.target.value)}
+              maxLength={64}
+              placeholder="[Shion] "
+              aria-invalid={invalidAffix(prefix) || undefined}
+            />
+          </label>
+          <label htmlFor="node-name-suffix" className="flex min-w-0 flex-col gap-1.5 text-12 text-fg-2">
+            节点名称后缀（可选）
+            <Input
+              id="node-name-suffix"
+              value={suffix}
+              onChange={(event) => setSuffix(event.target.value)}
+              maxLength={64}
+              placeholder=" - VIP"
+              aria-invalid={invalidAffix(suffix) || undefined}
+            />
+          </label>
+        </div>
         <Textarea
           value={nameTemplate}
           onChange={(event) => setNameTemplate(event.target.value)}
@@ -183,8 +223,8 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
             type="button"
             size="xs"
             variant="outline"
-            disabled={preview.isPending || invalidName}
-            onClick={() => preview.mutate(nameTemplate)}
+            disabled={preview.isPending || invalidName || invalidAffixes}
+            onClick={() => preview.mutate(naming)}
           >
             {preview.isPending ? '正在预览…' : '预览现有入站'}
           </Button>
@@ -198,7 +238,7 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
           </Button>
           <span className="text-12 text-fg-3">读取最多 3 个已发布入站，预览不保存设置。</span>
         </div>
-        {preview.variables === nameTemplate && preview.error && <Notice tone="error">{preview.error.message}</Notice>}
+        {matchesPreview && preview.error && <Notice tone="error">{preview.error.message}</Notice>}
         {currentPreview && (
           <div className="flex flex-col gap-2" aria-live="polite">
             {currentPreview.examples.length ? (
@@ -211,7 +251,7 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
                     {example.source} [{example.entry}]
                   </p>
                   {example.names.map((name) => (
-                    <p key={name} className="font-mono text-13 break-all text-fg">
+                    <p key={name} className="font-mono text-13 break-all whitespace-pre-wrap text-fg">
                       {name}
                     </p>
                   ))}
@@ -251,7 +291,7 @@ function Form({ settings, onReset }: { settings: TemplateSettings; onReset: () =
       {settings.templates.length ? (
         <RadioGroup
           value={template}
-          onValueChange={(value) => setTemplate(value as string)}
+          onValueChange={(value) => setTemplate(value as TemplateSettings['template'])}
           disabled={save.isPending}
           aria-label="用户默认订阅模板"
           className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4"
@@ -290,7 +330,14 @@ export function UserSubscriptionSettings() {
     );
   return (
     <Form
-      key={`${seq}:${query.data.template}:${query.data.link_minutes}:${query.data.node_name_template}`}
+      key={JSON.stringify([
+        seq,
+        query.data.template,
+        query.data.link_minutes,
+        query.data.node_name_template,
+        query.data.node_name_prefix,
+        query.data.node_name_suffix,
+      ])}
       settings={query.data}
       onReset={() => setSeq((n) => n + 1)}
     />

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.models.enums import AlertOperator
 from app.schemas.ids import ID
 from app.services.observability.alert_templates import validate_templates
+from app.services.observability.registry import alert_definition
 
 
 class AlertTemplates(BaseModel):
@@ -39,6 +40,8 @@ METRICS = {
     "network.rx.rate": "网卡下载（B/s）",
     "network.tx.rate": "网卡上传（B/s）",
     "probe.rtt": "三网 RTT（ms）",
+    "probe.loss_rate": "三网 ICMP 丢包率（%）",
+    "probe.failure_rate": "三网 TCP 连接失败率（%）",
     "xray.inbound.uplink.rate": "Xray 入站上传（B/s）",
     "xray.inbound.downlink.rate": "Xray 入站下载（B/s）",
 }
@@ -67,8 +70,8 @@ class RuleInput(BaseModel):
             raise ValueError("阈值必须为数字") from None
         if not value.is_finite() or not 0 <= value <= Decimal("1e24"):
             raise ValueError("阈值无效")
-        if self.metric.endswith(".usage") and value > 100:
-            raise ValueError("使用率范围为 0–100")
+        if self.metric != "offline" and alert_definition(self.metric).unit == "%" and value > 100:
+            raise ValueError("百分比阈值范围为 0–100")
         rounded = value.quantize(Decimal("0.01"))
         if rounded != value:
             raise ValueError("阈值最多两位小数")

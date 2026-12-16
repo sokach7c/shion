@@ -300,7 +300,6 @@ class OperationsIntegrationTests(SQLiteCase):
 
         from app.models import (
             MetricIngestState,
-            MetricLabels,
             MetricMaintenanceState,
             MetricRollup,
             MetricRollupJob,
@@ -314,15 +313,11 @@ class OperationsIntegrationTests(SQLiteCase):
         )
         # Seed metric tables to confirm backups omit metric data while keeping live rows intact.
         async with self.db.session(write=True) as session:
-            labels = MetricLabels(labels_hash="a" * 64, labels={"iface": "eth0"})
-            session.add(labels)
-            await session.flush()
             series = MetricSeries(
-                metric_name="system.cpu.usage",
+                metric_name="cpu.usage",
                 entity_id="1",
                 tags_hash="b" * 64,
                 tags={},
-                label_id=labels.id,
                 latest_value=Decimal("42.5"),
                 status="ok",
             )
@@ -333,11 +328,9 @@ class OperationsIntegrationTests(SQLiteCase):
                     MetricRollup(
                         series_id=series.id,
                         resolution_ms=60000,
-                        label_id=labels.id,
                         bucket_start_ms=60000,
                         count=1,
                         sum=Decimal("42.5"),
-                        sum_sq=Decimal("1806.25"),
                         coverage_ms=60000,
                     ),
                     MetricRollupJob(series_id=series.id, resolution_ms=300000, bucket_start_ms=300000),

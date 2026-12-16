@@ -210,6 +210,7 @@ export function InboundRow({
               >
                 {inbound.tag}
               </button>
+              {inbound.forbidDirectUse && <Pill tone="amber">禁止直用</Pill>}
               {ipFilter && ipFilter.mode !== 'off' && (
                 <Pill tone={ipFilter.mode === 'allow' ? 'teal' : 'amber'}>
                   {ipFilter.mode === 'allow' ? '白名单' : '黑名单'} {ipFilter.entries.length}
@@ -296,7 +297,11 @@ export function InboundRow({
                 编辑入站
               </Button>
             </div>
-            <p className="text-13 text-fg-3">仅允许通过套餐获授权的用户连接。请在用户订阅中管理授权并获取连接凭据。</p>
+            <p className="text-13 text-fg-3">
+              {inbound.forbidDirectUse
+                ? '已禁止直接使用，仅供节点间出站或路由引用。'
+                : '仅允许通过套餐获授权的用户连接。请在用户订阅中管理授权并获取连接凭据。'}
+            </p>
           </div>
         </section>
       )}

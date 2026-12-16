@@ -9,7 +9,7 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from loguru import logger
-from sqlalchemy import URL, Connection, Table, event, inspect, text
+from sqlalchemy import URL, Connection, Table, TextClause, event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core.config import API_ROOT, ConfigError
@@ -21,6 +21,9 @@ from app.schemas.config import DatabaseConfig
 # buckets (e.g. "client:1") run concurrently with it on PostgreSQL. SQLite serializes all writes.
 WRITE_LOCK = 0x5348494F4E
 SQLITE_WRITE_TIMEOUT = 5
+LockScope = str | tuple[str, ...]
+EXCLUSIVE_LOCK = text("SELECT pg_advisory_xact_lock(:key)")
+SHARED_LOCK = text("SELECT pg_advisory_xact_lock_shared(:key)")
 
 
 def migration_config() -> Config:
@@ -126,13 +129,14 @@ class Database:
 
     @asynccontextmanager
     async def session(
-        self, *, write: bool = False, lock_key: str | tuple[str, ...] = "default"
+        self,
+        *,
+        write: bool = False,
+        lock_key: LockScope = "default",
+        shared_lock_key: LockScope | None = None,
     ) -> AsyncIterator[AsyncSession]:
-        """Transaction; on PostgreSQL writers take the advisory locks of every bucket in ``lock_key``.
-
-        Writers exclude each other only when they share a bucket; pass every bucket the write touches.
-        """
-        keys = write_lock_keys(lock_key) if write else []
+        """PostgreSQL acquires exclusive and shared transaction locks in one global key order."""
+        locks = write_lock_plan(lock_key, shared_lock_key) if write else []
         sqlite = self.config.type == "sqlite"
         async with (
             self.sqlite_writer() if sqlite and write else nullcontext(),
@@ -141,16 +145,16 @@ class Database:
             if sqlite:
                 await connection.execution_options(shion_sqlite_write=write)
             await connection.begin()
-            if write and not sqlite:
-                await connection.execute(text("SET LOCAL lock_timeout = '5s'"))
-                for key in keys:
-                    await connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
             async with AsyncSession(bind=connection, expire_on_commit=False, autoflush=write) as session:
                 after_commit: set[Callable] = set()
-                if write:
-                    for observer in self._write_observers:
-                        observer(session.sync_session, after_commit)
                 try:
+                    if write and not sqlite:
+                        await connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+                        for key, statement in locks:
+                            await connection.execute(statement, {"key": key})
+                    if write:
+                        for observer in self._write_observers:
+                            observer(session.sync_session, after_commit)
                     yield session
                     if write:
                         await session.flush()
@@ -178,11 +182,21 @@ def advisory_key(scope: str) -> int:
     )
 
 
-def write_lock_keys(lock_key: str | tuple[str, ...]) -> list[int]:
+def write_lock_keys(lock_key: LockScope) -> list[int]:
     if not isinstance(lock_key, (str, tuple)) or not lock_key:
         raise ValueError("Write transaction requires a lock scope")
     scopes = (lock_key,) if isinstance(lock_key, str) else lock_key
     return sorted({advisory_key(scope) for scope in scopes})
+
+
+def write_lock_plan(lock_key: LockScope, shared_lock_key: LockScope | None = None) -> list[tuple[int, TextClause]]:
+    """Resolve overlaps before acquiring anything, so no transaction upgrades a held shared lock."""
+    exclusive = write_lock_keys(lock_key)
+    if shared_lock_key is None:
+        return [(key, EXCLUSIVE_LOCK) for key in exclusive]
+    locks = dict.fromkeys(write_lock_keys(shared_lock_key), SHARED_LOCK)
+    locks.update(dict.fromkeys(exclusive, EXCLUSIVE_LOCK))
+    return sorted(locks.items())
 
 
 def private_directory(path: Path) -> None:

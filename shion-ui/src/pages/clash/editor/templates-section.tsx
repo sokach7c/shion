@@ -28,7 +28,7 @@ import { tintOf } from '@/utils/tint';
 const builtinTemplates: { id: TemplateType; name: string; description: string; level: number }[] = [
   { id: 'minimal', name: '精简版', description: '基础代理组 + 国内外分流', level: 1 },
   { id: 'standard', name: '标准版', description: '完整代理组 + 常用规则', level: 2 },
-  { id: 'personal', name: '个人版', description: '标准版 + 独立 AI + 推特、云服务、支付与加密', level: 3 },
+  { id: 'personal', name: '个人版', description: '标准版 + 独立 AI + Spotify、推特、云服务与支付', level: 3 },
   { id: 'full', name: '完整版', description: '全部功能 + 扩展规则集', level: 4 },
 ];
 

@@ -121,6 +121,7 @@ export function InboundEditor({
                       port: draft.port,
                       tag: draft.tag,
                       remark: draft.remark,
+                      forbidDirectUse: draft.forbidDirectUse,
                       ipFilter: draft.ipFilter,
                     },
                     others,
@@ -236,6 +237,12 @@ export function InboundEditor({
             />
           </Row>
         )}
+        <SwitchRow
+          label="禁止直接使用"
+          hint="开启后仅供节点间出站或路由引用，无法加入套餐或向用户导出直连节点。"
+          checked={draft.forbidDirectUse ?? false}
+          onCheckedChange={(forbidDirectUse) => set({ forbidDirectUse })}
+        />
       </SettingsCard>
 
       {protocol === 'shadowsocks' && (

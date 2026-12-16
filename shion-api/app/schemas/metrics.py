@@ -2,10 +2,10 @@
 
 from typing import Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.ids import ID
-from app.services.observability.registry import METRICS, PROVINCES, definition
+from app.services.observability.registry import METRICS, PROVINCES
 
 
 class StrictModel(BaseModel):
@@ -73,6 +73,9 @@ class ClientTraffic(StrictModel):
     display: list[TrafficDisplay]
 
 
+Aggregation = Literal["sum", "avg", "min", "max", "count"]
+
+
 class MetricQuery(StrictModel):
     client_ids: list[ID] = Field(min_length=1, max_length=100)
     names: list[str] = Field(min_length=1, max_length=128)
@@ -81,8 +84,8 @@ class MetricQuery(StrictModel):
     end: AwareDatetime | None = None
     resolution_ms: Literal[60000, 300000, 900000, 1800000, 3600000, 7200000, 14400000, 86400000] | None = None
 
-    aggregations: list[str] = Field(
-        default_factory=lambda: ["sum", "avg", "min", "max", "first", "last", "count", "stddev", "p50", "p95", "p99"],
+    aggregations: list[Aggregation] = Field(
+        default_factory=lambda: ["sum", "avg", "min", "max", "count"],
         min_length=1,
         max_length=16,
     )
@@ -95,24 +98,9 @@ class MetricQuery(StrictModel):
             raise ValueError("未知指标")
         return list(dict.fromkeys(values))
 
-    @model_validator(mode="after")
-    def counter_rate(self):
-
-        if "rate" in self.aggregations and any(not definition(name).delta_name for name in self.names):
-            raise ValueError("rate 聚合仅支持累计计数器指标")
-        return self
-
     @field_validator("aggregations")
     @classmethod
-    def supported_aggregations(cls, values):
-        import re
-        from decimal import Decimal
-
-        for value in values:
-            if value in {"sum", "avg", "min", "max", "first", "last", "count", "stddev", "rate"}:
-                continue
-            if not re.fullmatch(r"p[0-9]{1,3}(\.[0-9]{1,3})?", value) or not 0 <= Decimal(value[1:]) <= 100:
-                raise ValueError("不支持的聚合方式")
+    def distinct_aggregations(cls, values):
         return list(dict.fromkeys(values))
 
 
@@ -128,10 +116,7 @@ class LatestMetric(BaseModel):
     value_at: str | None
 
 
-class HistoryPoint(BaseModel):
-    # Percentiles are selected dynamically (p50, p99, p99.9, ...).
-    model_config = ConfigDict(extra="allow")
-    __pydantic_extra__: dict[str, str | None] = Field(init=False)
+class HistoryPoint(StrictModel):
     series_id: ID
     client_id: ID
     name: str
@@ -139,6 +124,10 @@ class HistoryPoint(BaseModel):
     time: str
     resolution_ms: int
     count: str
+    sum: str | None = None
+    avg: str | None = None
+    min: str | None = None
+    max: str | None = None
     quality: Literal["collecting", "partial", "error", "complete"]
     incomplete: bool
     provisional: bool

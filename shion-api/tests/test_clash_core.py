@@ -390,7 +390,7 @@ def test_personal_defaults_preserve_legacy_ai_and_explicit_edits():
 def test_personal_builtin_template_groups_precedence_and_singbox():
     personal_tpl = default_template_config("personal")
     assert personal_tpl["template"] == "personal"
-    assert len(personal_tpl["enabledProxyGroups"]) == 22
+    assert len(personal_tpl["enabledProxyGroups"]) == 23
     assert personal_tpl["builtinRuleEdits"] == {
         "module:ai:openai": {"enabled": False},
         "module:ai:anthropic": {"enabled": False},
@@ -410,6 +410,7 @@ def test_personal_builtin_template_groups_precedence_and_singbox():
         "🧠 ChatGPT",
         "🛸 Grok",
         "📹 油管视频",
+        "🎵 Spotify",
         "🔍 谷歌服务",
         "Ⓜ️ 微软服务",
         "🍏 苹果服务",
@@ -425,7 +426,7 @@ def test_personal_builtin_template_groups_precedence_and_singbox():
         "🐟 漏网之鱼",
     ):
         assert expected in group_names
-    assert len(group_names) == 22
+    assert len(group_names) == 23
 
     rules = clash["rules"]
     assert rules.index("RULE-SET,google-gemini,✨ Gemini") < rules.index("RULE-SET,google,🔍 谷歌服务")
@@ -436,6 +437,7 @@ def test_personal_builtin_template_groups_precedence_and_singbox():
     assert "RULE-SET,anthropic,🤖 AI 服务" not in rules
     assert rules.index("RULE-SET,youtube,📹 油管视频") < rules.index("RULE-SET,google,🔍 谷歌服务")
     assert rules.index("RULE-SET,aws,☁️ 云服务") < rules.index("RULE-SET,google,🔍 谷歌服务")
+    assert "RULE-SET,spotify,🎵 Spotify" in rules
     assert "RULE-SET,paypal,💳 支付平台" in rules
     assert "RULE-SET,binance,₿ 加密货币" in rules
 

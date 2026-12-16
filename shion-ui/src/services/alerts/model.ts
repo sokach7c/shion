@@ -15,7 +15,7 @@ export type Rule = RecordBase & {
   enabled: boolean;
   metric: string;
   client_ids: string[];
-  operator: 'gt' | 'lt';
+  operator: Dto<'AlertOperator'>;
   threshold: string;
   duration: number;
   recovery: number;

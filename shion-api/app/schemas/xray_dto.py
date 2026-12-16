@@ -3,6 +3,7 @@
 from typing import Any
 
 EDITOR_FIELDS = {
+    "forbidDirectUse": "forbid_direct_use",
     "ipFilter": "ip_filter",
     "routeGeneration": "route_generation",
     "serviceName": "service_name",

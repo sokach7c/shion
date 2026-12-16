@@ -16,7 +16,7 @@ import { tintClasses } from '@/constants/tint';
 import { cn } from '@/lib/utils';
 import type { MetricCatalog, Rule } from '@/services/alerts/model';
 import { durationShort, groupOf, metricIcon, ruleGroups } from './meta';
-import { conditionText, evaluationMeta, metricName, metricUnit } from './model';
+import { conditionText, evaluationMeta, metricName, thresholdText } from './model';
 
 type RuleFilter = 'all' | 'firing' | 'enabled' | 'disabled';
 
@@ -38,11 +38,8 @@ function RuleRow({
   const firing = rule.active_count ?? 0;
   const evaluation =
     evaluationMeta[rule.enabled ? (rule.evaluation_status ?? 'pending') : 'disabled'] ?? evaluationMeta.pending;
-  const unit = metricUnit(metrics, rule.metric);
   const offline = rule.metric === 'offline';
-  const threshold = offline
-    ? '离线'
-    : `${rule.operator === 'gt' ? '>' : '<'} ${rule.threshold}${unit === '%' ? '%' : unit ? ` ${unit}` : ''}`;
+  const threshold = thresholdText(metrics, rule);
 
   return (
     <li className="group/row relative flex items-center gap-3.5 px-6 py-3 transition-colors hover:bg-hover/60 max-md:px-3">
